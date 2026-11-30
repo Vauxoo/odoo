@@ -111,6 +111,7 @@ class PosOrder(models.Model):
                 if order.get(field):
                     existing_ids = set(pos_order[field].ids)
                     existing_line_ids = {line.uuid: line.id for line in pos_order[field]}
+                    updated_ids = set()
                     for line in order[field]:
                         if len(line) < 3:
                             continue
@@ -121,6 +122,13 @@ class PosOrder(models.Model):
                             # into an update (line[0] = Command.UPDATE) of the existing line.
                             line[0] = Command.UPDATE
                             line[1] = existing_line_ids[line_vals.get('uuid')]
+                            updated_ids.add(line[1])
+                    # The device deletes a line it rebuilds and sends it again with the same uuid.
+                    # The deletion would remove the record the update above needs, so drop it.
+                    order[field] = [
+                        line for line in order[field]
+                        if not (line[0] in (Command.DELETE, Command.UNLINK) and line[1] in updated_ids)
+                    ]
                     pos_order.write({field: order[field]})
                     added_ids = set(pos_order[field].ids) - existing_ids
                     if added_ids:
