@@ -1891,7 +1891,7 @@ class PosOrderLine(models.Model):
                 line.order_id.stock_reference_ids = [Command.set(reference_ids.ids)]
 
             values = line._prepare_procurement_values()
-            product_qty = line.qty
+            product_qty = line.product_uom_id._compute_quantity(line.qty, line.product_id.uom_id)
 
             procurement_uom = line.product_id.uom_id
             procurements.append(self.env['stock.rule'].Procurement(
