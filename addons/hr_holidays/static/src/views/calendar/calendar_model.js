@@ -28,6 +28,18 @@ export class TimeOffCalendarModel extends CalendarModel {
     }
 
     /**
+     * Requests are read on the clock the grid is drawn on, not on the reader's profile.
+     * @override
+     */
+    async load(params = {}) {
+        const context = params.context ?? this.meta.context;
+        return super.load({
+            ...params,
+            context: { ...context, tz: luxon.Settings.defaultZone.name },
+        });
+    }
+
+    /**
      * @override
      */
     normalizeRecord(rawRecord) {
@@ -40,8 +52,7 @@ export class TimeOffCalendarModel extends CalendarModel {
             }
         }
         if (rawRecord.work_entry_type_request_unit === "half_day") {
-            result.requestDateFromPeriod = rawRecord.request_date_from_period;
-            result.requestDateToPeriod = rawRecord.request_date_to_period;
+            result.requestDuration = rawRecord.request_duration;
         }
         const states = Object.fromEntries(this.fields.state.selection);
         result.stateLabel = states[rawRecord.state];
@@ -160,6 +171,7 @@ export class TimeOffCalendarModel extends CalendarModel {
             [serializeDateTime(data.range.start), serializeDateTime(data.range.end)],
             {
                 context: {
+                    ...this.meta.context,
                     employee_id: this.employeeId,
                 },
             }
@@ -196,8 +208,7 @@ export class TimeOffCalendarModel extends CalendarModel {
             resModel === "hr.leave"
                 ? [
                       "work_entry_type_request_unit",
-                      "request_date_from_period",
-                      "request_date_to_period",
+                      "request_duration",
                       "state",
                       "validation_type",
                       "can_reschedule",
@@ -207,7 +218,7 @@ export class TimeOffCalendarModel extends CalendarModel {
             resModel,
             this.computeDomain(data),
             [...fieldNames, ...fieldNamesToAdd],
-            { context }
+            { context: { ...this.meta.context, ...context } }
         );
     }
 

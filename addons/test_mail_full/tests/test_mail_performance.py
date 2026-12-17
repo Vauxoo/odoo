@@ -75,7 +75,7 @@ class TestMailPerformance(FullBaseMailPerformance):
         self.push_to_end_point_mocked.reset_mock()  # reset as executed twice
         self.flush_tracking()
 
-        with self.assertQueryCount(employee=104):  # test_mail_full: 104
+        with self.assertQueryCount(employee=92):  # test_mail_full: 92
             new_message = record_ticket.message_post(
                 attachment_ids=attachments.ids,
                 body=Markup('<p>Test Content</p>'),
@@ -160,12 +160,10 @@ class TestPortalFormatPerformance(FullBaseMailPerformance):
                 ],
                 'notification_ids': [
                     (0, 0, {
-                        'is_read': False,
                         'notification_type': 'inbox',
                         'res_partner_id': cls.customers[(msg_idx * 2)].id,
                     }),
                     (0, 0, {
-                        'is_read': True,
                         'notification_type': 'email',
                         'notification_status': 'sent',
                         'res_partner_id': cls.customers[(msg_idx * 2) + 1].id,
@@ -255,9 +253,10 @@ class TestPortalFormatPerformance(FullBaseMailPerformance):
                         'mimetype': 'text/plain',
                         'name': 'Test file 1',
                         'raw_access_token': message.attachment_ids[0]._get_raw_access_token(),
-                        'res_id': record.id,
                         'res_model': record._name,
                         'thumbnail_access_token': message.attachment_ids[0]._get_thumbnail_token(),
+                        'type': 'binary',
+                        'url': False,
                     }, {
                         'checksum': message.attachment_ids[1].checksum,
                         'has_thumbnail': False,
@@ -265,9 +264,10 @@ class TestPortalFormatPerformance(FullBaseMailPerformance):
                         'mimetype': 'text/plain',
                         'name': 'Test file 0',
                         'raw_access_token': message.attachment_ids[1]._get_raw_access_token(),
-                        'res_id': record.id,
                         'res_model': record._name,
                         'thumbnail_access_token': message.attachment_ids[1]._get_thumbnail_token(),
+                        'type': 'binary',
+                        'url': False,
                     }
                 ]
             )
@@ -423,7 +423,7 @@ class TestRatingPerformance(FullBaseMailPerformance):
     @users('employee')
     @warmup
     def test_rating_last_value_perfs(self):
-        with self.assertQueryCount(employee=335):  # tmf: 335
+        with self.assertQueryCount(employee=334):  # tmf: 334
             self.create_ratings('mail.test.rating.thread')
 
         with self.assertQueryCount(employee=343):  # tmf: 343
@@ -435,7 +435,7 @@ class TestRatingPerformance(FullBaseMailPerformance):
     @users('employee')
     @warmup
     def test_rating_last_value_perfs_with_rating_mixin(self):
-        with self.assertQueryCount(employee=378):  # tmf: 378
+        with self.assertQueryCount(employee=377):  # tmf: 377
             self.create_ratings('mail.test.rating')
 
         with self.assertQueryCount(employee=384):  # tmf: 384

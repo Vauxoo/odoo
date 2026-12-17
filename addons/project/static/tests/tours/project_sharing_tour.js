@@ -1,5 +1,5 @@
-import { delay } from "@web/core/utils/concurrency";
 import { registry } from "@web/core/registry";
+import { patch } from "@web/core/utils/patch";
 import { stepUtils } from "@web_tour/tour_utils";
 
 const projectSharingSteps = [...stepUtils.goToAppSteps("project.menu_main_pm", 'Go to the Project App.'), {
@@ -68,23 +68,52 @@ const projectSharingSteps = [...stepUtils.goToAppSteps("project.menu_main_pm", '
     content: 'Go to the form view of this new task',
     run: "click",
 }, {
-    trigger: 'div[name="stage_id"] div.o_statusbar_status button[aria-checked="false"]:contains(Done)',
-    content: 'Change the stage of the task.',
-    run: "click",
-}, {
-    trigger: '.o-mail-Composer-input',
+    trigger: '.o-mail-Composer-html',
     content: 'Write a message in the chatter of the task',
-    run: "edit I create a new task for testing purpose.",
+    run: "editor I create a new task for testing purpose.",
 }, {
     trigger: '.o-mail-Composer-send:enabled',
     content: 'Send the message',
     run: "click",
 }, {
+    trigger: '.o-mail-Message:has(:text(I create a new task for testing purpose.))',
+    content: 'Hover the sent message to display its actions',
+    run: "hover",
+}, {
+    trigger: ".o-mail-Message:has(:text(I create a new task for testing purpose.)) [title='Expand']",
+    content: 'Open the actions of the sent message',
+    run: "click",
+}, {
+    trigger: '.o-dropdown-item:text(Delete)',
+    content: 'Delete the sent message',
+    run: "click",
+}, {
+    trigger: '.modal-body p:text(Are you sure you want to permanently delete this message?)',
+    content: 'Check that the delete confirmation is displayed',
+}, {
+    trigger: '.modal .btn:text(Delete)',
+    content: 'Confirm the deletion',
+    run: "click",
+}, {
+    trigger: '.o-mail-Thread:not(:has(.o-mail-Message))',
+    content: 'Check that the deleted message is removed from the chatter',
+}, {
+    trigger: 'div[name="stage_id"] div.o_statusbar_status button[aria-checked="false"]:contains(Done)',
+    content: 'Change the stage of the task.',
+    run: "click",
+}, {
+    trigger: '.o_form_button_save',
+    content: 'Save the stage change',
+    run: "click",
+}, {
+    trigger: '.o-mail-Message-body.o_track:contains(Done)',
+    content: 'The stage change tracking must be visible in the chatter',
+}, {
     trigger: 'ol.breadcrumb > li.o_back_button > a:contains(Project Sharing)',
     content: 'Go back to the kanban view',
     run: "click",
 }, {
-    trigger: '.o_searchview_dropdown_toggler',
+    trigger: '.o_searchview_input',
     content: 'open the search panel menu',
     run: "click",
 }, {
@@ -234,17 +263,36 @@ registry.category("web_tour.tours").add("portal_project_sharing_chatter_mention_
         },
         { trigger: ".o_project_sharing" },
         { trigger: ".o_kanban_record:contains('Test Task')", run: "click" },
-        { trigger: ".o-mail-Composer-input", run: "edit @xxx" },
+        { trigger: ".o-mail-Composer-html", run: "editor @Alice" },
+        { trigger: ".o-mail-Composer-suggestionPartner-name:text('Alice')" },
+    ],
+});
+
+registry.category("web_tour.tours").add("project_sharing_chatter_message_link", {
+    steps: () => [
         {
-            trigger: "body:not(:has(.o-mail-Composer-suggestion))",
-            run: async () => {
-                const delay_fetch = odoo.loader.modules.get(
-                    "@mail/core/common/suggestion_hook"
-                ).DELAY_FETCH;
-                await delay(delay_fetch);
-            },
+            trigger: "table > tbody > tr a:has(span:text(Project Sharing))",
+            run: "click",
+            expectUnloadPage: true,
         },
-        { trigger: ".o-mail-Composer-input", run: "edit @Georges" },
-        { trigger: ".o-mail-Composer-suggestion:contains('Georges')" },
+        { trigger: ".o_project_sharing" },
+        { trigger: ".o_kanban_record:has(:text(Source Task))", run: "click" },
+        {
+            trigger: ".o-mail-Message a.o_message_redirect",
+            run() {
+                // the tour cannot drive a new tab: follow the link in this one
+                patch(window, {
+                    open(url) {
+                        return super.open(url, "_self");
+                    },
+                });
+                this.anchor.click();
+            },
+            expectUnloadPage: true,
+        },
+        {
+            trigger: ".o_project_sharing .o_field_widget[name=name] textarea:value(Target Task)",
+        },
+        { trigger: ".o-mail-Message.o-highlighted:has(:text(Target message))" },
     ],
 });

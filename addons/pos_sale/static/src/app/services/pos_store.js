@@ -1,3 +1,4 @@
+import { effect, untrack } from "@odoo/owl";
 import { _t } from "@web/core/l10n/translation";
 import { parseFloat } from "@web/views/fields/parsers";
 import { SelectionPopup } from "@point_of_sale/app/components/popups/selection_popup/selection_popup";
@@ -8,13 +9,81 @@ import { enhancedButtons, DECIMAL } from "@point_of_sale/app/components/numpad/n
 import { patch } from "@web/core/utils/patch";
 import { PosStore } from "@point_of_sale/app/services/pos_store";
 import { accountTaxHelpers } from "@account/helpers/account_tax";
+import { location } from "@web/core/browser/browser";
 
 patch(PosStore.prototype, {
+    async setup() {
+        const url = new URL(location.href);
+        const soId = parseInt(url.searchParams.get("pay_sale_order")) || false;
+        if (soId) {
+            url.searchParams.delete("pay_sale_order");
+            window.history.replaceState(window.history.state, "", url);
+        }
+        await super.setup(...arguments);
+        if (soId) {
+            this.payWhenLoggedIn(soId);
+        }
+    },
+    payWhenLoggedIn(soId) {
+        let done = false;
+        let dispose = null;
+        // The login screens set the cashier before they navigate away: wait for both.
+        dispose = effect(() => {
+            const screen = this.router.currentScreen();
+            if (
+                done ||
+                !this.accessRight.cashier ||
+                ["LoginScreen", "SaverScreen"].includes(screen)
+            ) {
+                return;
+            }
+            done = true;
+            dispose?.();
+            untrack(() => this.payPendingSaleOrder(soId));
+        });
+        if (done) {
+            dispose();
+        }
+    },
+    async payPendingSaleOrder(soId) {
+        // resume a draft order that already settles this sale order instead of settling it twice
+        const existingOrder = this.getOpenOrders().find((order) =>
+            order.lines.some(
+                (line) => line.sale_order_origin_id?.id === soId && line.sale_order_line_id
+            )
+        );
+        if (existingOrder) {
+            this.setOrder(existingOrder);
+        } else {
+            let saleOrder;
+            this.ui.block();
+            try {
+                saleOrder = await this._getSaleOrder(soId);
+            } catch (error) {
+                console.error(error);
+                this.notification.add(_t("Could not load the sale order for payment."), {
+                    type: "danger",
+                });
+                return;
+            } finally {
+                this.ui.unblock();
+            }
+            // don't mix the sale order into a restored draft order
+            if (!this.getOrder() || this.getOrder().lines.length) {
+                this.addNewOrder();
+            }
+            // not blocked: settleSO may ask the cashier (pos_sale_stock's SN/Lots dialog)
+            await this._processSaleOrder(saleOrder, { settle: true });
+        }
+        if (this.getOrder().lines.length) {
+            await this.pay();
+        }
+    },
     async onClickSaleOrder(clickedOrderId) {
         const sale_order = await this._getSaleOrder(clickedOrderId);
         await this._processSaleOrder(sale_order);
     },
-    async _processSaleOrder(sale_order) {
+    async _processSaleOrder(sale_order, { settle = false } = {}) {
         const currentSaleOrigin = this.getOrder()
             .getOrderlines()
             .find((line) => line.sale_order_origin_id)?.sale_order_origin_id;
@@ -43,22 +112,24 @@ patch(PosStore.prototype, {
             fiscal_position_id: orderFiscalPos,
         });
 
-        const selectedOption = await makeAwaitable(this.dialog, SelectionPopup, {
-            title: _t("What do you want to do?"),
-            list: [
-                { id: "0", label: _t("Settle the order"), item: "settle" },
-                {
-                    id: "1",
-                    label: _t("Apply a down payment (percentage)"),
-                    item: "dpPercentage",
-                },
-                {
-                    id: "2",
-                    label: _t("Apply a down payment (fixed amount)"),
-                    item: "dpAmount",
-                },
-            ],
-        });
+        const selectedOption = settle
+            ? "settle"
+            : await makeAwaitable(this.dialog, SelectionPopup, {
+                  title: _t("What do you want to do?"),
+                  list: [
+                      { id: "0", label: _t("Settle the order"), item: "settle" },
+                      {
+                          id: "1",
+                          label: _t("Apply a down payment (percentage)"),
+                          item: "dpPercentage",
+                      },
+                      {
+                          id: "2",
+                          label: _t("Apply a down payment (fixed amount)"),
+                          item: "dpAmount",
+                      },
+                  ],
+              });
         if (!selectedOption) {
             return;
         }
@@ -81,21 +152,13 @@ patch(PosStore.prototype, {
         }
         return sale_order;
     },
-    getConvertedQuantityFromSaleOrderline(convertedLine, soLine) {
-        const type = soLine.product_id.type;
-        const sOrder = soLine.order_id;
-        if (
-            soLine.product_id.id !== this.config.default_product_id.id &&
-            type === "service" &&
-            !["sent", "draft"].includes(sOrder.state)
-        ) {
-            return convertedLine.qty_to_invoice;
-        } else {
-            return convertedLine.product_uom_qty - convertedLine.qty_invoiced;
-        }
+    getConvertedQuantityFromSaleOrderline(convertedLine, _soLine) {
+        // A delivered line can still be unpaid, `_get_qty_to_move` avoids delivering it twice
+        return convertedLine.product_uom_qty - convertedLine.qty_invoiced;
     },
     async settleSO(sale_order, orderFiscalPos) {
         const order = this.getOrder();
+        const lineCountBeforeSettle = order.lines.length;
         // Suppress expensive reactive work (order summary and customer display
         // re-renders, loyalty updates) for the whole settle. Not in uiState:
         // that is persisted, so a reload mid-settle would restore a stuck flag.
@@ -134,7 +197,7 @@ patch(PosStore.prototype, {
                     product_id: line.product_id,
                     qty: line.product_uom_qty,
                     price_unit: line.price_unit,
-                    price_type: "manual",
+                    price_type: "automatic",
                     tax_ids: taxes.map((tax) => ["link", tax]),
                     sale_order_origin_id: sale_order,
                     sale_order_line_id: line,
@@ -173,6 +236,12 @@ patch(PosStore.prototype, {
                     continue;
                 }
 
+                if (line.is_downpayment) {
+                    newLineValues.extra_tax_data =
+                        accountTaxHelpers.reverse_quantity_base_line_extra_tax_data(
+                            line.extra_tax_data
+                        );
+                }
                 const newLine = await this.addLineToCurrentOrder(newLineValues, {}, false);
                 previousProductLine = newLine;
                 await this.updateSOLines(line, converted_line, newLine, newLineValues, state);
@@ -185,6 +254,12 @@ patch(PosStore.prototype, {
         const currency = sale_order.currency_id || this.currency;
         if (currency.isPositive(sale_order.amount_paid) && !currency.isZero(paidDiff)) {
             this.addDownPaymentProductOrderlineToOrder(sale_order, -paidDiff, false);
+        }
+
+        if (order.lines.length === lineCountBeforeSettle) {
+            this.notification.add(_t("There is nothing left to settle on this sale order."), {
+                type: "warning",
+            });
         }
     },
 
@@ -226,24 +301,60 @@ patch(PosStore.prototype, {
         const extraValues = { currency_id: so.currency_id || this.company.currency_id };
         return {
             ...extraValues,
-            quantity: soLine.product_uom_qty,
+            quantity: soLine.is_downpayment ? -1 : soLine.product_uom_qty,
             tax_ids: soLine.tax_ids,
             partner_id: so.partner_id,
             product_id: soLine.product_id,
-            extra_tax_data: soLine.extra_tax_data,
+            extra_tax_data: soLine.is_downpayment
+                ? accountTaxHelpers.reverse_quantity_base_line_extra_tax_data(soLine.extra_tax_data)
+                : soLine.extra_tax_data,
         };
+    },
+    getSaleOrderBaseLines(saleOrder) {
+        const baseLines = [];
+        for (const saleOrderLine of saleOrder.order_line.filter((soLine) => !soLine.display_type)) {
+            baseLines.push(
+                accountTaxHelpers.prepare_base_line_for_taxes_computation(
+                    saleOrderLine,
+                    this.prepareSoBaseLineForTaxesComputationExtraValues(saleOrder, saleOrderLine)
+                )
+            );
+        }
+        accountTaxHelpers.add_tax_details_in_base_lines(baseLines, this.company);
+        accountTaxHelpers.round_base_lines_tax_details(baseLines, this.company);
+        return baseLines;
+    },
+    getDownPaymentBaseAmount(baseLines) {
+        const fixedBaseLines = accountTaxHelpers.dispatch_taxes_into_new_base_lines(
+            baseLines,
+            this.company,
+            (baseLine, taxData) => !accountTaxHelpers.can_be_discounted(taxData.tax)
+        );
+        const baseLinesAggregatedValues = accountTaxHelpers.aggregate_base_lines_tax_details(
+            fixedBaseLines,
+            (_baseLine, _taxData) => true
+        );
+        const valuesPerGroupingKey =
+            accountTaxHelpers.aggregate_base_lines_aggregated_values(baseLinesAggregatedValues);
+        return Object.values(valuesPerGroupingKey).reduce(
+            (total, values) => total + values.base_amount_currency + values.tax_amount_currency,
+            0
+        );
     },
 
     async downPaymentSO(saleOrder, isPercentage) {
         const colorClassMap = {
-            [DECIMAL.value]: "o_colorlist_item_numpad_color_6",
-            Backspace: "o_colorlist_item_numpad_color_1",
-            "+10": "o_colorlist_item_numpad_color_10",
-            "+20": "o_colorlist_item_numpad_color_10",
-            "+50": "o_colorlist_item_numpad_color_10",
-            "-": "o_colorlist_item_numpad_color_3",
+            [DECIMAL.value]: "o_colorlist_numpad o_colorlist_color_6",
+            Backspace: "o_colorlist_numpad o_colorlist_color_1",
+            "+10": "o_colorlist_numpad o_colorlist_color_10",
+            "+20": "o_colorlist_numpad o_colorlist_color_10",
+            "+50": "o_colorlist_numpad o_colorlist_color_10",
+            "-": "o_colorlist_numpad o_colorlist_color_3",
         };
 
+        const baseAmount = isPercentage
+            ? this.getDownPaymentBaseAmount(this.getSaleOrderBaseLines(saleOrder))
+            : 0;
         const payload = await makeAwaitable(this.dialog, NumberPopup, {
             title: _t("Down Payment"),
             subtitle: _t("Due balance: %s", this.formatCurrency(saleOrder.amount_unpaid)),
@@ -255,9 +366,7 @@ patch(PosStore.prototype, {
             formatDisplayedValue: (x) => (isPercentage ? `${x} %` : x),
             feedback: (buffer) =>
                 isPercentage && buffer
-                    ? `(${this.formatCurrency(
-                          (saleOrder.amount_unpaid * parseFloat(buffer)) / 100
-                      )})`
+                    ? `(${this.formatCurrency((baseAmount * parseFloat(buffer)) / 100)})`
                     : "",
         });
         if (!payload) {
@@ -273,38 +382,9 @@ patch(PosStore.prototype, {
             percentage_value = amount;
         }
         const saleOrderLines = saleOrder.order_line.filter((soLine) => !soLine.display_type);
-        const baseLines = [];
-        for (const saleOrderLine of saleOrderLines) {
-            if (saleOrderLine.is_downpayment) {
-                saleOrderLine.product_uom_qty = -1;
-            }
-            baseLines.push(
-                accountTaxHelpers.prepare_base_line_for_taxes_computation(
-                    saleOrderLine,
-                    this.prepareSoBaseLineForTaxesComputationExtraValues(saleOrder, saleOrderLine)
-                )
-            );
-        }
-        accountTaxHelpers.add_tax_details_in_base_lines(baseLines, this.company);
-        accountTaxHelpers.round_base_lines_tax_details(baseLines, this.company);
+        const baseLines = this.getSaleOrderBaseLines(saleOrder);
         if (isPercentage) {
-            const percentage = amount / 100.0;
-            amount = baseLines.length ? saleOrder.amount_unpaid : 0.0;
-            const fixedBaseLines = accountTaxHelpers.dispatch_taxes_into_new_base_lines(
-                baseLines,
-                this.company,
-                (baseLine, taxData) => !accountTaxHelpers.can_be_discounted(taxData.tax)
-            );
-            const baseLinesAggregatedValues = accountTaxHelpers.aggregate_base_lines_tax_details(
-                fixedBaseLines,
-                (baseLine, taxData) => true
-            );
-            const valuesPerGroupingKey =
-                accountTaxHelpers.aggregate_base_lines_aggregated_values(baseLinesAggregatedValues);
-            const fixedBaseLinesTotal = Object.values(valuesPerGroupingKey).map(
-                (v) => v.base_amount_currency + v.tax_amount_currency
-            );
-            amount = fixedBaseLinesTotal * percentage;
+            amount = (this.getDownPaymentBaseAmount(baseLines) * amount) / 100.0;
         }
 
         const downPaymentProduct = this.config.down_payment_product_id;

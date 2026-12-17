@@ -15,7 +15,9 @@ export class QuickReorder extends Interaction {
             't-on-input': this.updateQuantityAndPrice,
             't-on-keydown': this.triggerReorderOnEnter,
         },
-        '.o_wsale_quick_reorder_product_button': { 't-on-click': this.reorderProduct },
+        '.o_wsale_quick_reorder_product_button': {
+            't-on-click': this.locked(this.reorderProduct, true),
+        },
     };
 
     /**
@@ -152,6 +154,10 @@ export class QuickReorder extends Interaction {
             data['website_sale.shorter_cart_summary']
         );
         data['website_sale.cart_lines'] = markup(data['website_sale.cart_lines']);
+        data['website_sale.total'] = markup(data['website_sale.total']);
+        data['website_sale.quick_reorder_history'] = markup(
+            data['website_sale.quick_reorder_history']
+        );
 
         // Add the product to the cart and update the DOM.
         const cart = this.el.closest('#shop_cart');
@@ -165,7 +171,11 @@ export class QuickReorder extends Interaction {
         wSaleUtils.updateQuickReorderSidebar(data);
         this.services['public.interactions'].startInteractions(cart);
         this.services['public.interactions'].startInteractions(cartSummary);
-        this.services.cart.showWarning(data.warning);
+        for (const notification of data.notifications) {
+            if (notification.type === 'warning') {
+                this.services.cart.showWarning(notification.data.warning_message);
+            }
+        }
 
         // Move the focus to the next quantity input.
         this._focusNextQuantityInput(currentButtonIndex);

@@ -25,6 +25,7 @@ import {
     addGlobalFilter,
     deleteColumns,
     editGlobalFilter,
+    lockSheet,
     moveGlobalFilter,
     removeGlobalFilter,
     setCellContent,
@@ -1339,6 +1340,60 @@ test("Can undo-redo a EDIT_GLOBAL_FILTER", async function () {
     expect(model.getters.getGlobalFilters()[0].label).toBe("Cuillère");
     model.dispatch("REQUEST_REDO");
     expect(model.getters.getGlobalFilters()[0].label).toBe("Arthouuuuuur");
+});
+
+test("Can undo-redo the list field matching of a EDIT_GLOBAL_FILTER", async function () {
+    const { model } = await createSpreadsheetWithList();
+    const [listId] = model.getters.getListIds();
+    const filterId = THIS_YEAR_GLOBAL_FILTER.id;
+    await addGlobalFilter(model, THIS_YEAR_GLOBAL_FILTER, {
+        list: { [listId]: { chain: "date", type: "date" } },
+    });
+    model.dispatch("EDIT_GLOBAL_FILTER", {
+        filter: THIS_YEAR_GLOBAL_FILTER,
+        list: { [listId]: { chain: "create_date", type: "datetime" } },
+    });
+    expect(model.getters.getListFieldMatching(listId, filterId)).toEqual({
+        chain: "create_date",
+        type: "datetime",
+    });
+    model.dispatch("REQUEST_UNDO");
+    expect(model.getters.getListFieldMatching(listId, filterId)).toEqual({
+        chain: "date",
+        type: "date",
+    });
+    model.dispatch("REQUEST_REDO");
+    expect(model.getters.getListFieldMatching(listId, filterId)).toEqual({
+        chain: "create_date",
+        type: "datetime",
+    });
+});
+
+test("Can undo-redo the Odoo chart field matching of a EDIT_GLOBAL_FILTER", async function () {
+    const { model } = await createSpreadsheetWithChart();
+    const [chartId] = model.getters.getChartIds(model.getters.getActiveSheetId());
+    const filterId = THIS_YEAR_GLOBAL_FILTER.id;
+    await addGlobalFilter(model, THIS_YEAR_GLOBAL_FILTER, {
+        chart: { [chartId]: { chain: "date", type: "date" } },
+    });
+    model.dispatch("EDIT_GLOBAL_FILTER", {
+        filter: THIS_YEAR_GLOBAL_FILTER,
+        chart: { [chartId]: { chain: "create_date", type: "datetime" } },
+    });
+    expect(model.getters.getOdooChartFieldMatching(chartId, filterId)).toEqual({
+        chain: "create_date",
+        type: "datetime",
+    });
+    model.dispatch("REQUEST_UNDO");
+    expect(model.getters.getOdooChartFieldMatching(chartId, filterId)).toEqual({
+        chain: "date",
+        type: "date",
+    });
+    model.dispatch("REQUEST_REDO");
+    expect(model.getters.getOdooChartFieldMatching(chartId, filterId)).toEqual({
+        chain: "create_date",
+        type: "datetime",
+    });
 });
 
 test("Can undo-redo a MOVE_GLOBAL_FILTER", async function () {
@@ -3469,4 +3524,31 @@ test("Default value of boolean filter", () => {
         label: "Default value is empty",
     });
     expect(result.isSuccessful).toBe(true);
+});
+
+test("Can update a filter from a locked sheet", async () => {
+    const { model } = await createSpreadsheetWithPivot();
+    await addGlobalFilter(model, {
+        id: "42",
+        type: "numeric",
+        label: "Numeric Filter",
+        defaultValue: { operator: "=", targetValue: 1998 },
+    });
+    const [filter] = model.getters.getGlobalFilters();
+    lockSheet(model);
+    model.dispatch("SET_GLOBAL_FILTER_VALUE", {
+        id: filter.id,
+        value: { operator: "=", targetValue: 0 },
+    });
+    expect(model.getters.getGlobalFilterValue(filter.id)).toEqual({
+        operator: "=",
+        targetValue: 0,
+    });
+    model.dispatch("SET_MANY_GLOBAL_FILTER_VALUE", {
+        filters: [{ filterId: "42", value: { operator: "=", targetValue: 1 } }],
+    });
+    expect(model.getters.getGlobalFilterValue("42")).toEqual({
+        operator: "=",
+        targetValue: 1,
+    });
 });

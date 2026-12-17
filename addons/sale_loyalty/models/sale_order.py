@@ -80,13 +80,15 @@ class SaleOrder(models.Model):
             order.extra_total_fields = groups
 
     def _compute_gift_card_count(self):
-        gift_card_data = dict(
-            self.env["loyalty.card"]._read_group(
-                domain=[("order_id", "in", self.ids), ("program_type", "=", "gift_card")],
-                groupby=["order_id"],
-                aggregates=["__count"],
+        gift_card_data = {}
+        if self.env["loyalty.card"].has_access("read"):
+            gift_card_data = dict(
+                self.env["loyalty.card"]._read_group(
+                    domain=[("order_id", "in", self.ids), ("program_type", "=", "gift_card")],
+                    groupby=["order_id"],
+                    aggregates=["__count"],
+                )
             )
-        )
         for order in self:
             order.gift_card_count = gift_card_data.get(order, 0)
 
@@ -181,7 +183,7 @@ class SaleOrder(models.Model):
 
         _id, issued, cost = loyalty_history_data[0]
 
-        coupons = self.coupon_point_ids.coupon_id
+        coupons = self.sudo().coupon_point_ids.coupon_id
         point_name = coupons.point_name if len(coupons) == 1 else self.env._("Points")
 
         return {"point_name": point_name, "issued": issued, "cost": cost}
@@ -273,6 +275,7 @@ class SaleOrder(models.Model):
         ])
         if order_history_lines:
             order_history_lines.sudo().unlink()
+        previously_confirmed._remove_users_from_single_use_programs()
 
         # Remove any rewards
         self.order_line.filtered(lambda line: line.is_reward_line).unlink()
@@ -310,10 +313,17 @@ class SaleOrder(models.Model):
         }
 
     def _add_users_to_program(self):
-        for program, orders in self.grouped(lambda o: o.code_enabled_rule_ids.program_id).items():
-            if program.once_per_user:
-                partners = orders.partner_id
-                program.sudo().write({"partner_ids": [Command.link(p.id) for p in partners]})
+        for order in self:
+            order.code_enabled_rule_ids.program_id.filtered("once_per_user").sudo().write({
+                "partner_ids": [Command.link(order.partner_id.id)]
+            })
+
+    def _remove_users_from_single_use_programs(self):
+        """Let the customers of the given (cancelled) orders use their single-use codes again."""
+        for order in self:
+            order.code_enabled_rule_ids.program_id.filtered("once_per_user").sudo().write({
+                "partner_ids": [Command.unlink(order.partner_id.id)],
+            })
 
     def _send_reward_coupon_mail(self):
         coupons = self.env["loyalty.card"]
@@ -343,21 +353,17 @@ class SaleOrder(models.Model):
         taxes = self.fiscal_position_id.map_tax(
             product.taxes_id._filter_taxes_by_company(self.company_id)
         )
-        points = self._get_real_points_for_coupon(coupon)
-        claimable_count = (
-            float_round(
-                points / reward.required_points, precision_rounding=1, rounding_method="DOWN"
-            )
-            if not reward.clear_wallet
-            else 1
+        cost = (
+            self._get_real_points_for_coupon(coupon)
+            if reward.clear_wallet
+            else reward.required_points
         )
-        cost = points if reward.clear_wallet else claimable_count * reward.required_points
         return [
             {
                 "name": reward.description,
                 "product_id": product.id,
                 "discount": 100,
-                "product_uom_qty": reward.reward_product_qty * claimable_count,
+                "product_uom_qty": reward.reward_product_qty,
                 "reward_id": reward.id,
                 "coupon_id": coupon.id,
                 "points_cost": cost,
@@ -970,12 +976,10 @@ class SaleOrder(models.Model):
             if pe.coupon_id in coupon_points:
                 pe.points = coupon_points.pop(pe.coupon_id)
         if coupon_points:
-            self.sudo().write({
-                "coupon_point_ids": [
-                    Command.create({"coupon_id": coupon.id, "points": points})
-                    for coupon, points in coupon_points.items()
-                ]
-            })
+            self.sudo().coupon_point_ids = [
+                Command.create({"coupon_id": coupon.id, "points": points})
+                for coupon, points in coupon_points.items()
+            ]
 
     def _remove_program_from_points(self, programs):
         self.coupon_point_ids.filtered(lambda p: p.coupon_id.program_id in programs).sudo().unlink()
@@ -1004,7 +1008,7 @@ class SaleOrder(models.Model):
             command_list.extend(Command.create(vals) for vals in reward_vals[len(old_lines) :])
         elif len(reward_vals) < len(old_lines) and delete:
             command_list.extend(Command.delete(line.id) for line in old_lines[len(reward_vals) :])
-        self.write({"order_line": command_list})
+        self.order_line = command_list
         return self.env["sale.order.line"] if delete else old_lines[len(reward_vals) :]
 
     def _best_global_discount_already_applied(self, current_reward, new_reward, discountable=None):
@@ -1422,7 +1426,7 @@ class SaleOrder(models.Model):
 
         order_line_update = [Command.delete(line.id) for line in lines_to_unlink]
         if order_line_update:
-            self.write({"order_line": order_line_update})
+            self.order_line = order_line_update
         if coupons_to_unlink:
             coupons_to_unlink.sudo().unlink()
         if point_entries_to_unlink:
@@ -1497,7 +1501,7 @@ class SaleOrder(models.Model):
             # Some rules may split their points per unit / money spent
             #  (i.e. gift cards 2x50$ must result in two 50$ codes)
             rule_points = []
-            program_result = result.setdefault(program, dict())
+            program_result = result.setdefault(program, {})
             for rule in program.rule_ids:
                 # prevent bottomless ewallet spending
                 if program.program_type == "ewallet" and not program.trigger_product_ids:
@@ -1551,7 +1555,11 @@ class SaleOrder(models.Model):
                                 or line.product_uom_qty <= 0
                             ):
                                 continue
-                            line_price_total = self._get_order_line_price(line, "price_total")
+                            line_price_total = self.currency_id._convert(
+                                self._get_order_line_price(line, "price_total"),
+                                program.currency_id,
+                                self.company_id,
+                            )
                             points_per_unit = float_round(
                                 (
                                     rule.reward_point_amount
@@ -1587,6 +1595,10 @@ class SaleOrder(models.Model):
                             else 0.0
                         )
 
+                    # Points are given per amount spent in the currency of the program
+                    amount_paid = self.currency_id._convert(
+                        amount_paid, program.currency_id, self.company_id
+                    )
                     points += float_round(
                         rule.reward_point_amount * amount_paid,
                         precision_digits=2,
@@ -1836,7 +1848,6 @@ class SaleOrder(models.Model):
             invoice.action_post()
 
             if invoice._is_ready_to_be_sent():
-                invoice.is_move_sent = True  # Mark invoice as sent
                 send_context = {"allow_raising": False, "allow_fallback_pdf": True}
 
                 default_template_param = (
@@ -1851,4 +1862,6 @@ class SaleOrder(models.Model):
                     if mail_template.exists():
                         send_context["mail_template"] = mail_template
 
-                self.env["account.move.send"]._generate_and_send_invoices(invoice, **send_context)
+                self.env["account.move.send"]._generate_and_send_invoices_post_commit(
+                    invoice, **send_context
+                )

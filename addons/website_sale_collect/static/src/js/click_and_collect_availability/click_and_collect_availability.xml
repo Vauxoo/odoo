@@ -9,67 +9,18 @@
             aria-label="Shipping method"
         >
             <label
-                name="click_and_collect_availability"
-                class="o_wsale_collect_option d-flex flex-column flex-md-row align-items-md-center justify-content-between gap-2 gap-md-3 w-100 p-3 cursor-pointer"
-            >
-                <input
-                    type="radio"
-                    class="visually-hidden"
-                    name="o_wsale_collect_mode"
-                    t-att-checked="this.state.isInStoreSelected"
-                    t-on-click="() => inStoreAvailable ? this.selectPickup() : null"/>
-                <div class="small">
-                    <strong>
-                        <i class="oi oi-fw me-1" data-icon="storefront"/>
-                        <t
-                            t-if="this.state.selectedLocationData.id"
-                            t-out="this.state.selectedLocationData.name"
-                        />
-                        <t t-else="">Select a Store</t>
-                    </strong>
-                    <a
-                        t-if="inStoreAvailable and this.state.selectedLocationData.id"
-                        role="button"
-                        href="#"
-                        class="text-primary ms-1"
-                        t-att-title="this.props.showSelectStoreButton
-                            ? 'Change store' : 'See the store on the map'"
-                        t-on-click.prevent.stop="() => this.openLocationSelector()"
-                    >
-                        <i
-                            class="oi oi-fw"
-                            t-att-data-icon="this.props.showSelectStoreButton
-                                ? 'edit_square' : 'location_on'"
-                        />
-                    </a>
-                </div>
-                <div class="flex-shrink-0 small text-nowrap">
-                    <t t-if="this.availabilityFromLabel" t-set="pickupAvailableLabel">Pickup</t>
-                    <t t-else="" t-set="pickupAvailableLabel">Pickup available</t>
-                    <t t-call="website_sale_collect.StockAvailabilityMessage"
-                        available="inStoreAvailable"
-                        stockData="this.state.inStoreData.stock_data"
-                        hasOutOfStockMessage="this.state.hasOutOfStockMessage"
-                        outOfStockMessage="this.state.outOfStockMessage"
-                        availabilityFromLabel="this.availabilityFromLabel"
-                        availableLabel="pickupAvailableLabel"
-                    />
-                </div>
-            </label>
-            <label
                 name="delivery_availability"
                 t-if="Object.keys(this.state.deliveryData.stock_data || {}).length !== 0"
                 class="o_wsale_collect_option d-flex flex-column flex-md-row align-items-md-center justify-content-between gap-2 gap-md-3 w-100 p-3 cursor-pointer"
             >
                 <input
                     type="radio"
-                    class="visually-hidden"
                     name="o_wsale_collect_mode"
                     t-att-checked="!this.state.isInStoreSelected"
                     t-on-click="() => this.state.deliveryData.stock_data.in_stock ? this.selectStandardDelivery() : null"
                 />
                 <strong class="small">
-                    <i class="oi oi-fw me-1" data-icon="local_shipping"/>
+                    <i class="oi oi-fw me-1" data-icon="local_shipping" role="img" aria-hidden="true"/>
                     Shipping
                     <i
                         class="d-none d-sm-inline oi cursor-pointer ms-1"
@@ -88,6 +39,57 @@
                         outOfStockMessage="this.state.outOfStockMessage"
                         availabilityFromLabel="this.deliveryAvailabilityFromLabel"
                         availableLabel="deliveryAvailableLabel"
+                    />
+                </div>
+            </label>
+            <label
+                name="click_and_collect_availability"
+                class="o_wsale_collect_option d-flex flex-column flex-md-row align-items-md-center justify-content-between gap-2 gap-md-3 w-100 p-3 cursor-pointer"
+            >
+                <input
+                    type="radio"
+                    name="o_wsale_collect_mode"
+                    t-att-checked="this.state.isInStoreSelected"
+                    t-on-click="() => inStoreAvailable ? this.selectPickup() : null"/>
+                <div class="small">
+                    <strong>
+                        <i class="oi oi-fw me-1" data-icon="storefront" role="img" aria-hidden="true"/>
+                        <t
+                            t-if="this.state.selectedLocationData.id"
+                            t-out="this.state.selectedLocationData.name"
+                        />
+                        <t t-else="">Select a Store</t>
+                    </strong>
+                    <t t-set="changeStore">Change store</t>
+                    <t t-set="seeOnMap">See the store on the map</t>
+                    <a
+                        t-if="this.state.selectedLocationData.id"
+                        role="button"
+                        href="#"
+                        class="position-relative z-1 text-primary ms-1"
+                        t-att-title="this.props.showSelectStoreButton ? changeStore : seeOnMap"
+                        t-att-aria-label="this.props.showSelectStoreButton ? changeStore : seeOnMap"
+                        t-on-click.prevent.stop="() => this.openLocationSelector()"
+                    >
+                        <i
+                            class="oi oi-fw"
+                            t-att-data-icon="this.props.showSelectStoreButton
+                                ? 'edit_square' : 'location_on'"
+                            role="img"
+                            aria-hidden="true"
+                        />
+                    </a>
+                </div>
+                <div class="flex-shrink-0 small text-nowrap">
+                    <t t-if="this.availabilityFromLabel" t-set="pickupAvailableLabel">Pickup</t>
+                    <t t-else="" t-set="pickupAvailableLabel">Pickup available</t>
+                    <t t-call="website_sale_collect.StockAvailabilityMessage"
+                        available="inStoreAvailable"
+                        stockData="this.state.inStoreData.stock_data"
+                        hasOutOfStockMessage="this.state.hasOutOfStockMessage"
+                        outOfStockMessage="this.state.outOfStockMessage"
+                        availabilityFromLabel="this.availabilityFromLabel"
+                        availableLabel="pickupAvailableLabel"
                     />
                 </div>
             </label>

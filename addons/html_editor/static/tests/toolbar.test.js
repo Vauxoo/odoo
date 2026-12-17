@@ -1,6 +1,10 @@
 import { Editor } from "@html_editor/editor";
 import { ImageCrop } from "@html_editor/main/media/image_crop";
-import { DELAY_TOOLBAR_OPEN, ToolbarPlugin } from "@html_editor/main/toolbar/toolbar_plugin";
+import {
+    DELAY_TOOLBAR_OPEN,
+    DISABLED_NAMESPACE,
+    ToolbarPlugin,
+} from "@html_editor/main/toolbar/toolbar_plugin";
 import { nodeSize } from "@html_editor/utils/position";
 import { withSequence } from "@html_editor/utils/resource";
 import {
@@ -10,6 +14,7 @@ import {
     delay,
     describe,
     expect,
+    freezeTime,
     keyDown,
     keyUp,
     manuallyDispatchProgrammaticEvent,
@@ -36,6 +41,7 @@ import {
     patchTranslations,
     patchWithCleanup,
 } from "@web/../tests/web_test_helpers";
+import { OPEN_DELAY, SHOW_AFTER_DELAY } from "@web/core/tooltip/tooltip_plugin";
 import { range } from "@web/core/utils/numbers";
 import { fontSizeItems } from "../src/main/font/font_size_plugin";
 import { Plugin } from "../src/plugin";
@@ -57,6 +63,7 @@ import { expandToolbar } from "./_helpers/toolbar";
 import { expectElementCount } from "./_helpers/ui_expectations";
 import { insertText } from "./_helpers/user_actions";
 import { getIframeInput } from "./_helpers/iframe_input";
+import { closestElement } from "@html_editor/utils/dom_traversal";
 
 test.tags("desktop");
 test("toolbar is only visible when selection is not collapsed in desktop", async () => {
@@ -157,6 +164,21 @@ test("toolbar is also visible when selection is empty in mobile", async () => {
     await expectElementCount(".o-we-toolbar", 1);
 });
 
+test.tags("mobile");
+test("toolbar remains visible while a button tooltip is shown in mobile", async () => {
+    const { el } = await setupEditor("<p>test</p>");
+    setContent(el, "<p>[test]</p>");
+    await animationFrame();
+    await expectElementCount(".o-we-toolbar", 1);
+
+    await pointerDown(".o-we-toolbar button[name='bold']");
+    await advanceTime(SHOW_AFTER_DELAY);
+    await advanceTime(OPEN_DELAY);
+    expect(".o_popover[role=tooltip]").toHaveCount(1);
+    expect(".o-toolbar-above-keyboard").toBeVisible();
+    expect(".o-we-toolbar button[name='bold']").toBeVisible();
+});
+
 test("toolbar closes when selection leaves editor", async () => {
     const { el } = await setupEditor("<p>test</p>");
     setContent(el, "<p>[test]</p>");
@@ -236,6 +258,103 @@ test("should move focus from toolbar to editable on escape", async () => {
     await press("Escape");
     expect(getContent(el)).toBe("<p>[test]</p>");
     expect(el).toBeFocused();
+});
+
+test("clicking a toolbar button restores the focus to the editable", async () => {
+    class TestPlugin extends Plugin {
+        static id = "TestPlugin";
+        resources = {
+            user_commands: { id: "test_cmd", run: () => null },
+            toolbar_groups: withSequence(24, { id: "test_group" }),
+            toolbar_items: [
+                {
+                    id: "test_btn",
+                    groupId: "test_group",
+                    commandId: "test_cmd",
+                    description: "Test Button",
+                    icon: "square",
+                    namespaces: ["compact", "expanded"],
+                },
+            ],
+        };
+    }
+    const { el } = await setupEditor("<p>[test]</p>", {
+        config: { includePlugins: [TestPlugin] },
+    });
+    await contains(".o-we-toolbar .btn[name='test_btn']").click();
+    expect(el).toBeFocused();
+});
+
+test("a toolbar button with opensUi does not restore the focus to the editable", async () => {
+    class TestPlugin extends Plugin {
+        static id = "TestPlugin";
+        resources = {
+            user_commands: { id: "test_cmd", run: () => null },
+            toolbar_groups: withSequence(24, { id: "test_group" }),
+            toolbar_items: [
+                {
+                    id: "test_btn",
+                    groupId: "test_group",
+                    commandId: "test_cmd",
+                    description: "Test Button",
+                    icon: "square",
+                    namespaces: ["compact", "expanded"],
+                    opensUi: true,
+                },
+            ],
+        };
+    }
+    const { el } = await setupEditor("<p>[test]</p>", {
+        config: { includePlugins: [TestPlugin] },
+    });
+    await contains(".o-we-toolbar .btn[name='test_btn']").click();
+    expect(el).not.toBeFocused();
+    expect(".o-we-toolbar .btn[name='test_btn']").toBeFocused();
+});
+
+test.tags("desktop");
+test("expanding toolbar from table cell selection should focus first expanded button", async () => {
+    const contentBefore = unformat(`
+        <table class="table table-bordered o_table">
+            <tbody>
+                <tr>
+                    <td><p>[<br></p></td>
+                    <td><p>]<br></p></td>
+                </tr>
+                <tr>
+                    <td><p><br></p></td>
+                    <td><p><br></p></td>
+                </tr>
+            </tbody>
+        </table>
+    `);
+    await setupEditor(contentBefore);
+    await waitFor(".o-we-toolbar");
+
+    expect(".o-we-toolbar").toHaveAttribute("data-namespace", "table");
+    await expandToolbar();
+
+    expect(".o-we-toolbar").toHaveAttribute("data-namespace", "expanded");
+    const toolbarBtns = queryAll(".o-we-toolbar button:not([disabled])");
+    expect(toolbarBtns[0]).toBeFocused();
+});
+
+test.tags("desktop");
+test("selecting table cells containing text and an image shows the table toolbar", async () => {
+    await setupEditor(
+        unformat(`
+            <table class="table table-bordered o_table">
+                <tbody>
+                    <tr>
+                        <td><p>[ab</p></td>
+                        <td><p><img class="img-fluid" src="/web/static/img/logo.png">]</p></td>
+                    </tr>
+                </tbody>
+            </table>
+        `)
+    );
+    await waitFor(".o-we-toolbar");
+    expect(".o-we-toolbar").toHaveAttribute("data-namespace", "table");
 });
 
 test.tags("desktop");
@@ -712,7 +831,7 @@ test("toolbar works: apply custom font size on a selection inside block default 
 });
 
 test("toolbar works: show the correct text alignment", async () => {
-    const { el } = await setupEditor("<p>[test</p><p><br>]</p>");
+    const { el } = await setupEditor("<p>[test</p><p>]<br></p>");
     await expandToolbar();
     expect("button[name='text_align']").toHaveCount(1);
     expect("button[name='text_align'] span").toHaveInnerHTML(
@@ -720,9 +839,7 @@ test("toolbar works: show the correct text alignment", async () => {
     );
     await click("button[name='text_align']");
     await contains(".o-we-toolbar-dropdown .btn[data-icon='format_align_right']").click();
-    expect(getContent(el)).toBe(
-        `<p style="text-align: end;">[test</p><p style="text-align: end;"><br>]</p>`
-    );
+    expect(getContent(el)).toBe(`<p style="text-align: end;">[test</p><p>]<br></p>`);
     expect("button[name='text_align'] span").toHaveInnerHTML(
         `<i class="oi" data-icon="format_align_right"> </i>`
     );
@@ -809,7 +926,7 @@ test("should not create empty extra nodes while changing format of link", async 
     await waitFor(".o_font_size_selector_menu .dropdown-item:contains('80')");
     await contains(".o_font_size_selector_menu .dropdown-item:contains('80')").click();
     expect(getContent(el)).toBe(
-        `<p>\ufeff[<a href="http://test.com" class="display-1-fs">\ufefftest.com\ufeff</a>\ufeff]</p>`
+        `<p>[\ufeff<a href="http://test.com"><span class="display-1-fs">\ufefftest.com\ufeff</span></a>\ufeff]</p>`
     );
 });
 
@@ -830,7 +947,7 @@ test("should not create empty extra nodes while changing format of link on mobil
     await waitFor(".o_font_size_selector_menu .dropdown-item:contains('80')");
     await contains(".o_font_size_selector_menu .dropdown-item:contains('80')").click();
     expect(getContent(el)).toBe(
-        `<p>\ufeff[<a href="http://test.com" class="display-1-fs">\ufefftest.com\ufeff</a>\ufeff]</p>`
+        `<p>[\ufeff<a href="http://test.com"><span class="display-1-fs">\ufefftest.com\ufeff</span></a>\ufeff]</p>`
     );
 });
 
@@ -1011,26 +1128,26 @@ test("toolbar works: ArrowUp/Down moves focus to font size dropdown on mobile", 
 test.tags("desktop");
 test("toolbar should not open on keypress tab inside table", async () => {
     const contentBefore = unformat(`
-        <table>
+        <div class="o_table_wrapper"><table>
             <tbody>
                 <tr>
                     <td><p>[]ab</p></td>
                     <td><p>cd</p></td>
                 </tr>
             </tbody>
-        </table>
+        </table></div>
     `);
     const contentAfter = unformat(`
         <p data-selection-placeholder=""><br></p>
-        <table>
+        <div class="o_table_wrapper"><table>
             <tbody>
                 <tr>
                     <td><p>ab</p></td>
                     <td><p>cd[]</p></td>
                 </tr>
             </tbody>
-        </table>
-        <p data-selection-placeholder=""><br></p>
+        </table></div>
+        <p data-selection-placeholder="" style="margin: -9px 0px 8px;"><br></p>
     `);
 
     const { el } = await setupEditor(contentBefore);
@@ -1042,7 +1159,7 @@ test("toolbar should not open on keypress tab inside table", async () => {
 
 test("toolbar open on single selected cell in table", async () => {
     const contentBefore = unformat(`
-        <table class="table table-bordered o_table">
+        <div class="o_table_wrapper"><table class="table table-bordered o_table">
             <tbody>
                 <tr>
                     <td><p>[]<br></p></td>
@@ -1053,7 +1170,7 @@ test("toolbar open on single selected cell in table", async () => {
                     <td><p><br></p></td>
                 </tr>
             </tbody>
-        </table>
+        </table></div>
     `);
 
     const { el } = await setupEditor(contentBefore);
@@ -1283,26 +1400,26 @@ test("should select table single formatted cell when entire content is selected 
 test.tags("desktop");
 test("toolbar should close on keypress tab inside table", async () => {
     const contentBefore = unformat(`
-        <table>
+        <div class="o_table_wrapper"><table>
             <tbody>
                 <tr>
                     <td><p>[ab]</p></td>
                     <td><p>cd</p></td>
                 </tr>
             </tbody>
-        </table>
+        </table></div>
     `);
     const contentAfter = unformat(`
         <p data-selection-placeholder=""><br></p>
-        <table>
+        <div class="o_table_wrapper"><table>
             <tbody>
                 <tr>
                     <td><p>ab</p></td>
                     <td><p>cd[]</p></td>
                 </tr>
             </tbody>
-        </table>
-        <p data-selection-placeholder=""><br></p>
+        </table></div>
+        <p data-selection-placeholder="" style="margin: -9px 0px 8px;"><br></p>
     `);
 
     const { el } = await setupEditor(contentBefore);
@@ -1341,7 +1458,7 @@ test("toolbar works: show the correct vertical alignment", async () => {
     expect(getContent(el)).toBe(
         unformat(`
             <p data-selection-placeholder=""><br></p>
-            <table class="table table-bordered o_table o_selected_table">
+            <div class="o_table_wrapper"><table class="table table-bordered o_table o_selected_table">
                 <tbody>
                     <tr style="height: 100px;">
                         <td class="o_selected_td" style="vertical-align: middle;">[1</td>
@@ -1354,7 +1471,7 @@ test("toolbar works: show the correct vertical alignment", async () => {
                         <td>6</td>
                     </tr>
                 </tbody>
-            </table>
+            </table></div>
             <p data-selection-placeholder="" style="margin: -9px 0px 8px;"><br></p>
         `)
     );
@@ -1387,7 +1504,7 @@ test("toolbar works: show the correct vertical alignment after undo/redo", async
     expect(getContent(el)).toBe(
         unformat(`
             <p data-selection-placeholder=""><br></p>
-            <table class="table table-bordered o_table o_selected_table">
+            <div class="o_table_wrapper"><table class="table table-bordered o_table o_selected_table">
                 <tbody>
                     <tr style="height: 100px;">
                         <td>1</td>
@@ -1398,7 +1515,7 @@ test("toolbar works: show the correct vertical alignment after undo/redo", async
                         <td class="o_selected_td" style="vertical-align: bottom;">4]</td>
                     </tr>
                 </tbody>
-            </table>
+            </table></div>
             <p data-selection-placeholder="" style="margin: -9px 0px 8px;"><br></p>
         `)
     );
@@ -1408,7 +1525,7 @@ test("toolbar works: show the correct vertical alignment after undo/redo", async
     expect(getContent(el)).toBe(
         unformat(`
             <p data-selection-placeholder=""><br></p>
-            <table class="table table-bordered o_table">
+            <div class="o_table_wrapper"><table class="table table-bordered o_table">
                 <tbody>
                     <tr style="height: 100px;">
                         <td>1</td>
@@ -1419,7 +1536,7 @@ test("toolbar works: show the correct vertical alignment after undo/redo", async
                         <td>4]</td>
                     </tr>
                 </tbody>
-            </table>
+            </table></div>
             <p data-selection-placeholder="" style="margin: -9px 0px 8px;"><br></p>
         `)
     );
@@ -1429,7 +1546,7 @@ test("toolbar works: show the correct vertical alignment after undo/redo", async
     expect(getContent(el)).toBe(
         unformat(`
             <p data-selection-placeholder=""><br></p>
-            <table class="table table-bordered o_table o_selected_table">
+            <div class="o_table_wrapper"><table class="table table-bordered o_table o_selected_table">
                 <tbody>
                     <tr style="height: 100px;">
                         <td>1</td>
@@ -1440,7 +1557,7 @@ test("toolbar works: show the correct vertical alignment after undo/redo", async
                         <td class="o_selected_td" style="vertical-align: bottom;">4]</td>
                     </tr>
                 </tbody>
-            </table>
+            </table></div>
             <p data-selection-placeholder="" style="margin: -9px 0px 8px;"><br></p>
         `)
     );
@@ -1470,10 +1587,10 @@ test("toolbar correctly show namespace button group and stop showing when namesp
     class TestPlugin extends Plugin {
         static id = "TestPlugin";
         resources = {
-            toolbar_namespace_providers: [
-                (nodeList) =>
-                    nodeList.find((node) => node.tagName === "DIV") ? "aNamespace" : undefined,
-            ],
+            properties: {
+                predicate: (node) => closestElement(node, ".test_namespace"),
+                toolbar: "aNamespace",
+            },
             user_commands: { id: "test_cmd", run: () => null },
             toolbar_groups: withSequence(24, { id: "test_group", namespaces: ["aNamespace"] }),
             toolbar_items: [
@@ -1488,9 +1605,10 @@ test("toolbar correctly show namespace button group and stop showing when namesp
             ],
         };
     }
-    const { el } = await setupEditor("<div>[<section><p>abc</p></section><div>d]ef</div></div>", {
-        config: { includePlugins: [TestPlugin] },
-    });
+    const { el } = await setupEditor(
+        `<div class="test_namespace">[<section><p>abc</p></section><div>d]ef</div></div>`,
+        { config: { includePlugins: [TestPlugin] } }
+    );
     await expectElementCount(".o-we-toolbar .btn-group[name='test_group']", 1);
     setContent(el, "<div><section><p>[abc]</p></section><div>def</div></div>");
     await expectElementCount(".o-we-toolbar .btn-group[name='test_group']", 0);
@@ -1830,10 +1948,23 @@ test("toolbar buttons should have title attribute with translated text", async (
 
     await waitFor(".o-we-toolbar");
 
-    // Check that every button has a title attribute with the translated description
+    // Check that every button has a title attribute with the translated description,
+    // followed by its shortcut if it has one
     for (const button of queryAll(".o-we-toolbar button")) {
-        expect(button).toHaveAttribute("title", "Translated");
+        expect(button).toHaveAttribute("title", /^Translated( \(.+\))?$/);
     }
+});
+
+test("toolbar button titles show the shortcut with the macOS key names", async () => {
+    mockUserAgent("mac");
+    await setupEditor("<p><strong>[test]</strong></p>");
+    await expandToolbar();
+    expect(".btn[name='bold']").toHaveAttribute("title", "Bold (⌘ + B)");
+    expect(".btn[name='remove_format']").toHaveAttribute("title", "Remove Format");
+
+    click(".btn[name='list_selector'].dropdown-toggle");
+    await waitFor(".btn[name='bulleted_list']");
+    expect(".btn[name='bulleted_list']").toHaveAttribute("title", "Bulleted list (⌘ + Shift + 8)");
 });
 
 test.tags("desktop");
@@ -1898,9 +2029,7 @@ test("toolbar should close on edit link from preview", async () => {
 
 test.tags("desktop");
 test("close the toolbar if the selection contains any nodes (traverseNode = [], ignore zws)", async () => {
-    const { el } = await setupEditor(
-        `<p>ab<strong data-oe-zws-empty-inline="">\u200B</strong>cd</p>`
-    );
+    const { el } = await setupEditor(`<p>ab<strong data-oe-zws-empty-inline=""></strong>cd</p>`);
     await expectElementCount(".o-we-toolbar", 0);
 
     setContent(el, `<p>a[b<strong data-oe-zws-empty-inline="">\u200B</strong>c]d</p>`);
@@ -1963,13 +2092,7 @@ test("toolbar shouldn't be visible if namespace === disabled", async () => {
     const { el } = await setupEditor("<p>[test]<img></p>", {
         config: {
             resources: {
-                toolbar_namespace_providers: [
-                    withSequence(1, (targetedNodes) =>
-                        targetedNodes.find((node) => node.tagName === "IMG")
-                            ? "disabled"
-                            : undefined
-                    ),
-                ],
+                properties: withSequence(1, { predicate: "IMG", toolbar: DISABLED_NAMESPACE }),
             },
         },
     });
@@ -2159,6 +2282,9 @@ describe("toolbar open and close on user interaction", () => {
 
             // Double click: first click is synchronous, second schedules debounced update
             await firstClick(p);
+            // Freeze time so the clock only moves with advanceTime, not with real time.
+            // Done after the first click, which waits for its update on the real clock.
+            freezeTime();
             await secondClick(p);
             expect(getContent(el)).toBe("<p>[test] text</p>");
             expect.verifySteps(["updateToolbar", "triggerDebouncedUpdateToolbar"]);

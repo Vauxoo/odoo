@@ -19,7 +19,6 @@ import {
     defineModels,
     editSearch,
     fields,
-    getDropdownMenu,
     getFacetTexts,
     getService,
     makeServerError,
@@ -342,8 +341,8 @@ test("do not send context in unity spec if field is invisible", async () => {
 });
 
 test("[Offline] many2one", async () => {
-    const setOffline = mockOffline();
-    onRpc("web_save", () => expect.step(`web_save`));
+    const setOffline = mockOffline((route) => expect.step(`offline: ${route}`));
+    onRpc("web_save_offline", () => expect.step(`web_save_offline`));
 
     Partner._views = {
         form: '<form> <field name="trululu"/> </form>',
@@ -413,11 +412,16 @@ test("[Offline] many2one", async () => {
     await setOffline(false);
 
     expect(getService(OfflinePlugin).isOffline()).toBe(false);
-    await expect.waitForSteps(["web_save"]); // We sync when the connection returns
+    await expect.waitForSteps([
+        "offline: /web/dataset/call_kw/partner/web_name_search",
+        "offline: /web/dataset/call_kw/partner/web_name_search",
+        "offline: /web/dataset/call_kw/partner/web_save",
+        "web_save_offline", // We sync when the connection returns
+    ]);
 });
 
 test("[Offline] many2one autopopulated", async () => {
-    const setOffline = mockOffline();
+    const setOffline = mockOffline((route) => expect.step(`offline: ${route}`));
 
     await mountView({
         resModel: "partner",
@@ -437,6 +441,7 @@ test("[Offline] many2one autopopulated", async () => {
 
     await contains(".o_field_many2one input").click();
     expect(queryAllTexts(`.o-autocomplete.dropdown li`)).toEqual(["first record", "aaa"]);
+    expect.verifySteps(["offline: /web/dataset/call_kw/partner/web_name_search"]);
 });
 
 test("many2ones in form views with show_address", async () => {
@@ -1622,7 +1627,7 @@ test("list: quick create then save directly", async () => {
     await runAllTimers();
     await contains(".o_m2o_dropdown_option_create").click();
 
-    await contains(".o_list_button_save").click();
+    await contains(".o_form_button_save").click();
 
     // should wait for the name_create before creating the record
     expect.verifySteps(["name_create"]);
@@ -3108,6 +3113,45 @@ test("select a value by pressing TAB on a many2one with onchange", async () => {
     expect(".modal").toHaveCount(0);
 });
 
+test("clear a many2one after selecting a value with the keyboard", async () => {
+    Partner._onChanges = {
+        trululu: () => {},
+    };
+    onRpc("onchange", ({ args }) => {
+        expect.step(`onchange: ${args[1].trululu}`);
+    });
+
+    await mountView({
+        type: "form",
+        resModel: "partner",
+        resId: 1,
+        arch: `
+            <form>
+                <field name="trululu" />
+                <field name="name" readonly="trululu" />
+            </form>`,
+    });
+    expect(".o_field_widget[name=name] input").toHaveCount(0);
+
+    await contains(".o_field_many2one input").clear({ confirm: "blur" });
+    expect.verifySteps(["onchange: false"]);
+    expect(".o_field_widget[name=name] input").toHaveCount(1);
+
+    await contains(".o_field_many2one input").edit("first", { confirm: false });
+    await runAllTimers();
+    await press("Enter");
+    await animationFrame();
+    expect(".o_field_many2one input").toHaveValue("first record");
+    expect.verifySteps(["onchange: 1"]);
+    expect(".o_field_widget[name=name] input").toHaveCount(0);
+
+    // clear it again without leaving the input in between
+    await contains(".o_field_many2one input").clear({ confirm: "blur" });
+    expect(".o_field_many2one input").toHaveValue("");
+    expect.verifySteps(["onchange: false"]);
+    expect(".o_field_widget[name=name] input").toHaveCount(1);
+});
+
 test("leaving a many2one by pressing tab", async () => {
     await mountView({
         type: "form",
@@ -3493,11 +3537,8 @@ test("search more in many2one: dropdown click", async () => {
     await runAllTimers();
     await contains(`.o_field_widget[name="trululu"] .o_m2o_dropdown_option_search_more`).click();
 
-    // dropdown selector
-    const searchDropdown = ".o_control_panel_actions .o-dropdown";
-    await contains(searchDropdown).click();
-    expect(searchDropdown).toHaveClass("show");
-    expect(getDropdownMenu(searchDropdown)).toBeVisible();
+    await contains(".modal .o_searchview_input").click();
+    expect(".o_search_bar_menu").toBeVisible();
 });
 
 test("updating a many2one from a many2many", async () => {
@@ -3725,6 +3766,86 @@ test("focus when closing many2one modal in many2one modal", async () => {
     // Close first modal
     await contains(".o_dialog:eq(1) button[class='btn-close']").click();
     expect(".o_dialog").toHaveCount(1);
+});
+
+test("closing the many2one modal does not focus the field if it becomes readonly", async () => {
+    onRpc("get_formview_id", () => false);
+
+    await mountViewInDialog({
+        type: "form",
+        resModel: "partner",
+        arch: `<form><field name="trululu" readonly="id"/></form>`,
+    });
+    expect(".modal").toHaveCount(1);
+
+    // Select many2one record
+    await selectFieldDropdownItem("trululu", "first record");
+    expect(".o_field_widget[name=trululu] input").toHaveCount(1);
+
+    // Open many2one modal
+    await contains(".o_field_widget[name=trululu] .o_external_button", { visible: false }).click();
+    expect(".modal").toHaveCount(2);
+
+    // Close modal without focusing readonly field
+    await contains(".o_dialog:not(.o_inactive_modal) .btn-close").click();
+    expect(".o_field_widget[name=trululu]").toHaveClass("o_readonly_modifier");
+});
+
+test("saving many2one dialog does not discard pending changes on child line dialog", async () => {
+    Turtle._records[1].turtle_trululu = 1;
+    Partner._views = {
+        form: `<form><field name="name"/></form>`,
+    };
+
+    onRpc("get_formview_id", () => false);
+    onRpc("web_read", ({ model }) => {
+        expect.step(`web_read ${model}`);
+    });
+    onRpc("web_save", ({ model }) => {
+        expect.step(`web_save ${model}`);
+    });
+
+    await mountView({
+        type: "form",
+        resModel: "partner",
+        resId: 1,
+        arch: `
+            <form>
+                <field name="turtles">
+                    <list>
+                        <field name="name"/>
+                        <field name="turtle_trululu"/>
+                    </list>
+                    <form>
+                        <field name="name"/>
+                        <field name="turtle_trululu"/>
+                    </form>
+                </field>
+            </form>`,
+    });
+
+    expect.verifySteps(["web_read partner"]);
+    await contains(".o_data_row:eq(0) .o_data_cell[name=name]").click();
+    expect(".o_dialog").toHaveCount(1);
+    expect(".o_dialog .o_field_widget[name=turtle_trululu] input").toHaveValue("first record");
+    expect.verifySteps(["web_read turtle"]);
+
+    await contains(".o_dialog .o_field_widget[name=name] input").edit("modified line name");
+
+    await contains(".o_dialog .o_field_widget[name=turtle_trululu] .o_external_button", {
+        visible: false,
+    }).click();
+    expect(".o_dialog").toHaveCount(2);
+
+    await contains(".o_dialog:eq(1) .o_field_widget[name=name] input").edit("updated related name");
+    await contains(".o_dialog:eq(1) footer .o_form_button_save").click();
+    expect(".o_dialog").toHaveCount(1);
+    expect.verifySteps(["web_read partner", "web_save partner", "web_read turtle"]);
+
+    expect(".o_dialog .o_field_widget[name=name] input").toHaveValue("modified line name");
+    expect(".o_dialog .o_field_widget[name=turtle_trululu] input").toHaveValue(
+        "updated related name"
+    );
 });
 
 test("search more pager is reset when doing a new search", async () => {

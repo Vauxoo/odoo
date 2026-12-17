@@ -1,15 +1,10 @@
 import { BuilderAction } from "@html_builder/core/builder_action";
 import { ClassAction } from "@html_builder/core/core_builder_action_plugin";
-import { Plugin } from "@html_editor/plugin";
+import { Plugin, shared } from "@html_editor/plugin";
 import { _t } from "@web/core/l10n/translation";
 import { registry } from "@web/core/registry";
 import { ImagePositionOverlay } from "@html_builder/plugins/image/image_position_overlay";
 import { onceAllImagesLoaded } from "@website/utils/images";
-
-/**
- * @typedef { Object } CardImageOptionShared
- * @property { CardImageOptionPlugin['adaptRatio'] } adaptRatio
- */
 
 const ratiosOnlySupportedForTopBottomImage = [
     "ratio ratio-4x3",
@@ -35,7 +30,7 @@ const cardImageSelector = ".o_card_img_wrapper > .o_card_img";
 export class CardImageOptionPlugin extends Plugin {
     static id = "cardImageOption";
     static dependencies = ["remove", "history", "builderOptions"];
-    static shared = ["adaptRatio", "getDelta"];
+    static shared = shared(["adaptRatio", "getDelta"]);
     /** @type {import("plugins").WebsiteResources} */
     resources = {
         clone_disabled_reason_providers: (el) => {
@@ -43,11 +38,7 @@ export class CardImageOptionPlugin extends Plugin {
                 return _t("You cannot duplicate this image.");
             }
         },
-        is_node_removable_predicates: (node) => {
-            if (node.matches?.(cardImageSelector)) {
-                return false;
-            }
-        },
+        properties: { predicate: cardImageSelector, removable: false },
         builder_actions: {
             SetCoverImagePositionAction,
             RemoveCoverImageAction,

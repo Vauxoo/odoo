@@ -5,7 +5,7 @@ from uuid import uuid4
 from odoo import api, fields, models
 from odoo.exceptions import ValidationError
 from odoo.fields import Domain
-from odoo.tools import float_compare, format_amount
+from odoo.tools import float_compare, float_is_zero, format_amount
 
 
 class LoyaltyCard(models.Model):
@@ -37,7 +37,9 @@ class LoyaltyCard(models.Model):
     currency_id = fields.Many2one(related="program_id.currency_id")
     # Reserved for this partner if non-empty
     partner_id = fields.Many2one(comodel_name="res.partner", index=True)
-    points = fields.Float(compute="_compute_points", search="_search_points")
+    points = fields.Float(
+        compute="_compute_points", inverse="_inverse_points", search="_search_points"
+    )
     point_name = fields.Char(related="program_id.portal_point_name", readonly=True)
     points_display = fields.Char(compute="_compute_points_display")
 
@@ -101,6 +103,21 @@ class LoyaltyCard(models.Model):
         points_per_card = self.env["loyalty.history"]._get_points_by_card(self)
         for card, points in points_per_card.items():
             card.points = points
+
+    def _inverse_points(self):
+        """Store the balance written on the card as a point movement in its history.
+
+        The field isn't shown in any view, but its inverse method is necessary to
+        enable loyalty card imports.
+        """
+        balances = self.env["loyalty.history"]._get_points_by_card(self)
+        points_per_card = {}
+        for card in self:
+            difference = card.points - balances[card]
+            if not float_is_zero(difference, precision_digits=2):
+                points_per_card[card] = difference
+        if points_per_card:
+            self._adjust_points(points_per_card, self.env._("Manual Adjustment"))
 
     @api.depends("points", "point_name")
     def _compute_points_display(self):
@@ -264,14 +281,17 @@ class LoyaltyCard(models.Model):
         }
 
     def _adjust_points(self, diff, description, order_model=False, order_id=False):
-        """Create the loyalty history line(s) needed to change this card's balance by difference.
+        """Create the loyalty history lines needed to change the balance of the given cards.
 
-        :param float diff: amount to adjust the card's balance by.
-        :param str description: description stored on the created history line(s)
+        :param dict diff: amount to adjust the balance by, per card (``{card: amount}``)
+        :param str description: description stored on the created history lines
         :param str order_model: model name of the record that triggered this adjustment, if any
         :param int order_id: id of the record that triggered this adjustment, if any
         """
-        self.ensure_one()
         values = {"description": description, "order_model": order_model, "order_id": order_id}
         LoyaltyHistory = self.env["loyalty.history"]
-        return LoyaltyHistory.create(LoyaltyHistory._get_history_lines_values(self, values, diff))
+        return LoyaltyHistory.create([
+            line_values
+            for card, amount in diff.items()
+            for line_values in LoyaltyHistory._get_history_lines_values(card, values, amount)
+        ])

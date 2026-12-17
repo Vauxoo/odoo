@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <odoo>
     <record id="action_picking_type_list" model="ir.actions.act_window">
-        <field name="name">Operations Types</field>
+        <field name="name">Operation Types</field>
         <field name="res_model">stock.picking.type</field>
         <field name="view_mode">list,form</field>
         <field name="help" type="html">
@@ -30,7 +30,7 @@
         </field>
     </record>
 
-    <menuitem id="menu_pickingtype" name="Operations Types" parent="stock.menu_warehouse_config" action="action_picking_type_list" sequence="2"/>
+    <menuitem id="menu_pickingtype" name="Operation Types" parent="stock.menu_warehouse_config" action="action_picking_type_list" sequence="2"/>
 
     <menuitem
         action="stock_picking_type_action"
@@ -62,11 +62,11 @@
             <list string="Operation Types">
                 <field name="sequence" widget="handle"/>
                 <field name="name"/>
-                <field name="active" column_invisible="True"/>
+                <field name="active" column_invisible="True"/> <!-- used to allow displaying archived picking types via the Archived filter -->
                 <field name="warehouse_id" groups="stock.group_stock_multi_warehouses"/>
                 <field name="sequence_id" groups="base.group_no_one"/>
                 <field name="company_id" groups="base.group_multi_company"/>
-                <field name="company_id" groups="!base.group_multi_company" column_invisible="True"/>
+                <field name="company_id" groups="!base.group_multi_company" column_invisible="True"/> <!-- kept present for single-company users while hidden -->
             </list>
         </field>
     </record>
@@ -79,16 +79,15 @@
                 <sheet>
                     <widget name="web_ribbon" title="Archived" bg_color="text-bg-danger" invisible="active"/>
                     <label for="name"/>
-                    <h1><field name="name" placeholder="e.g. Receptions"/></h1>
+                    <h1><field name="name" placeholder="e.g. Receipts"/></h1>
                     <notebook>
                         <page name="general" string="General">
                             <group name="first">
                                 <group>
                                     <field name="code"/>
-                                    <field name="active" invisible="1"/>
-                                    <field name="company_id" invisible="1"/>
-                                    <field name="hide_reservation_method" invisible="1"/>
-                                    <field name="show_picking_type" invisible="1"/>
+                                    <field name="active" invisible="1"/> <!-- drives web_ribbon invisible -->
+                                    <field name="company_id" invisible="1"/> <!-- used as options domain context and shown conditionally below -->
+                                    <field name="show_picking_type" invisible="1"/> <!-- read by kanban template to conditionally render the card -->
                                     <field name="sequence_id" groups="base.group_no_one"/>
                                     <field name="sequence_code" required="1"/>
                                     <field name="warehouse_id" groups="stock.group_stock_multi_warehouses" force_save="1"/>
@@ -102,7 +101,7 @@
                                 </group>
                                 <group>
                                     <field name="company_id" groups="base.group_multi_company" options="{'no_create': True}"/>
-                                    <field invisible="not show_return_picking_type" name="return_picking_type_id" string="Returns Type"/>
+                                    <field invisible="not show_return_picking_type" name="return_picking_type_id" string="Return Type"/>
                                     <field name="create_backorder"/>
                                     <field name="move_type" help="Unless previously specified by the source document, this will be the default shipping policy for this operation type." invisible="code != 'internal'"/>
                                 </group>
@@ -200,7 +199,15 @@
                                         Odoo opens a PDF preview by default. If you (Enterprise users only) want to print instantly,
                                         install the IoT App on a computer that is on the same local network as the
                                         barcode operator and configure the routing of the reports.
-                                        <widget name="documentation_link" path="/applications/productivity/iot/devices/printer.html" label=" Documentation" icon="arrow_forward"/>
+                                        <a
+                                            href="/web/documentation/applications/productivity/iot/devices/printer.html"
+                                            class="o_doc_link"
+                                            target="_blank"
+                                            aria-label="Documentation"
+                                        >
+                                            <span>Documentation</span>
+                                            <i class="oi ps-1" data-icon="arrow_forward" aria-hidden="true"/>
+                                        </a>
                                     </div>
                                     <field name="auto_print_delivery_slip" string="Delivery Slip"/>
                                     <field name="auto_print_return_slip" string="Return Slip"/>
@@ -287,11 +294,11 @@
                             <field t-if="selection_mode" class="fw-bold fs-4" name="name"/>
                             <field name="warehouse_id" class="d-block" groups="stock.group_stock_multi_warehouses"/>
                             <div t-if="!selection_mode" class="row mt-3">
-                                <div class="col-6">
+                                <div class="col-6 d-flex flex-wrap align-items-start row-gap-1 column-gap-2">
                                     <button t-if="record.count_picking_batch.raw_value > 0"
                                             name="action_batch" type="object"
                                             groups="stock.group_stock_picking_batch"
-                                            class="btn btn-primary me-2">
+                                            class="btn btn-primary">
                                         <field name="count_picking_batch"/> Batches
                                     </button>
                                     <button name="get_action_picking_tree_ready" type="object"

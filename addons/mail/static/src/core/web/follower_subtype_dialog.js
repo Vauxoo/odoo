@@ -43,6 +43,13 @@ export class FollowerSubtypeDialog extends Component {
         return this.subtypes().some((subtype) => subtype.in(this.props.follower.subtype_ids));
     }
 
+    /** Name of the follower, followed by their email when set. */
+    followerLabel() {
+        const { displayName, partner_id } = this.props.follower;
+        const email = partner_id.displayEmail;
+        return email ? `${displayName} (${email})` : displayName;
+    }
+
     /** @param {Event} ev */
     onChangeAllCheckbox(ev) {
         for (const subtype of this.subtypes()) {
@@ -67,7 +74,7 @@ export class FollowerSubtypeDialog extends Component {
     }
 
     async onClickUpdateAll() {
-        this.store.env.services.dialog.add(ConfirmationDialog, {
+        this.store.dialog.add(ConfirmationDialog, {
             body: _t(
                 'Are you sure you want to mass-update notifications preferences of all existing records of the %(parent_model_name)s "%(parent_record_name)s"?',
                 {
@@ -92,7 +99,7 @@ export class FollowerSubtypeDialog extends Component {
         );
         let followerRemoved = false;
         if (updateAll) {
-            await this.env.services.orm.call(
+            await this.store.orm.call(
                 thread.model,
                 "message_update_siblings_subscription",
                 [[thread.id]],
@@ -105,7 +112,7 @@ export class FollowerSubtypeDialog extends Component {
             await this.props.follower.remove();
             followerRemoved = true;
         } else {
-            await this.env.services.orm.call(thread.model, "message_subscribe", [[thread.id]], {
+            await this.store.orm.call(thread.model, "message_subscribe", [[thread.id]], {
                 partner_ids: [this.props.follower.partner_id.id],
                 subtype_ids: selectedSubtypes.map((subtype) => subtype.id),
             });
@@ -121,13 +128,9 @@ export class FollowerSubtypeDialog extends Component {
                       follower_name: followerName,
                   });
         }
-        this.env.services.notification.add(message, { type: "success" });
+        this.store.notification.add(message, { type: "success" });
         this.props.onFollowerChanged(thread);
         this.props.close();
-    }
-
-    get title() {
-        return _t("Notification Preferences");
     }
 
     get isParentModel() {

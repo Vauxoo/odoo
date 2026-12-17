@@ -26,15 +26,18 @@ import { escapeRegExp, nbsp } from "@web/core/utils/strings";
 import { getOrigin } from "@web/core/utils/urls";
 import { setAttributes } from "@web/core/utils/xml";
 
-const urlRegexp =
+export const urlRegexp =
     /\b(?:https?:\/\/\d{1,3}(?:\.\d{1,3}){3}|(?:https?:\/\/|(?:www\.))[-a-z0-9@:%._+~#=\u00C0-\u024F\u1E00-\u1EFF]{1,256}(?:\.{1})?(?:[a-z]{2,13}))\b(?:[-a-z0-9@:%_+~#?&[\]^|{}`\\'$//=\u00C0-\u024F\u1E00-\u1EFF]|[.]*[-a-z0-9@:%_+~#?&[\]^|{}`\\'$//=\u00C0-\u024F\u1E00-\u1EFF]|,(?!$| )|\.(?!$| |\.)|;(?!$| ))*/gi;
-const messageUrlRegExp = new RegExp(`^${escapeRegExp(getOrigin())}/mail/message/(\\d+)$`);
+export const messageUrlRegExp = new RegExp(`^${escapeRegExp(getOrigin())}/mail/message/(\\d+)$`);
+const recordUrlRegExp = new RegExp(`^${escapeRegExp(getOrigin())}/odoo/\\S+$`);
 const MENTION_CLASSNAMES = new Set([
     "o_mail_redirect",
     "o_message_redirect",
     "o_channel_redirect",
     "o-discuss-mention",
 ]);
+const JS_HANDLED_LINK_ATTRIBUTES = new Set(["oeId", "oeModel", "oeType"]);
+const INLINE_FORMAT_TAGS = new Set(["B", "CODE", "EM", "I", "S", "STRONG", "U"]);
 
 /**
  * @param {string|ReturnType<markup>} rawBody
@@ -139,6 +142,56 @@ function _parseAndTransform(nodes, transformFunction) {
 }
 
 /**
+ * Marks the link to a message of this database, and tells whether it is one.
+ *
+ * @param {HTMLAnchorElement} link
+ */
+export function markMessageLink(link) {
+    const messageId = messageUrlRegExp.exec(link.getAttribute("href"))?.[1];
+    if (!messageId) {
+        return false;
+    }
+    for (const [name, value] of Object.entries({
+        "data-oe-id": messageId,
+        "data-oe-model": "mail.message",
+    })) {
+        if (link.getAttribute(name) !== value) {
+            link.setAttribute(name, value);
+        }
+    }
+    if (!link.classList.contains("o_message_redirect")) {
+        link.classList.add("o_message_redirect");
+    }
+    return true;
+}
+
+/**
+ * Params of the record opened by a link to this database, as parsed by the web client router.
+ *
+ * @param {string} [href]
+ */
+export function getRecordLinkParams(href) {
+    if (!recordUrlRegExp.test(href ?? "") || !URL.canParse(href)) {
+        return;
+    }
+    const url = new URL(href);
+    // the browser opens the normalized URL, e.g. without its dot segments
+    if (url.href !== href) {
+        return;
+    }
+    let state;
+    try {
+        state = router.urlToState(url);
+    } catch {
+        return; // e.g. a malformed percent-encoding in the query
+    }
+    const { action, active_id, model, resId } = state;
+    if (Number.isInteger(resId) && (action || model)) {
+        return { action, active_id, model, resId };
+    }
+}
+
+/**
  * @param {string} text
  * @return {ReturnType<markup>} linkified text
  */
@@ -161,14 +214,7 @@ function linkify(text) {
             href,
         });
         link.textContent = url;
-        const messageMatch = messageUrlRegExp.exec(fixedUrl);
-        if (messageMatch !== null) {
-            setAttributes(link, {
-                "data-oe-id": messageMatch[1],
-                "data-oe-model": "mail.message",
-            });
-            link.classList.add("o_message_redirect");
-        }
+        markMessageLink(link);
         result = htmlJoin([result, getOuterHtml(link)]);
         curIndex = match.index + match[0].length;
     }
@@ -238,6 +284,18 @@ export function generateMentionElement({ className, id, model, text, readonly })
 }
 
 /**
+ * Name used to mention a partner, without leading/trailing spaces so that
+ * the mention text stays identical everywhere it is built or searched.
+ *
+ * @param {import("models").ResPartner} partner
+ * @param {import("models").Thread} [thread]
+ * @returns {string}
+ */
+export function getPartnerMentionName(partner, thread) {
+    return (thread?.getPersonaName?.(partner) || partner.name || partner.displayEmail || "").trim();
+}
+
+/**
  * @param {import("models").ResPartner} partner
  * @param {Object} [params]
  * @param {import("models").Thread} [params.thread]
@@ -249,7 +307,7 @@ export function generatePartnerMentionElement(partner, { thread, readonly } = {}
         className: "o_mail_redirect",
         id: partner.id,
         model: "res.partner",
-        text: `@${thread?.getPersonaName(partner) ?? partner.name}`,
+        text: `@${getPartnerMentionName(partner, thread)}`,
         readonly,
     });
 }
@@ -288,7 +346,7 @@ function generateMentionsLinks(body, { partners = [], roles = [], specialMention
     const mentions = [];
     for (const partner of partners) {
         const placeholder = `@-mention-partner-${partner.id}!`;
-        const text = `@${thread?.getPersonaName(partner) ?? partner.name}`;
+        const text = `@${getPartnerMentionName(partner, thread)}`;
         mentions.push({
             link: generatePartnerMentionElement(partner, { thread }),
             placeholder,
@@ -373,14 +431,8 @@ export function prepareBodyForEditing(body) {
  */
 export function htmlToTextContentInline(htmlString) {
     htmlString = htmlReplace(htmlString, /<br\s*\/?>/gi, () => " ");
-    const div = document.createElement("div");
-    try {
-        setElementContent(div, htmlString);
-    } catch {
-        div.appendChild(createElementWithContent("pre", htmlString));
-    }
-    return div.textContent
-        .trim()
+    return createElementFromContent(htmlString)
+        .textContent.trim()
         .replace(/[\n\r]/g, "")
         .replace(/\s\s+/g, " ");
 }
@@ -495,7 +547,7 @@ export function trimEmptyBlocksAround(content) {
 
 /**
  * Converts the content of an element to its inline representation.
- * - Links and mentions are preserved
+ * - Links, mentions and text formats (bold, italic, underline, strike, code) are preserved
  * - For the rest: text content of nodes
  *
  * @param {Element} element modified in place
@@ -506,7 +558,8 @@ export function inlineElement(element) {
 
     /** @param {HTMLElement} [node] */
     const isBlock = (node) =>
-        node?.nodeType === Node.ELEMENT_NODE && ["DIV", "P"].includes(node?.tagName);
+        node?.nodeType === Node.ELEMENT_NODE &&
+        ["DIV", "LI", "OL", "P", "UL"].includes(node?.tagName);
 
     /**
      * @param {HTMLElement} parent
@@ -552,6 +605,10 @@ export function inlineElement(element) {
             const href = node.getAttribute("href");
             if ([...node.classList].some((cls) => MENTION_CLASSNAMES.has(cls))) {
                 parent.append(node);
+            } else if (
+                Object.keys(node.dataset).some((attr) => JS_HANDLED_LINK_ATTRIBUTES.has(attr))
+            ) {
+                appendText(parent, node.textContent);
             } else if (href) {
                 const link = element.ownerDocument.createElement("a");
                 link.setAttribute("href", href);
@@ -565,6 +622,15 @@ export function inlineElement(element) {
             }
             return;
         }
+        if (INLINE_FORMAT_TAGS.has(node.tagName)) {
+            const formatEl = element.ownerDocument.createElement(node.tagName);
+            if (node.classList.contains("o_inline_code")) {
+                formatEl.classList.add("o_inline_code");
+            }
+            appendInlinePreviewChildren(formatEl, [...node.childNodes]);
+            parent.append(formatEl);
+            return;
+        }
         appendInlinePreviewChildren(parent, [...node.childNodes]);
     };
 
@@ -573,29 +639,54 @@ export function inlineElement(element) {
     return element;
 }
 
+const r = String.raw;
+
+const ADDRESS = r`<([^<>@]*@[^<>]*)>`;
 /**
- * Parses text to find email: Tagada <address@mail.fr> -> [Tagada, address@mail.fr] or False
+ * We want to use "<" as a delimiter to detect where the name ends and the email
+ * address starts. Problem: "<" and ">" are valid characters in a name if the
+ * name is quoted. Solution: first, try to match a quoted name, which is easy
+ * using unescaped quotes as delimiters. If there is no match, it's safe to
+ * proceed with a regex that uses "<" as a delimiter, because that character
+ * isn't allowed outside of a quoted name.
+ */
+const QUOTED_NAME = r`"((?:[^"\\]|\\.)*)"`;
+const UNQUOTED_NAME = r`([^<]*)`;
+const QUOTED_NAME_AND_ADDRESS = new RegExp(r`^${QUOTED_NAME}\s*${ADDRESS}`);
+const NAME_AND_ADDRESS = new RegExp(r`^${UNQUOTED_NAME}${ADDRESS}`);
+
+/**
+ * Parses a mailbox:
+ * "Tagada <tagada@example.com>" -> ["Tagada", "tagada@example.com"]
+ * https://www.rfc-editor.org/info/rfc5322/#section-3.4
+ *
+ * NOT intended for email validation.
  *
  * @param {string} text
- * @returns {[string,string|boolean]|false}
+ * @returns {[string, string]} [name, email], with email "" if text has no address
  */
 export function parseEmail(text) {
-    if (!text) {
-        return;
+    text = text ? text.trim() : "";
+    let match = text.match(QUOTED_NAME_AND_ADDRESS);
+    if (match) {
+        const name = match[1].replace(/\\(.)/g, "$1").trim();
+        const email = match[2].trim();
+        return [name || email, email];
     }
-    let result = text.match(/"?(.*?)"? <(.*@.*)>/);
-    if (result) {
-        const name = (result[1] || "").trim().replace(/(^"|"$)/g, "");
-        return [name, (result[2] || "").trim()];
+    match = text.match(NAME_AND_ADDRESS);
+    if (match) {
+        // remove spaces and stray quotes now, rather than in the regex, as
+        // skipping spaces in the regex would make it quadratic
+        const name = match[1].trim().replace(/(^"|"$)/g, "");
+        const email = match[2].trim();
+        return [name || email, email];
     }
-    result = text.match(/(.*@.*)/);
-    if (result) {
-        return [String(result[1] || "").trim(), String(result[1] || "").trim()];
+    if (text.includes("@")) {
+        return [text, text];
     }
-    return [text, false];
+    return [text, ""];
 }
 
-const r = String.raw;
 /**
  * Match Country Subdivision Flags.
  * Black Flag emoji + tag-encoded subdivision name + cancel tag

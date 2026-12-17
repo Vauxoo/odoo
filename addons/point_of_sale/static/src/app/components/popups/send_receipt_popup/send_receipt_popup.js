@@ -19,14 +19,14 @@ export class SendReceiptPopup extends Component {
 
     setup() {
         this.pos = usePos();
-        this.ui = useService("ui");
+        this.ui = this.pos.ui;
         this.dialog = useService("dialog");
         this.notification = usePlugin(NotificationPlugin);
         const partner = this.order.getPartner();
         const email = partner?.invoice_emails || partner?.email || "";
         this.state = proxy({
             email: email,
-            phone: partner?.phone || "",
+            phone: partner?.phone_formatted || partner?.phone || "",
         });
         this.sendReceipt = useTrackedAsync(this._sendReceiptToCustomer.bind(this));
     }
@@ -115,10 +115,6 @@ export class SendReceiptPopup extends Component {
     }
 
     showPhoneInput() {
-        return false;
-    }
-
-    actionSendReceiptOnPhone() {
         return false;
     }
 }

@@ -15,13 +15,16 @@ class TestPointOfSale(TransactionCase):
         cls.env["product.pricelist"].search([]).write({"active": False})
 
         cls.currency = cls.env.ref("base.USD")
-        cls.company1, cls.company2 = cls.env["res.company"].create([{
+        cls.company1 = cls.add_class_company('base.test_company_template', {
             "name": "company 1",
             "currency_id": cls.currency.id
-        }, {
+        })
+        cls.company2 = cls.add_class_company('base.test_company_template2', {
             "name": "company 2",
             "currency_id": cls.currency.id
-        }])
+        })
+        if cls.company1.root_id == cls.company2.root_id:
+            raise AssertionError("The pricelist test needs companies from separate hierarchies")
         cls.company2_pricelist = cls.env["product.pricelist"].create({
             "name": "company 2 pricelist",
             "currency_id": cls.currency.id,
@@ -140,3 +143,53 @@ class TestPointOfSale(TransactionCase):
         # Cannot archive config while session is active
         with self.assertRaises(UserError):
             config.write({'active': False})
+
+    def test_pos_category_display_name_translated(self):
+        self.env['res.lang']._activate_lang('fr_FR')
+        parent = self.env['pos.category'].create({'name': 'Food'})
+        child = self.env['pos.category'].create({'name': 'Fries', 'parent_id': parent.id})
+        parent.update_field_translations('name', {'fr_FR': 'Nourriture'})
+        child.update_field_translations('name', {'fr_FR': 'Frites'})
+        # store complete_name in English
+        self.env.flush_all()
+
+        self.assertEqual(child.with_context(lang='en_US').display_name, 'Food / Fries')
+        self.assertEqual(child.with_context(lang='fr_FR').display_name, 'Nourriture / Frites')
+
+        PosCategory = self.env['pos.category'].with_context(lang='fr_FR')
+        self.assertEqual(PosCategory.name_search('Frites'), [(child.id, 'Nourriture / Frites')])
+        self.assertEqual(PosCategory.search([('display_name', 'ilike', 'Food / Fri')]), child)
+
+    def test_pos_category_display_name_parent_renamed_twice(self):
+        self.env['res.lang']._activate_lang('fr_FR')
+        parent = self.env['pos.category'].create({'name': 'Food'})
+        child = self.env['pos.category'].create({'name': 'Fries', 'parent_id': parent.id})
+        grandchild = self.env['pos.category'].create({'name': 'Large', 'parent_id': child.id})
+        child.update_field_translations('name', {'fr_FR': 'Frites'})
+        grandchild.update_field_translations('name', {'fr_FR': 'Grande'})
+        parent_fr = parent.with_context(lang='fr_FR')
+        child_fr = child.with_context(lang='fr_FR')
+        grandchild_fr = grandchild.with_context(lang='fr_FR')
+
+        parent_fr.name = 'Plats'
+        self.assertEqual(child_fr.display_name, 'Plats / Frites')
+        self.assertEqual(grandchild_fr.display_name, 'Plats / Frites / Grande')
+        parent_fr.name = 'Repas'
+        self.assertEqual(child_fr.display_name, 'Repas / Frites')
+        self.assertEqual(grandchild_fr.display_name, 'Repas / Frites / Grande')
+
+    def test_pos_category_import_translated_path(self):
+        self.env['res.lang']._activate_lang('fr_FR')
+        food = self.env['pos.category'].create({'name': 'Food'})
+        fries = self.env['pos.category'].create({'name': 'Fries', 'parent_id': food.id})
+        large = self.env['pos.category'].create({'name': 'Large', 'parent_id': fries.id})
+        food.update_field_translations('name', {'fr_FR': 'Nourriture'})
+        fries.update_field_translations('name', {'fr_FR': 'Frites'})
+        large.update_field_translations('name', {'fr_FR': 'Grande'})
+        # store complete_name in English
+        self.env.flush_all()
+
+        ProductTemplate = self.env['product.template'].with_context(lang='fr_FR')
+        result = ProductTemplate.load(['name', 'pos_categ_ids'], [['Burger', 'Nourriture / Frites / Grande']])
+        self.assertFalse(result['messages'])
+        self.assertEqual(ProductTemplate.browse(result['ids']).pos_categ_ids, large)

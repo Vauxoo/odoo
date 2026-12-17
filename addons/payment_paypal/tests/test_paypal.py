@@ -5,8 +5,9 @@ from unittest.mock import patch
 from odoo import Command
 from odoo.exceptions import ValidationError
 from odoo.tests import tagged
-from odoo.tools import mute_logger
+from odoo.tools import file_open, mute_logger
 
+from odoo.addons.payment.controllers.apple_pay import ApplePayController
 from odoo.addons.payment.tests.http_common import PaymentHttpCommon
 from odoo.addons.payment_paypal import const
 from odoo.addons.payment_paypal import utils as paypal_utils
@@ -196,7 +197,6 @@ class PaypalTest(PaypalCommon, PaymentHttpCommon):
         approved_capture = {
             "status": "COMPLETED",
             "id": self.order_id,
-            "txn_type": "CAPTURE",
             "reference_id": self.reference,
             "amount": {"currency_code": self.currency.name, "value": str(self.amount)},
             "payment_source": {"paypal": {"attributes": {"vault": {"status": "APPROVED"}}}},
@@ -287,6 +287,17 @@ class PaypalTest(PaypalCommon, PaymentHttpCommon):
             payment_source = tx._paypal_prepare_order_payload()["payment_source"]["paypal"]
         self.assertNotIn("stored_credential", payment_source)
 
+    def test_access_token_is_fetched_when_expiry_is_unset(self):
+        self.paypal.paypal_access_token_expiry = False
+        self.paypal.paypal_access_token = "old_token"
+        with patch.object(
+            self.env.registry["payment.provider"],
+            "_send_api_request",
+            return_value={"access_token": "new_token", "expires_in": 3600},
+        ):
+            access_token = self.paypal._paypal_fetch_access_token()
+        self.assertEqual(access_token, "new_token")
+
     def test_provide_shipping_address(self):
         if "sale.order" not in self.env:
             self.skipTest("Skipping shipping address test because sale is not installed.")
@@ -364,3 +375,75 @@ class PaypalTest(PaypalCommon, PaymentHttpCommon):
                 "country_code": shipping_partner.country_code,
             },
         )
+
+    def test_items_payload_with_taxes_included_amounts(self):
+        """Test that items are sent with their taxes included unit amounts and the item total."""
+        PaymentTransaction = self.env.registry["payment.transaction"]
+        tx = self._create_transaction(flow="direct", amount=23.0)
+        line_items = {"line": {"name": "Chair", "description": "", "quantity": 2, "total": 23.0}}
+        with patch.object(PaymentTransaction, "_get_line_items", return_value=line_items):
+            payload = tx._paypal_prepare_line_items_payload()
+        item = payload["items"][0]
+        self.assertEqual((item["quantity"], item["unit_amount"]["value"]), ("2", "11.50"))
+        self.assertEqual(payload["amount"]["breakdown"]["item_total"]["value"], "23.0")
+
+    def test_items_payload_falls_back_to_single_quantity(self):
+        """Test that an item with a fractional quantity is sent with a quantity of 1."""
+        PaymentTransaction = self.env.registry["payment.transaction"]
+        tx = self._create_transaction(flow="direct", amount=10.0)
+        line_items = {"line": {"name": "Desk", "description": "", "quantity": 1.5, "total": 10.0}}
+        with patch.object(PaymentTransaction, "_get_line_items", return_value=line_items):
+            item = tx._paypal_prepare_line_items_payload()["items"][0]
+        self.assertEqual((item["quantity"], item["unit_amount"]["value"]), ("1", "10.00"))
+
+    def test_no_items_with_negative_line(self):
+        """Test that no items are sent when a line item is negative."""
+        PaymentTransaction = self.env.registry["payment.transaction"]
+        tx = self._create_transaction(flow="direct", amount=15.0)
+        line_items = {
+            "line": {"name": "Desk", "description": "", "quantity": 1, "total": 20.0},
+            "discount": {"name": "Promo", "description": "", "quantity": 1, "total": -5.0},
+        }
+        with patch.object(PaymentTransaction, "_get_line_items", return_value=line_items):
+            payload = tx._paypal_prepare_line_items_payload()
+        self.assertNotIn("items", payload)
+        self.assertNotIn("breakdown", payload["amount"])
+
+    def test_no_items_with_nameless_line(self):
+        """Test that no items are sent when a line item has no name."""
+        PaymentTransaction = self.env.registry["payment.transaction"]
+        tx = self._create_transaction(flow="direct", amount=10.0)
+        line_items = {"line": {"name": "", "description": "", "quantity": 1, "total": 10.0}}
+        with patch.object(PaymentTransaction, "_get_line_items", return_value=line_items):
+            payload = tx._paypal_prepare_line_items_payload()
+        self.assertNotIn("items", payload)
+        self.assertNotIn("breakdown", payload["amount"])
+
+    def test_no_items_for_partial_payment(self):
+        """Test that no items are sent when they do not add up to the transaction amount."""
+        PaymentTransaction = self.env.registry["payment.transaction"]
+        tx = self._create_transaction(flow="direct", amount=10.0)
+        line_items = {"line": {"name": "Desk", "description": "", "quantity": 1, "total": 20.0}}
+        with patch.object(PaymentTransaction, "_get_line_items", return_value=line_items):
+            payload = tx._paypal_prepare_line_items_payload()
+        self.assertNotIn("items", payload)
+        self.assertNotIn("breakdown", payload["amount"])
+
+    def test_apple_pay_domain_association_file_is_served_when_apple_pay_is_enabled(self):
+        """Test that PayPal's domain association file is served when Apple Pay is enabled."""
+        self.env.ref("payment_paypal.payment_method_apple_pay").active = True
+        response = self._make_http_get_request(
+            self._build_url(ApplePayController._domain_association_url)
+        )
+        with file_open(
+            "payment_paypal/static/files/sandbox-apple-developer-merchantid-domain-association"
+        ) as f:
+            self.assertEqual(response.text, f.read())
+
+    def test_apple_pay_domain_association_file_is_not_served_when_apple_pay_is_disabled(self):
+        """Test that no domain association file is served when Apple Pay is disabled on PayPal."""
+        self.env.ref("payment_paypal.payment_method_apple_pay").active = False
+        response = self._make_http_get_request(
+            self._build_url(ApplePayController._domain_association_url)
+        )
+        self.assertEqual(response.status_code, 404)

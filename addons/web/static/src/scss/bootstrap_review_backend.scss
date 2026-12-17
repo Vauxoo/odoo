@@ -12,6 +12,11 @@
     --#{$variable-prefix}btn-disabled-border-color: transparent;
     --#{$prefix}btn-focus-box-shadow: #{$focus-ring-box-shadow};
     --#{$prefix}gradient: #{$o-gradient-btn};
+
+    // Disable the gradient on `.btn-light` (except on hover/focus).
+    &.btn-light:not(:hover, :focus-visible) {
+        --#{$prefix}gradient: none;
+    }
 }
 
 /* 1. Render buttons defined in '$o-btns-bs-override' and '$o-btns-bs-outline-override' */
@@ -97,10 +102,29 @@
     }
 }
 
+/* The Bootstrap primary variant, without the override above */
+.o_btn_bs_primary {
+    @include button-variant($primary, $primary);
+}
+
+.o_btn_navbar {
+    @include button-variant(darken($o-navbar-background, 5%), darken($o-navbar-background, 5%), $o-navbar-entry-color, darken($o-navbar-background, 10%));
+}
+
+.o_btn_hover_danger:hover {
+    @include button-variant($danger, $danger);
+}
+
 /* 4. Space out the buttons of a '.btn-group' instead of letting them overlap */
 /* their borders, making each of them individually recognizable. */
 .btn-group {
     gap: calc(var(--BtnGroup__btn-spacing, 1px) + #{$btn-border-width});
+}
+
+/* 5. The default font weight of btn-link is lighter than that of other buttons. */
+/* We explicitly set btn-link to use the same font weight as other buttons. */
+.btn-link {
+    font-weight: $btn-font-weight;
 }
 
 /* Bootstrap '$theme-colors' text-x and bg-x classes generation */
@@ -124,16 +148,15 @@ $-o-theme-text-colors: map-merge($theme-colors, $o-theme-text-colors);
     @include text-emphasis-variant(".text-#{$-name}", $-value);
 }
 
-/* 3. Adapt the behaviour of .btn-link buttons when in conjuction with contextual */
-/* classes (eg. text-warning). 'muted' is set as default text color, while */
-/* the contextual-class color will be used on ':hover'. */
+/* 3. Introduce btn-hover-* classes. 'body-color' is set as default text color, while */
+/* the contextual color will be used on ':hover'. */
 /* Note: For the custom classes, this is duplicated below where the classes are */
 /* generated with the o-gray */
-.btn-link {
-    font-weight: $btn-font-weight;
+.btn {
+    @each $-name, $-color in $-o-theme-text-colors {
+        &.btn-hover-#{$-name} {
+            --#{$prefix}gradient: none;
 
-    @each $-name, $-color in $-o-theme-text-colors{
-        &.btn-#{$-name}, &.text-#{$-name} {
             @include o-btn-link-variant($o-main-text-color!important, o-text-color($-name) or $-color!important);
         }
     }
@@ -261,14 +284,16 @@ $-o-bg-colors-custom: map-merge($o-bg-colors-custom, $o-grays);
 $-o-text-colors-custom: null;
 $-o-bg-colors-custom: null;
 
-/* 5. Adapt the behaviour of .btn-link buttons when in conjuction with the custom */
-/* contextual classes (eg. text-action). 'muted' is set as default text color, */
-/* while the contextual-class color will be used on ':hover'. */
+/* 5. Extends .btn-hover-* classes with the custom contextual colors (eg. 'action' */
+/* or 'favourite'). 'body-color' is set as default text color, while the */
+/* contextual color will be used on ':hover'. */
 /* Note: the same is done above for the '$theme-colors'. Here on the */
 /* '$o-text-colors-custom' because we don't want it to apply on the '$o-grays'. */
-.btn-link {
-    @each $-name, $-color in $o-text-colors-custom{
-        &.btn-#{$-name}, &.text-#{$-name} {
+.btn {
+    @each $-name, $-color in $o-text-colors-custom {
+        &.btn-hover-#{$-name} {
+            --#{$prefix}gradient: none;
+
             @include o-btn-link-variant($o-main-text-color!important, o-text-color($-name) or $-color!important);
         }
     }
@@ -290,11 +315,15 @@ $-o-bg-colors-custom: null;
 /* Checkboxes and Radios - transitions and animations */
 /* ============================================================================ */
 .form-check-input {
-    transition: background-color 250ms ease, border-color 200ms ease;
+    @media (prefers-reduced-motion: no-preference) {
+        transition: background-color 250ms ease, border-color 200ms ease;
+    }
 }
 
 .form-check-input[type="checkbox"]:checked {
-    animation: check-grow 300ms ease-in-out;
+    @media (prefers-reduced-motion: no-preference) {
+        animation: check-grow 300ms ease-in-out;
+    }
 }
 
 @keyframes check-grow {

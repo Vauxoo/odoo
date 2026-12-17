@@ -2,6 +2,8 @@
 
 import json
 
+from markupsafe import Markup
+
 import odoo
 from odoo import Command, fields
 from odoo.http.stream import STATIC_CACHE_LONG
@@ -9,6 +11,7 @@ from odoo.tests import tagged, users
 from odoo.tools import mute_logger
 
 from odoo.addons.base.tests.common import HttpCase
+from odoo.addons.bus.tests.common import pop_store_version
 from odoo.addons.mail.tests.common import MailCommon, mail_new_test_user
 
 
@@ -123,6 +126,7 @@ class TestMessageController(HttpCase, MailCommon):
                 }
         if "documents.document" in self.env:
             attachments_fields["linked_document_id"] = self.attachments[0].linked_document_id.id
+        pop_store_version(data1["store_data"])
         self.assertEqual(
             data1["store_data"]["ir.attachment"],
             self._filter_attachments_fields(attachments_fields),
@@ -173,6 +177,7 @@ class TestMessageController(HttpCase, MailCommon):
         )
         self.assertEqual(res4.status_code, 200)
         data2 = res4.json()["result"]
+        pop_store_version(data2)
         self.assertEqual(
             data2["ir.attachment"],
             self._filter_attachments_fields(
@@ -343,12 +348,12 @@ class TestMessageController(HttpCase, MailCommon):
 
 
 @tagged("mail_message")
-@tagged('at_install', '-post_install')  # LEGACY at_install
 class TestMessageLinks(MailCommon, HttpCase):
 
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
+        cls._create_portal_user()
 
         cls.user_employee_1 = mail_new_test_user(cls.env, login='tao1', groups='base.group_user', name='Tao Lee')
         cls.public_channel = cls.env['discuss.channel']._create_channel(name='Public Channel1', group_id=None)
@@ -362,20 +367,59 @@ class TestMessageLinks(MailCommon, HttpCase):
             message_type='comment',
         ).id
         self.authenticate('employee', 'employee')
-        with self.subTest(channel_message=channel_message):
-            expected_url = self.base_url() + f'/odoo/action-mail.action_discuss?active_id={channel_message.res_id}&highlight_message_id={channel_message.id}'
-            res = self.url_open(f'/mail/message/{channel_message.id}')
-            self.assertEqual(res.url, expected_url)
-        with self.subTest(private_message_id=private_message_id):
-            res = self.url_open(f'/mail/message/{private_message_id}')
-            self.assertEqual(res.status_code, 404)
+        # legacy links (message_id) behave like message links
+        expected_url = f"{self.base_url()}/odoo/discuss?active_id={channel_message.res_id}&highlight_message_id={channel_message.id}"
+        for url in (f'/mail/message/{channel_message.id}', f'/mail/view?message_id={channel_message.id}'):
+            with self.subTest(url=url):
+                res = self.url_open(url)
+                self.assertEqual(res.url, expected_url)
+        for url in (f'/mail/message/{private_message_id}', f'/mail/view?message_id={private_message_id}'):
+            with self.subTest(url=url):
+                res = self.url_open(url)
+                self.assertEqual(res.status_code, 404)
 
     @users('employee')
     def test_message_link_by_public(self):
         message = self.public_channel.message_post(
             body='Public Channel Message',
             message_type='comment',
-            subtype_xmlid='mail.mt_comment'
+            subtype_xmlid='mail.mt_comment',
         )
-        res = self.url_open(f'/mail/message/{message.id}')
-        self.assertEqual(res.status_code, 200)
+        note = self.public_channel.message_post(
+            body='Public Channel Note',
+            subtype_xmlid='mail.mt_note',
+        )
+
+        # legacy links (message_id) behave like message links
+        for msg, expected_url in [
+            (message, f'/discuss/channel/{self.public_channel.id}?highlight_message_id={message.id}'),
+            (note, f'/web/login?redirect=/mail/message/{note.id}'),
+        ]:
+            for url in (f'/mail/message/{msg.id}', f'/mail/view?message_id={msg.id}'):
+                with self.subTest(url=url):
+                    res = self.url_open(url)
+                    self.assertEqual(res.url, self.base_url() + expected_url)
+
+    def test_message_link_store_by_share_users(self):
+        """ Messages linked in a body are sent to share users only when they can read them. """
+        guest = self.env['mail.guest'].create({'name': 'Guest'})
+        self.public_channel._add_members(guests=guest)
+        other_channel = self.env['discuss.channel']._create_channel(name='Other Public', group_id=None)
+        linked_public = other_channel.message_post(body='Public', message_type='comment', subtype_xmlid='mail.mt_comment')
+        linked_private = self.private_group.message_post(body='Private', message_type='comment', subtype_xmlid='mail.mt_comment')
+        links = Markup('').join(
+            Markup('<a href="/mail/message/%s" class="o_message_redirect" data-oe-model="mail.message" data-oe-id="%s">#%s</a>') % (msg.id, msg.id, msg.id)
+            for msg in linked_public + linked_private
+        )
+        self.public_channel.message_post(body=links, message_type='comment', subtype_xmlid='mail.mt_comment')
+        for login, guest_cookie in ((None, guest), (self.user_portal.login, None)):
+            with self.subTest(login=login):
+                self.authenticate(login, login)
+                if guest_cookie:
+                    self.opener.cookies[guest_cookie._cookie_name] = guest_cookie._format_auth_cookie()
+                data = self.make_jsonrpc_request(
+                    "/mail/store", {"fetch_params": [["/discuss/channel/messages", {"channel_id": self.public_channel.id}]]},
+                )
+                message_ids = {vals["id"] for vals in data["mail.message"]}
+                self.assertIn(linked_public.id, message_ids)
+                self.assertNotIn(linked_private.id, message_ids)

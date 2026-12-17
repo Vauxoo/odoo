@@ -22,6 +22,7 @@ CART_SESSION_CACHE_KEY = "sale_order_id"
 FISCAL_POSITION_SESSION_CACHE_KEY = "fiscal_position_id"
 PRICELIST_SESSION_CACHE_KEY = "website_sale_current_pl"
 PRICELIST_SELECTED_SESSION_CACHE_KEY = "website_sale_selected_pl_id"
+CTA_PRIORITY_SHOP = 80
 
 
 class Website(models.Model):
@@ -113,6 +114,21 @@ class Website(models.Model):
     shop_ppr = fields.Integer(string="Number of grid columns on the shop", default=3)
 
     shop_gap = fields.Char(string="Grid-gap on the shop", default="16px", required=False)
+
+    # Options of the checkout address form labels
+    address_form_marked_fields = fields.Selection(
+        selection=[("none", "None"), ("required", "Required"), ("optional", "Optional")],
+        required=True,
+        default="required",
+    )
+    address_form_label_marker = fields.Char()
+    address_form_label_marker_color = fields.Char()
+    address_form_label_position = fields.Selection(
+        selection=[("floating", "Floating"), ("top", "Top"), ("left", "Left"), ("right", "Right")],
+        required=True,
+        default="floating",
+    )
+    address_form_label_width = fields.Char()
 
     shop_opt_products_design_classes = fields.Char(
         string="Shop Design Class",
@@ -313,7 +329,6 @@ class Website(models.Model):
         comodel_name="product.pricelist",
         compute="_compute_pricelist_id",
         compute_sudo=True,
-        inverse="_inverse_pricelist_id",
     )
     currency_id = fields.Many2one(
         string="Default Currency",
@@ -325,13 +340,14 @@ class Website(models.Model):
     tax_display = fields.Selection(
         selection=[("tax_excluded", "Tax Excluded"), ("tax_included", "Tax Included")],
         compute="_compute_tax_display",
+        compute_sudo=True,
     )
 
     # === COMPUTE METHODS ===#
 
     def _compute_pricelist_ids(self):
         for website in self:
-            website = website.with_company(website.company_id)
+            website = website.with_company(website.company_id)  # noqa: PLW2901
             ProductPricelist = website.env["product.pricelist"]  # with correct company in env
             website.pricelist_ids = ProductPricelist.sudo().search_fetch(
                 ProductPricelist._get_website_pricelists_domain(website)
@@ -341,18 +357,6 @@ class Website(models.Model):
         self.pricelist_id = self.env["product.pricelist"].browse(
             request and hasattr(request, "pricelist") and request.pricelist.id
         )
-
-    def _inverse_pricelist_id(self):
-        self.ensure_one()
-        if not request:
-            return
-        if self.pricelist_id:
-            request.session[PRICELIST_SESSION_CACHE_KEY] = self.pricelist_id.id
-            request.pricelist = self.pricelist_id.with_env(request.env).sudo()
-        else:
-            request.session.pop(PRICELIST_SESSION_CACHE_KEY, None)
-            request.pricelist = lazy(self.with_env(request.env)._get_and_cache_current_pricelist)
-        self.invalidate_model(["pricelist_id"], flush=False)
 
     @api.depends("pricelist_id", "company_id")
     def _compute_currency_id(self):
@@ -393,6 +397,52 @@ class Website(models.Model):
     # === BUSINESS METHODS ===#
 
     @api.model
+    def _get_shop_config_fields(self):
+        """Return the website fields the shop and product page builder options can write."""
+        return {
+            "shop_page_container",
+            "shop_ppg",
+            "shop_ppr",
+            "shop_default_sort",
+            "shop_gap",
+            "shop_opt_products_design_classes",
+            "address_form_marked_fields",
+            "address_form_label_marker",
+            "address_form_label_marker_color",
+            "address_form_label_position",
+            "address_form_label_width",
+            "product_page_container",
+            "product_page_image_layout",
+            "product_page_image_width",
+            "product_page_grid_columns",
+            "product_page_image_spacing",
+            "product_page_image_ratio",
+            "product_page_image_ratio_mobile",
+            "product_page_cols_order",
+            "product_page_image_roundness",
+            # category
+            "align_category_content",
+            "show_category_title",
+            "show_category_description",
+            # wishlist
+            "wishlist_opt_products_design_classes",
+            "wishlist_grid_columns",
+            "wishlist_mobile_columns",
+            "wishlist_gap",
+        }
+
+    def _write_shop_config(self, vals):
+        self.ensure_one()
+        shop_fields = self._get_shop_config_fields()
+        vals = {key: value for key, value in vals.items() if key in shop_fields}
+        if "shop_ppg" in vals:
+            vals["shop_ppg"] = max(1, int(vals["shop_ppg"] or 0))
+        if "product_page_grid_columns" in vals:
+            vals["product_page_grid_columns"] = int(vals["product_page_grid_columns"])
+        if vals:
+            self.write(vals)
+
+    @api.model
     def _render_template(self, template, values=None):
         self.ensure_one()
 
@@ -404,32 +454,59 @@ class Website(models.Model):
 
         return super()._render_template(template, values=values)
 
-    def get_cta_data(self, website_purpose, website_type):
-        cta_data = super().get_cta_data(website_purpose, website_type)
+    def get_cta_data(self, website_type):
+        cta_data = super().get_cta_data(website_type)
         cta_data["shop_btn_href"] = "/shop"
         return cta_data
 
+    def _get_cta_candidates(self, website_type):
+        candidates = super()._get_cta_candidates(website_type)
+        candidates.append((CTA_PRIORITY_SHOP, {
+            'cta_btn_text': self.env._("Shop Now"),
+            'cta_btn_href': '/shop',
+        }))
+        return candidates
+
+    def _get_configurator_preview_urls(self):
+        return super()._get_configurator_preview_urls() | {
+            style["preview_url"]
+            for mapping in (const.SHOP_PAGE_STYLE_MAPPING, const.PRODUCT_PAGE_STYLE_MAPPING)
+            for style in mapping.values()
+        }
+
     @api.model
-    def get_configurator_shop_page_styles(self):  # noqa: PLR6301
-        """Format and return the ids and images of each shop page style for website onboarding.
+    def get_configurator_shop_page_styles(self):
+        """Format and return the ids and previews of each shop page style for website onboarding.
 
         :return: The shop page style information.
         :rtype: list[dict]
         """
+        self._check_configurator_access()
         return [
-            {"option": option, "img_src": config["img_src"], "title": config["title"]}
+            {
+                "option": option,
+                "preview_url": config["preview_url"],
+                "img_src": config["img_src"],
+                "title": config["title"],
+            }
             for option, config in const.SHOP_PAGE_STYLE_MAPPING.items()
         ]
 
     @api.model
-    def get_configurator_product_page_styles(self):  # noqa: PLR6301
-        """Format and return ids and images of each product page style for website onboarding.
+    def get_configurator_product_page_styles(self):
+        """Format and return ids and previews of each product page style for website onboarding.
 
         :return: The product page style information.
         :rtype: list[dict]
         """
+        self._check_configurator_access()
         return [
-            {"option": option, "img_src": config["img_src"], "title": config["title"]}
+            {
+                "option": option,
+                "preview_url": config["preview_url"],
+                "img_src": config["img_src"],
+                "title": config["title"],
+            }
             for option, config in const.PRODUCT_PAGE_STYLE_MAPPING.items()
         ]
 
@@ -584,7 +661,7 @@ class Website(models.Model):
         :rtype: list
         """
         self.ensure_one()
-        pricelists = self.env["product.pricelist"]
+        pricelists = self.env["product.pricelist"].sudo()
 
         def check_pricelist(pricelist):
             if show_visible:
@@ -614,7 +691,6 @@ class Website(models.Model):
             pricelists = (
                 pricelists
                 .browse(website_pricelist_ids)
-                .sudo()
                 .filtered(
                     lambda pl: check_pricelist(pl) and not (country_code and pl.country_group_ids)
                 )
@@ -634,22 +710,21 @@ class Website(models.Model):
             pricelists |= partner_pricelist
 
         # This method is cached, must not return records! See also #8795
-        # sudo is needed to ensure no records rules are applied during the sorted call,
-        # we only want to reorder the records on hand, not filter them.
-        return pricelists.sudo().sorted().ids
+        return pricelists.sorted().ids
 
+    @api.private
     def get_pricelist_available(self, show_visible=False):
         """Return the list of pricelists that can be used on website for the current user.
         Country restrictions will be detected with GeoIP (if installed).
 
         :param bool show_visible: if True, we don't display pricelist where selectable is False
                                   (Eg: Code promo)
-        :returns: pricelist recordset
+        :returns: sudoed pricelist recordset
         """
         self.ensure_one()
         self = self.with_context(website_id=self.id)  # noqa: PLW0642
 
-        ProductPricelist = self.env["product.pricelist"]
+        ProductPricelist = self.env["product.pricelist"].sudo()
 
         if not self.env["res.groups"]._is_feature_enabled("product.group_product_pricelist"):
             return ProductPricelist  # Skip pricelist computation if pricelists are disabled.
@@ -753,6 +828,24 @@ class Website(models.Model):
             "website_id": self.id,
         }
 
+    def _set_current_pricelist(self, pricelist):
+        """Set the pricelist of the current request, or reset it if `pricelist` is falsy.
+
+        Use it instead of assigning `pricelist_id`: assigning it writes the website, which clears
+        the page cache of every worker.
+        """
+        self.ensure_one()
+        if not request:
+            return
+        if pricelist:
+            request.session[PRICELIST_SESSION_CACHE_KEY] = pricelist.id
+            request.pricelist = pricelist.with_env(request.env).sudo()
+        else:
+            request.session.pop(PRICELIST_SESSION_CACHE_KEY, None)
+            request.pricelist = lazy(self.with_env(request.env)._get_and_cache_current_pricelist)
+        self.modified(["pricelist_id"])
+        self.invalidate_model(["pricelist_id"], flush=False)
+
     def _get_and_cache_current_pricelist(self):
         """Retrieve and cache the current pricelist for the session.
 
@@ -770,12 +863,12 @@ class Website(models.Model):
             return ProductPricelistSudo  # Skip pricelist computation if pricelists are disabled.
 
         if PRICELIST_SESSION_CACHE_KEY in request.session:
-            pricelist_sudo = ProductPricelistSudo.browse(
-                request.session[PRICELIST_SESSION_CACHE_KEY]
-            )
+            pricelist_id = request.session[PRICELIST_SESSION_CACHE_KEY]
+            if not pricelist_id:
+                return ProductPricelistSudo
+            pricelist_sudo = ProductPricelistSudo.search_fetch([("id", "=", pricelist_id)])
             if pricelist_sudo and (
-                pricelist_sudo.exists()
-                and pricelist_sudo._is_available_on_website(self)
+                pricelist_sudo._is_available_on_website(self)
                 and pricelist_sudo._is_available_in_country(self._get_geoip_country_code())
             ):
                 return pricelist_sudo.sudo()
@@ -788,7 +881,7 @@ class Website(models.Model):
         elif available_pricelists := self.get_pricelist_available():
             pricelist_sudo = self.env.user.partner_id.specific_property_product_pricelist
             if pricelist_sudo not in available_pricelists:
-                pricelist_sudo = available_pricelists[0].sudo()
+                pricelist_sudo = available_pricelists[0]
         else:
             pricelist_sudo = ProductPricelistSudo
 
@@ -818,7 +911,7 @@ class Website(models.Model):
             fpos_sudo = AccountFiscalPositionSudo.browse(
                 request.session[FISCAL_POSITION_SESSION_CACHE_KEY]
             )
-            if fpos_sudo and fpos_sudo.exists():
+            if not fpos_sudo or fpos_sudo.exists():
                 return fpos_sudo
 
         partner_sudo = self.env.user.partner_id
@@ -835,7 +928,10 @@ class Website(models.Model):
         if not fpos_sudo:
             fpos_sudo = AccountFiscalPositionSudo._get_fiscal_position(partner_sudo)
 
-        request.session[FISCAL_POSITION_SESSION_CACHE_KEY] = fpos_sudo.id
+        if not request.session.is_new or request.session.is_dirty:
+            # Only cache in a session that will be persisted anyway. Otherwise, it
+            # would force the session to be saved on disk
+            request.session[FISCAL_POSITION_SESSION_CACHE_KEY] = fpos_sudo.id
 
         return fpos_sudo
 
@@ -915,10 +1011,13 @@ class Website(models.Model):
                 }:
                     abandoned_cart_sudo = SaleOrderSudo
                 elif not self.env.cr.readonly:
+                    # The checks below end up reading `request.cart`, which is only filled in
+                    # once this method returns, so set it now to avoid looping back into it.
+                    request.cart = abandoned_cart_sudo
                     # Force the recomputation of the pricelist and fiscal position when resurrecting
                     # an abandoned cart
                     abandoned_cart_sudo._update_address(partner_sudo.id, ["partner_id"])
-                    abandoned_cart_sudo._verify_cart()
+                    abandoned_cart_sudo._cleanup_cart()
                 sale_order_sudo = abandoned_cart_sudo
 
         if (
@@ -934,7 +1033,7 @@ class Website(models.Model):
     def sale_reset(self):  # noqa: PLR6301
         request.session.pop(CART_SESSION_CACHE_KEY, None)
         request.session.pop("website_sale_cart_quantity", None)
-        self.env.website.sudo().pricelist_id = False
+        self.env.website._set_current_pricelist(False)
         request.session.pop(FISCAL_POSITION_SESSION_CACHE_KEY, None)
         request.session.pop(PRICELIST_SELECTED_SESSION_CACHE_KEY, None)
 
@@ -984,14 +1083,14 @@ class Website(models.Model):
         spacing_map = {"none": "gap-0", "small": "gap-1", "medium": "gap-2", "big": "gap-3"}
         return spacing_map.get(self.product_page_image_spacing)
 
-    def _get_product_page_grid_image_rounded_classes(self):
-        roundness_map = {
-            "none": "o_wsale_product_page_opt_image_radius_none",
-            "small": "o_wsale_product_page_opt_image_radius_small",
-            "medium": "o_wsale_product_page_opt_image_radius_medium",
-            "big": "o_wsale_product_page_opt_image_radius_big",
+    def _get_product_page_image_radius(self):
+        radius_map = {
+            "none": "0",
+            "small": "var(--border-radius-sm)",
+            "medium": "var(--border-radius)",
+            "big": "var(--border-radius-lg)",
         }
-        return roundness_map.get(self.product_page_image_roundness)
+        return radius_map.get(self.product_page_image_roundness)
 
     def _get_product_page_container(self):
         return (
@@ -1177,20 +1276,25 @@ class Website(models.Model):
     def _get_snippet_defaults(self, snippet):
         return super()._get_snippet_defaults(snippet) | const.SNIPPET_DEFAULTS.get(snippet, {})
 
-    def _prevent_product_sale(self, product_or_template, is_zero_price_product):
+    def _prevent_product_sale(self, product_or_template, is_zero_price_product=None):
         """Return whether selling the provided product online should be prevented, depending on
         price and categories.
 
         :param product.product|product.template product_or_template: The product to check.
-        :param boolean is_zero_price_product: Whether the product price is zero or not.
+        :param bool is_zero_price_product: Whether the product price is zero or not. If not
+            provided, it is computed from the contextual price, only when prevent zero price is on.
         :return: Whether selling the product online should be prevented.
-        :rtype: boolean
+        :rtype: bool
         """
         if not self.prevent_sale:
             return False
 
         # If the sale of zero-priced products should be prevented.
         if self.prevent_sale_for == "zero_price":
+            if is_zero_price_product is None:
+                is_zero_price_product = self.currency_id.is_zero(
+                    product_or_template._get_contextual_price()
+                )
             return is_zero_price_product
 
         # If the sale of products in specific categories should be prevented.
@@ -1218,42 +1322,11 @@ class Website(models.Model):
         query = urlencode([*parse_qsl(parsed.query), ("subject", subject)])
         return parsed._replace(query=query).geturl()
 
-    def _get_product_image_ratio_classes(self):
-        """Return the classes defining the product image aspect ratio from the website's design
-        classes.
-        """
-        if design_classes := self.shop_opt_products_design_classes:
-            image_ratio_class_regex = r"o_wsale_products_opt_thumb_\d+_\d+(?:_mobile)?\b"
-            ratio_classes = re.findall(image_ratio_class_regex, design_classes)
-            has_mobile_ratio = (
-                "o_wsale_products_opt_design_list_large" in design_classes
-                or "o_wsale_products_opt_design_showcase" in design_classes
-            )
-            if has_mobile_ratio:
-                ratio_classes.append("o_wsale_has_mobile_ratio")
-            return " ".join(ratio_classes)
-        return ""
-
-    def _get_product_image_ratio_height(self):
-        """Return the image height of products images, used in `sale.mail_template_data.xml`."""
-        design_classes = self.shop_opt_products_design_classes or ""
-        image_ratio_height_mapping = {
-            "o_wsale_products_opt_thumb_16_9": "36px",
-            "o_wsale_products_opt_thumb_4_3": "48px",
-            "o_wsale_products_opt_thumb_6_5": "53px",
-            "o_wsale_products_opt_thumb_4_5": "96px",
-        }
-        for class_name, image_height in image_ratio_height_mapping.items():
-            if class_name in design_classes:
-                return image_height
-        return "64px"
-
     def _get_basic_feed_product_domain(self):
-        return Domain.AND([
-            Domain("is_published", "=", True),
-            Domain("type", "in", ("consu", "combo")),
-            self.website_domain(),
-        ])
+        return (
+            Domain("type", "in", {"consu", "combo"})
+            & self.with_user(self.user_id).sale_product_domain()
+        )
 
     def _default_feed_is_valid(self):
         self.ensure_one()
@@ -1290,3 +1363,88 @@ class Website(models.Model):
             "salesperson_id",
             "salesteam_id",
         ]
+
+    # === STYLING METHODS === #
+
+    def _is_shop_grid_layout(self):
+        """Return whether the shop product design uses the catalog layout."""
+        return "o_wsale_products_opt_layout_catalog" in (
+            self.shop_opt_products_design_classes or ""
+        )
+
+    def _get_shop_products_design_classes(self):
+        """Return the website's design classes for the product cards, as configured on the
+        shop page, falling back to the default catalog layout if not yet configured.
+        """
+        design_classes = self.shop_opt_products_design_classes or ""
+        if not self._is_shop_grid_layout():
+            return (
+                "o_wsale_products_opt_name_color_regular "
+                "o_wsale_products_opt_thumb_cover o_wsale_products_opt_img_secondary_show "
+                "o_wsale_products_opt_img_hover_zoom_out_light o_wsale_products_opt_cc1 "
+                "o_wsale_products_opt_rounded_2 o_wsale_products_opt_layout_catalog "
+                "o_wsale_products_opt_design_thumbs o_wsale_products_opt_has_description "
+                "o_wsale_products_opt_name_size_body o_wsale_products_opt_actions_onhover "
+                "o_wsale_products_opt_wishlist_fixed o_wsale_products_opt_actions_theme "
+                "o_wsale_products_opt_has_cta"
+            )
+        return design_classes
+
+    def _get_shop_products_grid_gap(self):
+        """Return the shop grid gap when its catalog design is reused by product snippets."""
+        if self._is_shop_grid_layout():
+            return self.shop_gap or const.DEFAULT_SHOP_PRODUCTS_GRID_GAP
+        return const.DEFAULT_SHOP_PRODUCTS_GRID_GAP
+
+    def _get_address_form_style(self):
+        """Return the address form options as custom properties for its stylesheet.
+
+        The marker is text, so it is quoted as a css string, the others are css values.
+        """
+        self.ensure_one()
+        style_variables = []
+        # Unset, the stylesheet falls back to a "*" in the label's colour and default-width labels
+        if self.address_form_label_marker:
+            marker = json.dumps(self.address_form_label_marker, ensure_ascii=False)
+            style_variables.append(f"--form-label-marker: {marker}")
+        if self.address_form_label_marker_color:
+            style_variables.append(
+                f"--form-label-marker-color: {self.address_form_label_marker_color}"
+            )
+        if self.address_form_label_width:
+            style_variables.append(f"--form-label-width: {self.address_form_label_width}")
+        return "; ".join(style_variables)
+
+    def _get_product_image_ratio_style(self):
+        """Return the custom properties giving the product image aspect ratios from the website's
+        design classes, the mobile one only for the designs that have one.
+        """
+        if design_classes := self.shop_opt_products_design_classes:
+            image_ratio_class_regex = r"o_wsale_products_opt_thumb_(\d+)_(\d+)(_mobile)?\b"
+            ratios = {
+                mobile: f"calc({width} / {height})"
+                for width, height, mobile in re.findall(image_ratio_class_regex, design_classes)
+            }
+            style = f"--o-wsale-shop-thumb-ratio: {ratios.get('', 1)};"
+            has_mobile_ratio = (
+                "o_wsale_products_opt_design_list_large" in design_classes
+                or "o_wsale_products_opt_design_showcase" in design_classes
+            )
+            if has_mobile_ratio:
+                style += f" --o-wsale-shop-thumb-ratio-mobile: {ratios.get('_mobile', 1)};"
+            return style
+        return ""
+
+    def _get_product_image_ratio_height(self):
+        """Return the image height of products images, used in `sale.mail_template_data.xml`."""
+        design_classes = self.shop_opt_products_design_classes or ""
+        image_ratio_height_mapping = {
+            "o_wsale_products_opt_thumb_16_9": "36px",
+            "o_wsale_products_opt_thumb_4_3": "48px",
+            "o_wsale_products_opt_thumb_6_5": "53px",
+            "o_wsale_products_opt_thumb_4_5": "96px",
+        }
+        for class_name, image_height in image_ratio_height_mapping.items():
+            if class_name in design_classes:
+                return image_height
+        return "64px"

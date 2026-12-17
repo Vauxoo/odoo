@@ -1,5 +1,13 @@
-import { useLayoutEffect } from "@web/owl2/utils";
-import { Component, useProps, proxy, signal, t } from "@odoo/owl";
+import {
+    Component,
+    onMounted,
+    onPatched,
+    onWillUnmount,
+    proxy,
+    signal,
+    t,
+    useProps,
+} from "@odoo/owl";
 import { useBus, useService } from "@web/core/utils/hooks";
 import { location } from "@web/core/browser/browser";
 import { usePosition } from "@web/core/position/position_hook";
@@ -201,42 +209,58 @@ export class TourPointer extends Component {
                     pointerAnchor.ownerDocument !== document
                         ? pointerAnchor.ownerDocument.defaultView?.frameElement
                         : pointerAnchor;
-                this.state.triggerBelow = frameEl ? !activeEl.contains(frameEl) : true;
+                // Only an overlay (e.g. dialog, popover) can cover the trigger: a non-modal
+                // active element (e.g. the Studio sidebar) doesn't hide the rest of the page.
+                const isOverlay = Boolean(activeEl.closest?.(".modal, .o_popover"));
+                this.state.triggerBelow = frameEl ? isOverlay && !activeEl.contains(frameEl) : true;
             }
         };
         useBus(uiService.bus, "active-element-changed", onActiveElementChanged);
 
-        useLayoutEffect(
-            () => {
-                const trigger = this.trigger;
-                if (!trigger) {
-                    return;
-                }
+        let cleanup;
+        let lastTrigger;
+        const applyTriggerEffect = () => {
+            const trigger = this.trigger;
+            if (!trigger) {
+                return;
+            }
 
-                onActiveElementChanged();
-                this.popover.close();
-                if (this.props.pointerState.isZone && this.dropzoneRef()) {
-                    const triggerRect = this.trigger.getBoundingClientRect();
-                    this.dropzoneRef().style.width = `${triggerRect.width}px`;
-                    this.dropzoneRef().style.height = `${triggerRect.height}px`;
-                }
-                this.state.scrollParent = getScrollParent(trigger);
-                this.anchorUsePosition.unlock();
-                this.pointerUsePosition.unlock();
+            onActiveElementChanged();
+            this.popover.close();
+            if (this.props.pointerState.isZone && this.dropzoneRef()) {
+                const triggerRect = trigger.getBoundingClientRect();
+                this.dropzoneRef().style.width = `${triggerRect.width}px`;
+                this.dropzoneRef().style.height = `${triggerRect.height}px`;
+            }
+            this.state.scrollParent = getScrollParent(trigger);
+            this.anchorUsePosition.unlock();
+            this.pointerUsePosition.unlock();
 
-                const openContentHandler = () => this.openContent();
-                const closeContentHandler = () => this.closeContent();
+            const openContentHandler = () => this.openContent();
+            const closeContentHandler = () => this.closeContent();
 
-                trigger.addEventListener("mouseenter", openContentHandler);
-                trigger.addEventListener("mouseleave", closeContentHandler);
+            trigger.addEventListener("mouseenter", openContentHandler);
+            trigger.addEventListener("mouseleave", closeContentHandler);
 
-                return () => {
-                    trigger.removeEventListener("mouseenter", openContentHandler);
-                    trigger.removeEventListener("mouseleave", closeContentHandler);
-                };
-            },
-            () => [this.props.pointerState.trigger]
-        );
+            return () => {
+                trigger.removeEventListener("mouseenter", openContentHandler);
+                trigger.removeEventListener("mouseleave", closeContentHandler);
+            };
+        };
+        onMounted(() => {
+            lastTrigger = this.trigger;
+            cleanup = applyTriggerEffect();
+        });
+        // Not useOnChange: its microtask would unlock usePosition before the patch settles
+        onPatched(() => {
+            const trigger = this.trigger;
+            if (trigger !== lastTrigger) {
+                lastTrigger = trigger;
+                cleanup?.();
+                cleanup = applyTriggerEffect();
+            }
+        });
+        onWillUnmount(() => cleanup?.());
 
         const popoverOptions = {
             setActiveElement: false,
@@ -336,7 +360,7 @@ export class TourPointer extends Component {
             return;
         }
         this.state.showContent = true;
-        if (this.popover.isOpen) {
+        if (this.popover.isOpen()) {
             return;
         }
         const triggerPosition = this.triggerPosition;

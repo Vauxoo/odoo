@@ -1,7 +1,6 @@
 import { fields } from "@mail/model/export";
 import { CALL_GRID_LAYOUT } from "@mail/discuss/call/common/call_layout";
 import { DiscussChannel } from "@mail/discuss/core/common/discuss_channel_model";
-import { nestedShallowEqual } from "@mail/utils/common/signal";
 
 import { localeCompare } from "@web/core/l10n/utils";
 import { patch } from "@web/core/utils/patch";
@@ -24,9 +23,11 @@ const DiscussChannelPatch = {
         this.lastSessionIds = new Set();
         /** @type {number|undefined} */
         this.cancelRtcInvitationTimeout = undefined;
-        this.rtc_session_ids = fields.Many("discuss.channel.rtc.session", {
-            onDelete: (r) => r?.delete(),
-        });
+        this.rtc_session_ids = fields.Many("discuss.channel.rtc.session");
+        this.onEnter(
+            () => this.rtc_session_ids,
+            (session) => () => session.delete()
+        );
         this.onChange(
             () => [...this.rtc_session_ids],
             function onChangeRtcSessionIds(...rtcSessions) {
@@ -36,6 +37,11 @@ const DiscussChannelPatch = {
         );
         this.videoCount = this.computed(
             () => this.rtc_session_ids.filter((s) => s.hasVideo).length
+        );
+        this.isFullscreenPromotable = this.computed(
+            () =>
+                Boolean(this.chatWindow?.hubAsCanShowOpened) &&
+                this.rtc_session_ids.some((s) => s.hasVideo && s.notEq(this.store.rtc.selfSession))
         );
         this.focusStack = fields.Many("discuss.channel.rtc.session");
         /**
@@ -47,7 +53,7 @@ const DiscussChannelPatch = {
         this.pruneSpeakersTimeout = undefined;
         this.pinnedRtcSession = fields.One("discuss.channel.rtc.session");
         /** @type {import("@mail/discuss/call/common/call").CardData[]} */
-        this.visibleCards = this.computed(
+        this.visibleCards = this.computedShallowEqual(
             () => {
                 const raisingHandCards = [];
                 const sessionCards = [];
@@ -107,7 +113,7 @@ const DiscussChannelPatch = {
                 });
                 return raisingHandCards.concat(sessionCards, invitationCards);
             },
-            { equals: nestedShallowEqual }
+            { nested: true }
         );
         this.useCameraByDefault = this.computed(() => {
             if (this.channel_type === "chat" && this.store.rtc.selfSession?.channel?.eq(this)) {
@@ -140,16 +146,16 @@ const DiscussChannelPatch = {
         if (
             !hadSelfSession || // sound for self-join is played instead
             !this.hadSelfSession || // sound for self-leave is played instead
-            !(await this.store.env.services["multi_tab"].isOnMainTab()) // another tab playing sound
+            !(await this.store.multiTab.isOnMainTab()) // another tab playing sound
         ) {
             return;
         }
         if (shouldPlayJoinSound) {
-            this.store.env.services["mail.sound_effects"].play("call-join");
+            this.store.soundEffects.play("call-join");
             this.store.rtc.call({ asFallback: true });
         }
         if (shouldPlayLeaveSound) {
-            this.store.env.services["mail.sound_effects"].play("member-leave");
+            this.store.soundEffects.play("member-leave");
         }
     },
     /** ⚠️ {@link AwaitChatHubInit} */
@@ -205,7 +211,7 @@ const DiscussChannelPatch = {
             this.pinnedRtcSession ||
             !this.store.settings.useCallAutoFocus ||
             !(
-                this.store.env.services.ui.isSmall ||
+                this.store.ui.isSmall() ||
                 this.store.rtc.isPipMode ||
                 this.isCallDisplayedInChatWindow
             )

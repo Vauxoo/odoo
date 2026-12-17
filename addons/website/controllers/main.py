@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import re
+import string
 import urllib.parse
 import zipfile
 from hashlib import md5, sha256
@@ -36,6 +37,7 @@ from odoo.tools.mimetypes import guess_mimetype
 from odoo.tools.misc import file_open
 from odoo.tools.sql import escape_like_value
 from odoo.tools.translate import LazyTranslate, TRANSLATED_ELEMENTS
+from odoo.tools.urls import idna_encode
 
 from odoo.addons.base.models.ir_http import EXTENSION_TO_WEB_MIMETYPES
 from odoo.addons.portal.controllers.portal import pager as portal_pager
@@ -44,7 +46,7 @@ from odoo.addons.web.controllers.binary import Binary
 from odoo.addons.web.controllers.session import Session
 from odoo.addons.html_editor.controllers.svg_utils import get_shape_svg, make_shaped_image
 from odoo.addons.html_editor.models.ir_attachment import SUPPORTED_IMAGE_MIMETYPES
-from odoo.addons.website.tools import adapt_dark_palette_content, get_base_domain
+from odoo.addons.website.tools import adapt_dark_palette_content
 
 _lt = LazyTranslate(__name__)
 logger = logging.getLogger(__name__)
@@ -249,9 +251,9 @@ class Website(Home):
         template = f"http_routing.{status_code}"
         if not request.env.user.has_group('website.group_website_designer') or not request.env.ref(template, raise_if_not_found=False):
             template = "http_routing.404"
-        return request.render(template)
+        return request.render(template, {'is_error_page': True})
 
-    @http.route('/website/force/<int:website_id>', type='http', auth="user", website=True, sitemap=False, multilang=False, readonly=True)
+    @http.route('/website/force/<int:website_id>', type='http', auth="user", website=True, sitemap=False, multilang=False, replica=True)
     def website_force(self, website_id, path='/', isredir=False, **kw):
         """ To switch from a website to another, we need to force the website in
         session, AFTER landing on that website domain (if set) as this will be a
@@ -271,9 +273,11 @@ class Website(Home):
         website = request.env['website'].browse(website_id)
 
         if not isredir and website.domain:
-            domain_from = request.httprequest.environ.get('HTTP_HOST', '')
-            domain_to = get_base_domain(website.domain)
-            if domain_from != domain_to:
+            try:
+                domain_from = idna_encode(request.httprequest.environ.get('HTTP_HOST', ''))
+            except ValueError:
+                domain_from = None
+            if domain_from != website.domain_punycode:
                 # redirect to correct domain for a correct routing map
                 query_params = urllib.parse.urlencode({'isredir': 1, 'path': path})
                 url_to = tools.urls.urljoin(
@@ -284,11 +288,11 @@ class Website(Home):
         website._force()
         return request.redirect(path)
 
-    @http.route('/website/get_current_website_id', type='jsonrpc', auth="user", readonly=True)
+    @http.route('/website/get_current_website_id', type='jsonrpc', auth="user", replica=True)
     def get_current_website(self):
         return self.env.context.get('host_id')
 
-    @http.route(['/@/', '/@/<path:path>'], type='http', auth='public', website=True, sitemap=False, multilang=False, readonly=True)
+    @http.route(['/@/', '/@/<path:path>'], type='http', auth='public', website=True, sitemap=False, multilang=False, replica=True)
     def client_action_redirect(self, path='', **kw):
         """ Redirect internal users to the backend preview of the requested path
         URL (client action iframe).
@@ -358,11 +362,11 @@ class Website(Home):
     # Business
     # ------------------------------------------------------
 
-    @http.route('/website/get_languages', type='jsonrpc', auth="user", website=True, readonly=True)
+    @http.route('/website/get_languages', type='jsonrpc', auth="user", website=True, replica=True)
     def website_languages(self, **kwargs):
         return [(py_to_js_locale(lg.code), lg.url_code, lg.name) for lg in self.env.website.language_ids]
 
-    @http.route('/website/get_translated_elements', type='jsonrpc', auth="user", readonly=True)
+    @http.route('/website/get_translated_elements', type='jsonrpc', auth="user", replica=True)
     def translated_elements(self, **kwargs):
         return list(TRANSLATED_ELEMENTS)
 
@@ -380,7 +384,7 @@ class Website(Home):
         redirect.set_cookie('frontend_lang', lang_code)
         return redirect
 
-    @http.route(['/website/country_infos/<model("res.country"):country>'], type='jsonrpc', auth="public", methods=['POST'], website=True, readonly=True)
+    @http.route(['/website/country_infos/<model("res.country"):country>'], type='jsonrpc', auth="public", methods=['POST'], website=True, replica=True)
     def country_infos(self, country, **kw):
         fields = country.get_address_fields()
         return dict(fields=fields, states=[(st.id, st.name, st.code) for st in country.state_ids], phone_code=country.phone_code)
@@ -479,13 +483,13 @@ class Website(Home):
 
     # if not icon provided in DOM, browser tries to access /favicon.ico, eg when
     # opening an order pdf
-    @http.route(['/favicon.ico'], type='http', auth='public', website=True, multilang=False, sitemap=False, readonly=True)
+    @http.route(['/favicon.ico'], type='http', auth='public', website=True, multilang=False, sitemap=False, replica=True)
     def favicon(self, **kw):
         response = request.redirect(self.env.website.image_url(self.env.website, 'favicon'), code=301)
         response.headers['Cache-Control'] = f'public, max-age={STATIC_CACHE_LONG}'
         return response
 
-    @http.route('/website/info', type='http', auth="public", website=True, sitemap=False, readonly=True, list_as_website_content=_lt("Website Information"))
+    @http.route('/website/info', type='http', auth="public", website=True, sitemap=False, replica=True, list_as_website_content=_lt("Website Information"))
     def website_info(self, **kwargs):
         Module = request.env['ir.module.module'].sudo()
         apps = Module.search([('state', '=', 'installed'), ('application', '=', True)])
@@ -514,10 +518,16 @@ class Website(Home):
             action_url += '&step=' + str(step)
         return request.redirect(action_url)
 
-    @http.route('/website/cookie-policy', type='http', auth="public", website=True, sitemap=False, readonly=True)
+    @http.route('/website/cookie-policy', type='http', auth="public", website=True, sitemap=False, replica=True)
     def cookie_policy_redirect(self, **kwargs):
         url = self.env.website.cookie_policy_id.sudo().url or '/cookie-policy'
         return request.redirect(url)
+
+    def _is_configurator_preview_path(self, preview_url):
+        return (
+            bool(re.fullmatch(r'/[a-z0-9_]+/static/description/preview\.html', preview_url))
+            or preview_url in request.env['website']._get_configurator_preview_urls()
+        )
 
     def _load_configurator_preview_html(self, preview_url):
         """Load the static HTML used by the configurator theme preview.
@@ -526,7 +536,7 @@ class Website(Home):
         :return: preview HTML
         :rtype: str
         """
-        if not re.fullmatch(r'/[a-z0-9_]+/static/description/preview\.html', preview_url):
+        if not self._is_configurator_preview_path(preview_url):
             raise NotFound()
         try:
             with tools.file_open(preview_url.lstrip('/'), 'rb') as file:
@@ -534,17 +544,17 @@ class Website(Home):
         except FileNotFoundError as exc:
             raise NotFound() from exc
 
-    def _get_configurator_preview_images_map(self, theme_name, industry_id):
-        """Fetch the industry image replacements for a theme preview.
+    def _get_configurator_preview_resources(self, theme_name, industry_id):
+        """Fetch the industry replacements for a preview.
 
         :param str theme_name: name of the previewed theme
         :param int industry_id: selected website industry id
-        :return: mapping from original image names to replacement URLs
+        :return: the IAP resources personalizing the preview
         :rtype: dict
         """
-        if not theme_name or industry_id <= 0:
+        if industry_id <= 0:
             return {}
-        return request.env['website'].configurator_get_images(industry_id, theme_name)
+        return request.env['website'].configurator_get_custom_resources(industry_id, theme_name)
 
     def _get_theme_static_preview_image_url(self, theme_name, image_name):
         """Find an image directly in the theme static preview files.
@@ -630,7 +640,7 @@ class Website(Home):
         if not image_url.startswith('/'):
             return False
         module, _, path = image_url[1:].partition('/')
-        return bool(module) and path.startswith('static/')
+        return module.startswith('theme_') and path.startswith('static/src/img/')
 
     def _apply_configurator_preview_images(self, final_html, theme_name, images_map):
         """Replace preview image URLs with industry-specific images.
@@ -706,6 +716,25 @@ class Website(Home):
         final_html = re.sub(r'/web/image/[^"\'\s,)]+', replace_image_url, final_html)
         return final_html
 
+    def _apply_configurator_preview_texts(self, final_html, catalog):
+        if not catalog:
+            return final_html
+
+        def replace_keyed_text(match):
+            slot, _, field = match.group(2).rpartition('.')
+            value = catalog.get(slot, {}).get(field)
+            if not value:
+                return match.group(0)
+            if field == 'price':
+                value = f'{value:.2f}'
+            return f'{match.group(1)}{markup_escape(value)}'
+
+        return re.sub(
+            r'(<[^>]*\bindustry_text_key="([^"]*)"[^>]*>)[^<]*',
+            replace_keyed_text,
+            final_html,
+        )
+
     def _get_configurator_preview_shape_url(self, shape_url, palette_map):
         """Replace palette references in a shape URL query string.
 
@@ -753,6 +782,15 @@ class Website(Home):
             if updated_shape_url != shape_url:
                 final_html = final_html.replace(shape_url, updated_shape_url)
         return final_html
+
+    def _is_configurator_preview_color(self, color):
+        """Check a palette color, as the configurator normalizes them.
+
+        :param str color: ``#RRGGBB``, or ``#RRGGBBAA`` when it carries alpha
+        :return: whether it may be written in the preview style sheet
+        :rtype: bool
+        """
+        return color.startswith('#') and len(color) in (7, 9) and set(color[1:]) <= set(string.hexdigits)
 
     def _get_configurator_preview_contrast_color(self, background_color):
         """Pick a readable text color for a preview background color.
@@ -844,37 +882,47 @@ class Website(Home):
                 'color:var(--o-color-5);'
                 '}'
             )
-            for area_name, area_selector in (
-                ('menu', '#wrapwrap header .navbar'),
-                ('footer', '#wrapwrap footer'),
-            ):
-                background_match = re.search(
-                    rf'--{area_name}\s*:\s*'
-                    r'(?:var\(--(o-color-[1-5])\)|(#[0-9a-fA-F]{6}))\s*;',
-                    final_html,
-                )
-                if not background_match:
-                    continue
-                color_name, color_value = background_match.groups()
-                background_color = palette_map.get(color_name) if color_name else color_value
-                if not background_color:
-                    continue
-                text_color = self._get_configurator_preview_contrast_color(background_color)
-                dark_mode_overrides += (
-                    f'{area_selector},'
-                    f'{area_selector} :is('
-                    'h1,h2,h3,h4,h5,h6,a:not(.btn),.btn-link,.text-muted'
-                    f'){{color:{text_color}!important;}}'
-                )
+        # The menu and footer text colors are compiled against the palette the
+        # preview was generated with. They are recomputed for the selected one
+        # whether it is dark or light, otherwise a preview generated on a dark
+        # menu keeps white links on the light menu it is shown with.
+        area_overrides = ''
+        for area_name, area_selector in (
+            ('menu', '#wrapwrap header .navbar'),
+            ('footer', '#wrapwrap footer'),
+        ):
+            background_match = re.search(
+                rf'--{area_name}\s*:\s*'
+                r'(?:var\(--(o-color-[1-5])\)|(#[0-9a-fA-F]{6}))\s*;',
+                final_html,
+            )
+            if not background_match:
+                continue
+            color_name, color_value = background_match.groups()
+            background_color = palette_map.get(color_name) if color_name else color_value
+            if not background_color:
+                continue
+            text_color = self._get_configurator_preview_contrast_color(background_color)
+            area_overrides += (
+                f'{area_selector},'
+                f'{area_selector} :is('
+                'h1,h2,h3,h4,h5,h6,a:not(.btn),.btn-link,.text-muted'
+                f'){{color:{text_color}!important;}}'
+            )
         # Chrome may show thin gaps between sections in scaled iframes. The
         # `.o_we_shape` and `section` rules overlap them to hide those gaps.
+        # In a scaled iframe, Chrome also samples a backdrop-filter from the
+        # wrong area, so blurred boxes show mirrored patches of the page; the
+        # blur is dropped and their translucent background is kept.
         return (
             '<style id="o_configurator_theme_preview_overrides">'
             f':root{{{root_variables}}}'
             f'{background_color_overrides}'
             f'{dark_mode_overrides}'
+            f'{area_overrides}'
             '.o_we_shape{top:-2px;bottom:-2px;}'
             'section{margin-top:-2px;}'
+            '.o_bg_blur_option{backdrop-filter:none;}'
             '</style>'
         )
 
@@ -905,6 +953,7 @@ class Website(Home):
     def website_configurator_preview(
         self,
         theme_name=None,
+        preview_url='',
         industry_id=-1,
         color1='',
         color2='',
@@ -921,9 +970,14 @@ class Website(Home):
         Module = request.env['ir.module.module'].sudo()
         if not Module.search_count([*Module.get_themes_domain(), ('name', '=', theme_name)], limit=1):
             raise NotFound()
-        preview_url = request.env['website']._get_configurator_theme_preview_url(theme_name)
-        if not preview_url:
-            raise NotFound()
+        resources_theme_name = '' if preview_url else theme_name
+        if preview_url:
+            if preview_url not in request.env['website']._get_configurator_preview_urls():
+                raise NotFound()
+        else:
+            preview_url = request.env['website']._get_configurator_theme_preview_url(theme_name)
+            if not preview_url:
+                raise NotFound()
 
         try:
             industry_id = int(industry_id)
@@ -931,7 +985,7 @@ class Website(Home):
             raise NotFound() from exc
         is_dark_color_palette = is_dark == '1'
         palette = [
-            color if re.fullmatch(r'#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?', color) else ''
+            color if self._is_configurator_preview_color(color) else ''
             for color in (color1, color2, color3, color4, color5)
         ]
         palette_map = {
@@ -939,11 +993,16 @@ class Website(Home):
             for index, color in enumerate(palette, start=1)
             if color
         }
-        images_map = self._get_configurator_preview_images_map(theme_name, industry_id)
+        resources = self._get_configurator_preview_resources(resources_theme_name, industry_id)
 
         final_html = self._load_configurator_preview_html(preview_url)
         final_html = self._apply_configurator_preview_shape_colors(final_html, palette_map)
-        final_html = self._apply_configurator_preview_images(final_html, theme_name, images_map)
+        final_html = self._apply_configurator_preview_images(
+            final_html, theme_name, resources.get('images', {})
+        )
+        final_html = self._apply_configurator_preview_texts(
+            final_html, resources.get('catalog', {})
+        )
         if is_dark_color_palette:
             preview_doc = html.document_fromstring(final_html)
             preview_doctype = preview_doc.getroottree().docinfo.doctype
@@ -971,7 +1030,7 @@ class Website(Home):
             ('Content-Security-Policy', CONFIGURATOR_PREVIEW_CSP),
         ])
 
-    @http.route('/website/get_suggested_links', type='jsonrpc', auth="user", website=True, readonly=True)
+    @http.route('/website/get_suggested_links', type='jsonrpc', auth="user", website=True, replica=True)
     def get_suggested_link(self, needle, limit=10):
         matching_pages = []
         limit = None if limit == "no_limit" else int(limit)
@@ -1010,16 +1069,16 @@ class Website(Home):
             ]
         }
 
-    @http.route('/website/check_existing_link', type='jsonrpc', auth="user", website=True, readonly=True)
+    @http.route('/website/check_existing_link', type='jsonrpc', auth="user", website=True, replica=True)
     def check_existing_link(self, link):
         return self.env.website.check_existing_page(link)
 
-    @http.route('/website/save_session_layout_mode', type='jsonrpc', auth='public', website=True, readonly=True)
+    @http.route('/website/save_session_layout_mode', type='jsonrpc', auth='public', website=True, replica=True)
     def save_session_layout_mode(self, layout_mode, view_id):
         assert layout_mode in ('grid', 'list'), "Invalid layout mode"
         request.session[f'website_{view_id}_layout_mode'] = layout_mode
 
-    @http.route('/website/snippet/filters', type='jsonrpc', auth='public', website=True, readonly=True)
+    @http.route('/website/snippet/filters', type='jsonrpc', auth='public', website=True, replica=True)
     def get_dynamic_filter(self, filter_id, **kwargs):
         """Render records from an existing website.snippet.filter as HTML cards.
 
@@ -1041,7 +1100,7 @@ class Website(Home):
         dynamic_filter_found = single_record_filter or dynamic_filter_sudo
         return dynamic_filter_sudo._render(**kwargs) if dynamic_filter_found else []
 
-    @http.route('/website/snippet/options_filters', type='jsonrpc', auth='user', website=True, readonly=True)
+    @http.route('/website/snippet/options_filters', type='jsonrpc', auth='user', website=True, replica=True)
     def get_dynamic_snippet_filters(self, model_name=None, search_domain=None):
         if not request.env.user.has_group('website.group_website_restricted_editor'):
             raise werkzeug.exceptions.NotFound()
@@ -1060,7 +1119,7 @@ class Website(Home):
         )
         return dynamic_filter
 
-    @http.route('/website/snippet/filter_templates', type='jsonrpc', auth='public', website=True, readonly=True)
+    @http.route('/website/snippet/filter_templates', type='jsonrpc', auth='public', website=True, replica=True)
     def get_dynamic_snippet_templates(self, filter_name=False):
         """List the QWeb card templates usable with /website/snippet/filters' template_key.
 
@@ -1089,7 +1148,7 @@ class Website(Home):
             t['thumb'] = attribs.get('data-thumb')
         return templates
 
-    @http.route('/website/get_current_currency', type='jsonrpc', auth="public", website=True, readonly=True)
+    @http.route('/website/get_current_currency', type='jsonrpc', auth="public", website=True, replica=True)
     def get_current_currency(self, **kwargs):
         """Return the currency the prices of the current website are expressed in.
 
@@ -1201,7 +1260,7 @@ class Website(Home):
         order = order or 'name ASC'
         return 'is_published desc, %s, id desc' % order
 
-    @http.route('/website/snippet/autocomplete', type='jsonrpc', auth='public', website=True, readonly=True)
+    @http.route('/website/snippet/autocomplete', type='jsonrpc', auth='public', website=True, replica=True)
     def autocomplete(self, search_type=None, term=None, order=None, offset=0, limit=6, max_nb_chars=999, options=None):
         """
         Returns list of results according to the term and options
@@ -1307,6 +1366,7 @@ class Website(Home):
                 mapping = record['_mapping']
                 mapped = {
                     '_icon': record.get('_icon'),
+                    'group_name': group_name,
                 }
                 skip_matching_area = False
                 for mapped_name, field_meta in mapping.items():
@@ -1362,7 +1422,7 @@ class Website(Home):
             'allowFuzzy': not post.get('noFuzzy'),
         }
 
-    @http.route(['/pages', '/pages/page/<int:page>'], type='http', auth="public", website=True, sitemap=False, readonly=True)
+    @http.route(['/pages', '/pages/page/<int:page>'], type='http', auth="public", website=True, sitemap=False, replica=True)
     def pages_list(self, page=1, search='', **kw):
         options = self._get_page_search_options(**kw)
         step = 50
@@ -1398,7 +1458,7 @@ class Website(Home):
     @http.route([
         '/website/search',
         '/website/search/<string:search_type>',
-    ], type='http', auth="public", website=True, sitemap=False, readonly=True)
+    ], type='http', auth="public", website=True, sitemap=False, replica=True)
     def hybrid_list(self, search='', limit=24, search_type='all', **kw):
         if not search:
             return request.render('website.list_hybrid')
@@ -1472,10 +1532,11 @@ class Website(Home):
             return json.dumps({'view_id': page.get('view_id')})
         return json.dumps({'url': url})
 
-    @http.route('/website/get_new_page_templates', type='jsonrpc', auth='user', website=True, readonly=True)
+    @http.route('/website/get_new_page_templates', type='jsonrpc', auth='user', website=True, replica=True)
     def get_new_page_templates(self, **kw):
         View = request.env['ir.ui.view']
         result = []
+        website_lang = self.env.website.default_lang_id.code
         groups_html = self.env.website._render_template("website.new_page_template_groups")
         groups_el = etree.fromstring(f'<data>{groups_html}</data>')
         for group_el in groups_el.getchildren():
@@ -1486,13 +1547,13 @@ class Website(Home):
             }
             if group_el.attrib['id'] == 'custom':
                 for page in self.env.website._get_website_pages(domain=[('is_new_page_template', '=', True)]):
-                    html_tree = html.fromstring(self.env.website.with_context(inherit_branding=False)._render_template(
+                    html_tree = html.fromstring(self.env.website.with_context(inherit_branding=False, lang=website_lang)._render_template(
                         page.key,
                     ))
                     wrap_el = html_tree.xpath('//div[@id="wrap"]')[0]
                     group['templates'].append({
                         'key': page.key,
-                        'template': html.tostring(wrap_el),
+                        'template': html.tostring(wrap_el, encoding='unicode'),
                         'name': page.name,
                     })
                 group['is_custom'] = True
@@ -1506,7 +1567,7 @@ class Website(Home):
                 self.env.website.website_domain(),
             ], order='key'):
                 try:
-                    html_tree = html.fromstring(self.env.website.with_context(inherit_branding=False)._render_template(
+                    html_tree = html.fromstring(self.env.website.with_context(inherit_branding=False, lang=website_lang)._render_template(
                         template.key,
                     ))
                     for section_el in html_tree.xpath("//section[@data-snippet]"):
@@ -1523,7 +1584,7 @@ class Website(Home):
 
                     group['templates'].append({
                         'key': template.key,
-                        'template': html.tostring(html_tree),
+                        'template': html.tostring(html_tree, encoding='unicode'),
                         'is_from_configurator': 'configurator_pages' in template.key,
                     })
                 except Exception as error:
@@ -1538,15 +1599,18 @@ class Website(Home):
 
     @http.route('/website/save_xml', type='jsonrpc', auth='user', website=True)
     def save_xml(self, view_id, arch):
+        request.env['ir.ui.view'].browse(view_id).with_context(
+            lang=self.env.website.default_lang_id.code,
+            delay_translations=self._get_delay_translations(),
+        ).arch = arch
+
+    def _get_delay_translations(self):
         disable_delay_translations = self.env['ir.config_parameter'].sudo().get_bool(
             'website.disable_delay_translations'
         )
-        request.env['ir.ui.view'].browse(view_id).with_context(
-            lang=self.env.website.default_lang_id.code,
-            delay_translations=not disable_delay_translations,
-        ).arch = arch
+        return not disable_delay_translations
 
-    @http.route("/website/get_switchable_related_views", type="jsonrpc", auth="user", website=True, readonly=True)
+    @http.route("/website/get_switchable_related_views", type="jsonrpc", auth="user", website=True, replica=True)
     def get_switchable_related_views(self, key):
         views = request.env["ir.ui.view"].get_related_views(key, bundles=False).filtered(lambda v: v.customize_show)
         views = views.sorted(key=lambda v: (v.inherit_id.id, v.name))
@@ -1565,7 +1629,7 @@ class Website(Home):
         view.with_context(website_id=None).reset_arch(mode)
         return True
 
-    @http.route(['/website/seo_suggest'], type='jsonrpc', auth="user", website=True, readonly=True)
+    @http.route(['/website/seo_suggest'], type='jsonrpc', auth="user", website=True, replica=True)
     def seo_suggest(self, keywords=None, lang=None):
         """
         Suggests search keywords based on a given input using Google's
@@ -1613,8 +1677,12 @@ class Website(Home):
             return json.dumps([])
         return json.dumps([sugg[0].attrib['data'] for sugg in xmlroot if len(sugg) and sugg[0].attrib['data']])
 
-    @http.route(['/website/get_alt_images'], type='jsonrpc', auth="user", website=True)
-    def get_alt_images(self, models):
+    @http.route(['/website/get_media_elements'], type='jsonrpc', auth="user", website=True)
+    def get_media_elements(self, models):
+        """Collect image alt text and embedded video descriptions for the SEO dialog.
+
+        Read the supplied HTML fields and include translation keys when needed.
+        """
         result = []
         current_lang = self.env.context.get('lang')
         is_translated = current_lang != self.env.website.default_lang_id.code
@@ -1623,6 +1691,12 @@ class Website(Home):
             field_name = 'arch_db' if model['field'] == 'arch' else model['field']
             record = record.with_context(edit_translations=True) if is_translated else record
             tree = html.fromstring(str(record[field_name]))
+            base = {
+                'updated': False,
+                'res_model': model['model'],
+                'res_id': model['id'],
+                'field': field_name,
+            }
             # Only process static img elements (with src) - skip dynamic
             # template images (t-att*)
             for index, el in enumerate(tree.xpath('//img[@src]')):
@@ -1642,50 +1716,102 @@ class Website(Home):
                         # No source term to translate from, skip.
                         continue
                     source_sha, raw_alt = match.group(1), match.group(2)
-                alt = (raw_alt or '').strip()
                 values = {
-                    "src": el.get("src"),
-                    "alt": alt,
-                    "decorative": False,
-                    "updated": False,
-                    "res_model": model['model'],
-                    "res_id": model['id'],
-                    "id": self._get_image_id(model['model'], model['id'], field_name, index),
-                    "field": field_name,
+                    **base,
+                    'type': 'img',
+                    'src': el.get('src'),
+                    'alt': (raw_alt or '').strip(),
+                    'decorative': False,
+                    'id': self._get_media_id(model['model'], model['id'], field_name, 'img', index),
                 }
                 if is_translated:
-                    values["source_sha"] = source_sha
+                    values['source_sha'] = source_sha
+                result.append(values)
+            for index, el in enumerate(tree.xpath("//div[hasclass('media_iframe_video')]")):
+                raw_description = el.get('data-video-description')
+                if is_translated:
+                    match = _TRANSLATION_MARKER_MATCHER.search(raw_description or '')
+                    if not match:
+                        # No source term to translate from, skip.
+                        continue
+                    source_sha, raw_description = match.group(1), match.group(2)
+                values = {
+                    **base,
+                    'type': 'video',
+                    'src': el.get('data-embed-url') or el.get('data-src') or el.get('data-oe-expression'),
+                    'description': (raw_description or '').strip(),
+                    'id': self._get_media_id(model['model'], model['id'], field_name, 'video', index),
+                }
+                if is_translated:
+                    values['source_sha'] = source_sha
                 result.append(values)
         return json.dumps(result)
 
-    @http.route(['/website/update_alt_images'], type='jsonrpc', auth="user", website=True)
-    def update_alt_images(self, imgs):
+    @http.route(['/website/update_media_elements'], type='jsonrpc', auth="user", website=True)
+    def update_media_elements(self, elements):
+        """Save image alt text and video descriptions edited in the SEO dialog.
+
+        Update image alt/role and video data-video-description attributes in source HTML.
+        Translated text is saved through the field translation route instead.
+        """
         if not request.env.user.has_group('website.group_website_restricted_editor'):
             raise werkzeug.exceptions.Forbidden()
-        for img in imgs:
-            record = request.env[img['res_model']].browse(img['res_id'])
+        # Group updates by (model, id, field) so that each record is parsed and
+        # written only once, avoiding redundant writes and potential overwrites.
+        updates_by_record = {}
+        for el in elements:
+            field = 'arch_db' if el['field'] == 'arch' else el['field']
+            key = (el['res_model'], el['res_id'], field)
+            updates_by_record.setdefault(key, {})[el['id']] = el
+        for (model, res_id, field), update_map in updates_by_record.items():
+            record = request.env[model].browse(res_id)
             if not record.has_access('write'):
                 continue
-            img['field'] = 'arch_db' if img['field'] == 'arch' else img['field']
-            tree = html.fromstring(str(record[img['field']]))
+            tree = html.fromstring(str(record[field]))
             modified = False
-            for index, element in enumerate(tree.xpath('//img')):
-                imgId = self._get_image_id(img['res_model'], img['res_id'], img['field'], str(index))
-                if imgId == img['id']:
-                    if (img['decorative']):
-                        element.set('alt', '')
-                        element.set('role', 'presentation')
-                    else:
-                        element.set('alt', markup_escape(img['alt']))
-                        element.attrib.pop('role', None)
-                    modified = True
+            for index, element in enumerate(tree.xpath('//img[@src]')):
+                update = update_map.get(self._get_media_id(model, res_id, field, 'img', index))
+                if not update:
+                    continue
+                if update['decorative']:
+                    element.set('alt', '')
+                    element.set('role', 'presentation')
+                else:
+                    element.set('alt', update['alt'])
+                    element.attrib.pop('role', None)
+                modified = True
+            for index, element in enumerate(tree.xpath("//div[hasclass('media_iframe_video')]")):
+                update = update_map.get(self._get_media_id(model, res_id, field, 'video', index))
+                if not update:
+                    continue
+                element.set('data-video-description', update['description'])
+                modified = True
             if modified:
                 new_html_content = html.tostring(tree, encoding='unicode', method='html')
-                record.write({img['field']: new_html_content})
+                record.with_context(delay_translations=self._get_delay_translations()).write({field: new_html_content})
 
     @staticmethod
-    def _get_image_id(model, model_id, field, index):
-        return f"{model}-{model_id}-{field}-{index}"
+    def _get_media_id(model, model_id, field, media_type, index):
+        return f"{model}-{model_id}-{field}-{media_type}-{index}"
+
+    def _update_html_link(self, value, link):
+        """ :return: the html ``value`` with ``link`` replaced or removed, or
+            None if ``link`` is not in it
+        """
+        tree = html.fromstring(str(value))
+        modified = False
+        for element in tree.xpath('//a'):
+            href, _sep, fragment = (element.get('href') or '').partition('#')
+            if href and (link['oldLink'] == href or link['oldLink'] == href + '/'):
+                if link['remove']:
+                    element.drop_tag()
+                else:
+                    new_link = link['newLink']
+                    if fragment and '#' not in new_link:
+                        new_link = f'{new_link}#{fragment}'
+                    element.set('href', new_link)
+                modified = True
+        return html.tostring(tree, encoding='unicode', method='html') if modified else None
 
     @http.route(['/website/update_broken_links'], type='jsonrpc', auth="user", website=True)
     def update_broken_links(self, links):
@@ -1695,22 +1821,24 @@ class Website(Home):
             record = request.env[link['res_model']].browse(link['res_id'])
             if not record.has_access('write'):
                 continue
-            link['field'] = 'arch_db' if link['field'] == 'arch' else link['field']
-            tree = html.fromstring(str(record[link['field']]))
+            field_name = 'arch_db' if link['field'] == 'arch' else link['field']
+            field = record._fields[field_name]
+            if not field.translate:
+                new_html = self._update_html_link(record[field_name], link)
+                if new_html:
+                    record.write({field_name: new_html})
+                continue
+            translations = record._get_stored_translations(field_name) or {}
             modified = False
-            for element in tree.xpath('//a'):
-                href = element.get('href')
-                if href and (link['oldLink'] == href or link['oldLink'] == href + '/'):
-                    if link['remove']:
-                        element.drop_tag()
-                    else:
-                        element.set('href', markup_escape(link['newLink']))
+            for lang, html_value in translations.items():
+                new_html = self._update_html_link(html_value, link)
+                if new_html:
+                    translations[lang] = field.convert_to_cache(new_html, record)
                     modified = True
             if modified:
-                new_html_content = html.tostring(tree, encoding='unicode', method='html')
-                record.write({link['field']: new_html_content})
+                record.write({field_name: translations})
 
-    @http.route(['/website/get_seo_data'], type='jsonrpc', auth="user", website=True, readonly=True)
+    @http.route(['/website/get_seo_data'], type='jsonrpc', auth="user", website=True, replica=True)
     def get_seo_data(self, res_id, res_model):
         """
         Fetch SEO metadata for a given record.
@@ -1810,7 +1938,7 @@ class Website(Home):
 
         return res
 
-    @http.route(['/website/check_can_modify_any'], type='jsonrpc', auth="user", website=True, readonly=True)
+    @http.route(['/website/check_can_modify_any'], type='jsonrpc', auth="user", website=True, replica=True)
     def check_can_modify_any(self, records):
         if not request.env.user.has_group('website.group_website_restricted_editor'):
             raise werkzeug.exceptions.Forbidden()
@@ -1826,7 +1954,7 @@ class Website(Home):
                 continue
         raise first_error
 
-    @http.route(['/google<string(length=16):key>.html'], type='http', auth="public", website=True, sitemap=False, readonly=True)
+    @http.route(['/google<string(length=16):key>.html'], type='http', auth="public", website=True, sitemap=False, replica=True)
     def google_console_search(self, key, **kwargs):
         if not self.env.website.google_search_console:
             logger.warning('Google Search Console not enable')
@@ -1843,11 +1971,15 @@ class Website(Home):
 
         return request.make_response("google-site-verification: %s" % self.env.website.google_search_console)
 
-    @http.route('/website/google_maps_api_key', type='jsonrpc', auth='public', website=True, readonly=True)
+    @http.route('/website/google_maps_api_key', type='jsonrpc', auth='public', website=True, replica=True)
     def google_maps_api_key(self):
         return json.dumps({
             'google_maps_api_key': self.env.website.google_maps_api_key or ''
         })
+
+    @http.route('/website/get_allowed_root_attrs', type='jsonrpc', auth="user", replica=True)
+    def allowed_root_attrs(self):
+        return request.env['ir.ui.view']._get_allowed_root_attrs()
 
     # ------------------------------------------------------
     # Themes
@@ -1882,15 +2014,9 @@ class Website(Home):
                 metadata['url'] = f"/web/font/{metadata.id}/{metadata['name']}"
         return json.loads(metadata.raw.content)
 
-    def _get_customize_data(self, keys, is_view_data):
-        model = 'ir.ui.view' if is_view_data else 'ir.asset'
-        Model = request.env[model].with_context(active_test=False)
-        domain = Domain("key", "in", keys) & self.env.website.website_domain()
-        return Model.search(domain).filter_duplicate()
-
-    @http.route(['/website/theme_customize_data_get'], type='jsonrpc', auth='user', website=True, readonly=True)
+    @http.route(['/website/theme_customize_data_get'], type='jsonrpc', auth='user', website=True, replica=True)
     def theme_customize_data_get(self, keys, is_view_data):
-        records = self._get_customize_data(keys, is_view_data)
+        records = self.env.website._get_customize_data(keys, is_view_data)
         return records.filtered('active').mapped('key')
 
     @http.route(['/website/theme_customize_data'], type='jsonrpc', auth='user', website=True)
@@ -1903,23 +2029,21 @@ class Website(Home):
         :param disable: list of views/assets keys to disable
         :param reset_view_arch: restore the default template after disabling
         """
-        if disable:
-            records = self._get_customize_data(disable, is_view_data).filtered('active')
-            if reset_view_arch:
-                records.reset_arch(mode='hard')
-            records.write({'active': False})
+        self.env.website._toggle_customize_data(
+            enable=enable,
+            disable=disable,
+            is_view_data=is_view_data,
+            reset_view_arch=reset_view_arch,
+        )
 
-        if enable:
-            records = self._get_customize_data(enable, is_view_data)
-            records.filtered(lambda x: not x.active).write({'active': True})
-
-    @http.route(['/website/theme_customize_bundle_reload'], type='jsonrpc', auth='user', website=True, readonly=True)
+    @http.route(['/website/theme_customize_bundle_reload'], type='jsonrpc', auth='user', website=True, replica=True)
     def theme_customize_bundle_reload(self):
         """
         Reloads asset bundles and returns their unique URLs.
         """
         return {
             'web.assets_frontend': request.env['ir.qweb']._get_asset_link_urls('web.assets_frontend', request.session.debug),
+            'font_urls': self.env.website._get_font_urls(),
         }
 
     @http.route(['/website/update_footer_template'], type='jsonrpc', auth='user', website=True)
@@ -1940,7 +2064,7 @@ class Website(Home):
         }
 
         # Parse new footer template and get the content width
-        new_template = self._get_customize_data([template_key], is_view_data=True)
+        new_template = self.env.website._get_customize_data([template_key], is_view_data=True)
         if not new_template or not new_template[0].arch:
             return
 
@@ -2135,8 +2259,11 @@ class Website(Home):
 
         files_data_by_bundle = []
         t_call_assets_attribute = 't-js'
+        extensions = {file_type}
         if file_type == 'scss':
             t_call_assets_attribute = 't-css'
+            # stylesheets are SCSS or plain CSS files
+            extensions = {'scss', 'css'}
 
         # Compile regex outside of the loop
         # This will used to exclude library scss files from the result
@@ -2154,7 +2281,7 @@ class Website(Home):
                 # Loop through bundle files to search for file info
                 files_data = []
                 for file_info in request.env["ir.qweb"]._get_asset_content(asset_name)[0]:
-                    if file_info["url"].rpartition('.')[2] != file_type:
+                    if file_info["url"].rpartition('.')[2] not in extensions:
                         continue
                     url = file_info["url"]
 
@@ -2221,7 +2348,7 @@ class Website(Home):
 
                 bundle_data[1][i] = {
                     'url': "/%s/%s" % (url_info["module"], url_info["resource_path"]),
-                    'arch': content,
+                    'arch': content.decode('utf-8') if hasattr(content, 'decode') else content,
                     'customized': url_info["customized"],
                 }
 
@@ -2267,7 +2394,7 @@ class WebsiteBinary(Binary):
         '/website/image/<xmlid>/<field>/<int:width>x<int:height>',
         '/website/image/<model>/<id>/<field>',
         '/website/image/<model>/<id>/<field>/<int:width>x<int:height>'
-    ], type='http', auth="public", website=False, multilang=False, readonly=True)
+    ], type='http', auth="public", website=False, multilang=False, replica=True)
     def website_content_image(self, id=None, max_width=0, max_height=0, **kw):  # noqa: A002
         if max_width:
             kw['width'] = max_width

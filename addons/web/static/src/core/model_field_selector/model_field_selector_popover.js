@@ -1,5 +1,4 @@
-import { onWillRender } from "@web/owl2/utils";
-import { Component, onWillStart, proxy, signal, t, useEffect, useProps } from "@odoo/owl";
+import { Component, computed, onWillStart, proxy, signal, t, useEffect, useProps } from "@odoo/owl";
 import { _t } from "@web/core/l10n/translation";
 import { sortBy } from "@web/core/utils/arrays";
 import { KeepLast } from "@web/core/utils/concurrency";
@@ -114,7 +113,6 @@ export const modelFieldSelectorPopoverProps = {
         ),
     sort: t.function().optional(),
     followRelation: t.or([t.boolean(), t.function()]).optional(true),
-    showDebugInput: t.boolean().optional(),
     isDebugMode: t.boolean().optional(false),
     path: t.any().optional(),
     readProperty: t.boolean().optional(),
@@ -127,6 +125,16 @@ export class ModelFieldSelectorPopover extends Component {
     static template = "web.ModelFieldSelectorPopover";
     props = useProps(modelFieldSelectorPopoverProps);
     rootRef = signal.ref();
+    followRelationFn = computed(() => {
+        const { followRelation } = this.props;
+        if (followRelation instanceof Function) {
+            return followRelation;
+        }
+        if (followRelation) {
+            return () => {};
+        }
+        return () => false;
+    });
 
     setup() {
         this.fieldService = useService("field");
@@ -136,17 +144,6 @@ export class ModelFieldSelectorPopover extends Component {
 
         onWillStart(async () => {
             this.state.page = await this.loadPages(this.props.resModel, this.props.path);
-        });
-
-        onWillRender(() => {
-            const followRelation = this.props.followRelation;
-            if (followRelation instanceof Function) {
-                this._followRelation = followRelation;
-            } else if (followRelation) {
-                this._followRelation = () => {};
-            } else {
-                this._followRelation = () => false;
-            }
         });
 
         let focusedPage;
@@ -181,15 +178,11 @@ export class ModelFieldSelectorPopover extends Component {
         return this.state.page.fieldNames;
     }
 
-    get showDebugInput() {
-        return this.props.showDebugInput ?? this.props.isDebugMode;
-    }
-
     canFollowRelationFor(fieldDef) {
         if (fieldDef.type === "properties") {
             return true;
         }
-        return this._followRelation?.({ fieldDef }) ?? fieldDef.relation;
+        return this.followRelationFn()({ fieldDef }) ?? fieldDef.relation;
     }
 
     filter(fieldDefs, path, resModel) {
@@ -221,11 +214,6 @@ export class ModelFieldSelectorPopover extends Component {
     goToPreviousPage() {
         this.keepLast.add(Promise.resolve());
         this.openPage(this.state.page.previousPage);
-    }
-
-    async loadNewPath(path) {
-        const newPage = await this.keepLast.add(this.loadPages(this.props.resModel, path));
-        this.openPage(newPage);
     }
 
     async loadPages(resModel, path) {
@@ -286,17 +274,6 @@ export class ModelFieldSelectorPopover extends Component {
         this.state.page.selectedName = field.name;
         this.props.update(this.state.page.path, field);
         this.props.close(true);
-    }
-
-    onDebugInputKeydown(ev) {
-        switch (ev.key) {
-            case "Enter": {
-                ev.preventDefault();
-                ev.stopPropagation();
-                this.loadNewPath(ev.currentTarget.value);
-                break;
-            }
-        }
     }
 
     // @TODO should rework/improve this and maybe use hotkeys

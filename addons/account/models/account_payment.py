@@ -64,7 +64,7 @@ class AccountPayment(models.Model):
     partner_bank_id = fields.Many2one('res.partner.bank', string="Recipient Bank Account",
         readonly=False, store=True, tracking=True,
         compute='_compute_partner_bank_id',
-        domain="[('id', 'in', available_partner_bank_ids)]",
+        ui_domain="[('id', 'in', available_partner_bank_ids)]",
         check_company=True,
         ondelete='restrict',
     )
@@ -73,7 +73,7 @@ class AccountPayment(models.Model):
         string="Returns Bank Account",
         compute='_compute_return_partner_bank_id',
         readonly=False, store=True,
-        domain="[('id', 'in', available_return_partner_bank_ids)]",
+        ui_domain="[('id', 'in', available_return_partner_bank_ids)]",
         check_company=True,
         ondelete='restrict',
     )
@@ -96,7 +96,7 @@ class AccountPayment(models.Model):
     payment_method_line_id = fields.Many2one('account.payment.method.line', string='Payment Method',
         readonly=False, store=True, copy=False,
         compute='_compute_payment_method_line_id',
-        domain="[('id', 'in', available_payment_method_line_ids)]",
+        ui_domain="[('id', 'in', available_payment_method_line_ids)]",
         help="Manual: Pay or Get paid by any method outside of Odoo.\n"
         "Payment Providers: Each payment provider has its own Payment Method. Request a transaction on/to a card thanks to a payment token saved by the partner when buying or subscribing online.\n"
         "Check: Pay bills by check and print it from Odoo.\n"
@@ -166,7 +166,7 @@ class AccountPayment(models.Model):
         string='Destination Account',
         store=True, readonly=False,
         compute='_compute_destination_account_id',
-        domain="[('account_type', 'in', ('asset_receivable', 'liability_payable'))]",
+        domain=[('account_type', 'in', ('asset_receivable', 'liability_payable'))],
         index='btree_not_null',
         check_company=True)
 
@@ -198,12 +198,12 @@ class AccountPayment(models.Model):
         compute="_compute_stat_buttons_from_reconciliation")
     reconciled_statement_line_ids = fields.Many2many(
         comodel_name='account.bank.statement.line',
-        string="Reconciled Statement Lines",
+        string="Reconciled Bank Transactions",
         compute='_compute_stat_buttons_from_reconciliation',
-        help="Statements lines matched to this payment",
+        help="Bank transactions matched to this payment",
     )
     reconciled_statement_lines_count = fields.Integer(
-        string="# Reconciled Statement Lines",
+        string="# Reconciled Bank Transactions",
         compute="_compute_stat_buttons_from_reconciliation",
     )
 
@@ -256,26 +256,21 @@ class AccountPayment(models.Model):
         '''
         self.ensure_one()
 
-        # liquidity_lines, counterpart_lines, writeoff_lines
-        lines = [self.env['account.move.line'] for _dummy in range(3)]
-        valid_account_types = self._get_valid_payment_account_types()
-        for line in self.move_id.line_ids:
-            if line.account_id in self._get_valid_liquidity_accounts():
-                lines[0] += line  # liquidity_lines
-            elif line.account_id.account_type in valid_account_types or line.account_id == line.company_id.transfer_account_id:
-                lines[1] += line  # counterpart_lines
-            else:
-                lines[2] += line  # writeoff_lines
+        valid_account_types = set(self._get_valid_payment_account_types())
+        valid_liquidity_accounts = set(self._get_valid_liquidity_accounts())
+        liquidity, counterpart, writeoff = self.move_id.line_ids.partitioned(
+            lambda line: line.account_id in valid_liquidity_accounts,
+            lambda line: line.account_id.account_type in valid_account_types or line.account_id == line.company_id.transfer_account_id,
+        )
 
         # In some case, there is no liquidity or counterpart line (after changing an outstanding account on the journal for example)
         # In that case, and if there is one writeoff line, we take this line and set it as liquidity/counterpart line
-        if len(lines[2]) == 1:
-            for i in (0, 1):
-                if not lines[i]:
-                    lines[i] = lines[2]
-                    lines[2] -= lines[2]
-
-        return lines
+        if len(writeoff) == 1:
+            if not liquidity:
+                liquidity, writeoff = writeoff, liquidity
+            elif not counterpart:
+                counterpart, writeoff = writeoff, counterpart
+        return liquidity, counterpart, writeoff
 
     def _get_valid_liquidity_accounts(self):
         self.ensure_one()
@@ -739,7 +734,7 @@ class AccountPayment(models.Model):
 
             pay.qr_code = None
 
-    @api.depends('move_id.line_ids.matched_debit_ids', 'move_id.line_ids.matched_credit_ids')
+    @api.depends('move_id.line_ids.matched_debit_ids', 'move_id.line_ids.matched_credit_ids', 'invoice_ids')
     def _compute_stat_buttons_from_reconciliation(self):
         ''' Retrieve the invoices reconciled to the payments through the reconciliation (account.partial.reconcile). '''
         stored_payments = self.filtered('id')
@@ -859,8 +854,8 @@ class AccountPayment(models.Model):
     def _search_reconciled_invoice_ids(self, operator, value):
         if operator not in ('in', '='):
             return NotImplemented
-        move_ids = self.env['account.move'].browse(value).reconciled_payment_ids.ids
-        return [('id', 'in', move_ids)]
+        invoices = self.env['account.move'].browse(value).filtered(lambda move: move.is_invoice(True))
+        return [('id', 'in', invoices.reconciled_payment_ids.ids)]
 
     def _fetch_duplicate_reference(self, matching_states=('draft', 'paid')):
         """ Retrieve move ids for possible duplicates of payments. Duplicates moves:
@@ -1211,7 +1206,7 @@ class AccountPayment(models.Model):
                 raise UserError(_(
                     "To record payments with %(method_name)s, the recipient bank account must be manually validated. "
                     "You should go on the partner bank account of %(partner)s in order to validate it.",
-                    method_name=self.payment_method_line_id.name,
+                    method_name=payment.payment_method_line_id.name,
                     partner=payment.partner_id.display_name,
                 ))
         # Avoid going back one state when clicking on the confirm action in the payment list view and having paid expenses selected

@@ -52,8 +52,9 @@ class SaleOrderLine(models.Model):
 
     @api.constrains('event_booth_registration_ids')
     def _check_event_booth_registration_ids(self):
-        if len(self.event_booth_registration_ids.event_booth_id.event_id) > 1:
-            raise ValidationError(_('Registrations from the same Order Line must belong to a single event.'))
+        for so_line in self:
+            if len(so_line.event_booth_registration_ids.event_booth_id.event_id) > 1:
+                raise ValidationError(_('Registrations from the same Order Line must belong to a single event.'))
 
     @api.onchange('product_id')
     def _onchange_product_id_booth(self):
@@ -96,7 +97,7 @@ class SaleOrderLine(models.Model):
     def _get_display_price(self):
         if self.event_booth_pending_ids and self.event_id:
             company = self.event_id.company_id or self.env.company
-            if not self.pricelist_item_id._show_discount():
+            if not self.pricelist_item_id.is_plain_discount:
                 event_booths = self.event_booth_pending_ids.with_context(**self._get_pricelist_price_context())
                 total_price = sum(booth.booth_category_id.price_reduce for booth in event_booths)
             else:

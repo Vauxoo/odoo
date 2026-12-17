@@ -1,18 +1,15 @@
-import { NotificationItem } from "@mail/core/public_web/notification_item";
+import { usePlugin } from "@odoo/owl";
 import { MessagingMenu } from "@mail/core/public_web/messaging_menu/messaging_menu";
 import { attClassObjectToString } from "@mail/utils/common/format";
 import { _t } from "@web/core/l10n/translation";
-import { useService } from "@web/core/utils/hooks";
 import { patch } from "@web/core/utils/patch";
-
-Object.assign(MessagingMenu.components, { NotificationItem });
+import { ActionPlugin } from "@web/webclient/actions/action_plugin";
 
 /** @type {MessagingMenu} */
 const messagingMenuPatch = {
     setup() {
         super.setup(...arguments);
-        this.action = useService("action");
-        this.dialog = useService("dialog");
+        this.action = usePlugin(ActionPlugin);
         this.attClassObjectToString = attClassObjectToString;
     },
     get showFailures() {
@@ -35,7 +32,7 @@ const messagingMenuPatch = {
             this.openThread(message.thread, options);
         } else {
             this.openFailureView(failure, options);
-            this.close?.();
+            this.props.close?.();
         }
     },
     /**
@@ -45,7 +42,7 @@ const messagingMenuPatch = {
      */
     async openThread(thread, { isMiddleClick } = {}) {
         thread.open({ focus: true, fromMessagingMenu: true, newWindow: isMiddleClick });
-        this.close?.();
+        this.props.close?.();
     },
     /**
      * @param {import("models").Failure} failure
@@ -54,7 +51,7 @@ const messagingMenuPatch = {
      */
     openFailureView(failure, { isMiddleClick } = {}) {
         if (failure.type !== "email") {
-            return;
+            return super.openFailureView(...arguments);
         }
         this.action.doAction(
             {
@@ -75,15 +72,15 @@ const messagingMenuPatch = {
         );
     },
     cancelNotifications(failure) {
-        return this.env.services.orm.call(failure.resModel, "notify_cancel_by_type", [], {
+        return this.store.orm.call(failure.resModel, "notify_cancel_by_type", [], {
             notification_type: failure.type,
         });
     },
     getFailureNotificationName(failure) {
-        if (failure.type === "email") {
-            return _t("Email Failure: %(modelName)s", { modelName: failure.modelName });
+        if (failure.type !== "email") {
+            return super.getFailureNotificationName(...arguments);
         }
-        return _t("Failure: %(modelName)s", { modelName: failure.modelName });
+        return _t("Email Failure: %(modelName)s", { modelName: failure.modelName });
     },
 };
 patch(MessagingMenu.prototype, messagingMenuPatch);

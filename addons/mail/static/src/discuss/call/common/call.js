@@ -1,4 +1,3 @@
-import { useSubEnv } from "@web/owl2/utils";
 import { BlurPerformanceWarning } from "@mail/discuss/call/common/blur_performance_warning";
 import { CALL_GRID_LAYOUT } from "@mail/discuss/call/common/call_layout";
 import { CallActionList } from "@mail/discuss/call/common/call_action_list";
@@ -15,6 +14,7 @@ import {
 import { CallProfile } from "@mail/discuss/call/common/call_profile";
 import { SurfaceManager } from "@mail/discuss/call/common/stage/surface_manager";
 import { attClassObjectToString } from "@mail/utils/common/format";
+import { useAncestors } from "@mail/core/common/ancestor_plugin";
 
 import {
     Component,
@@ -26,11 +26,13 @@ import {
     signal,
     t,
     useEffect,
+    usePlugin,
     useProps,
 } from "@odoo/owl";
 
 import { isMobileOS } from "@web/core/browser/feature_detection";
 import { useHotkey } from "@web/core/hotkeys/hotkey_hook";
+import { UIPlugin } from "@web/core/ui/ui_plugin";
 import { clamp } from "@web/core/utils/numbers";
 import { useService } from "@web/core/utils/hooks";
 import { isEventHandled, markEventHandled } from "@web/core/utils/misc";
@@ -103,10 +105,16 @@ export class Call extends Component {
 
     setup() {
         super.setup();
-        this.notification = useService("notification");
+        this.ancestors = useAncestors({
+            inDiscussCallTheme: true,
+            inDiscussCallView: {
+                dragInsetBy: (surfaceKey, dX, dY) => this.dragInsetBy(surfaceKey, dX, dY),
+                dropInset: (surfaceKey) => this.dropInset(surfaceKey),
+            },
+        });
         this.rtc = useService("discuss.rtc");
         this.isMobileOs = isMobileOS();
-        this.ui = useService("ui");
+        this.ui = usePlugin(UIPlugin);
         this.state = proxy({
             /** Tiles are cropped to fill their rect, rather than letterboxed inside it. */
             cropsTiles: false,
@@ -160,14 +168,14 @@ export class Call extends Component {
             this.syncFocusedSession();
             this.requestLayout();
         });
-        useHotkey("shift+d", () => this.rtc.toggleDeafen());
-        useHotkey("shift+m", ({ target }) => this.rtc.toggleMicrophone({ rootRef: () => target }));
-        useHotkey("shift+h", () => this.rtc.raiseHand(!this.rtc.selfSession.raisingHand));
-        useSubEnv({
-            inDiscussCallView: {
-                dragInsetBy: (surfaceKey, dX, dY) => this.dragInsetBy(surfaceKey, dX, dY),
-                dropInset: (surfaceKey) => this.dropInset(surfaceKey),
-            },
+        useHotkey("shift+d", () => this.rtc.toggleDeafen(), {
+            isAvailable: () => Boolean(this.rtc.selfSession),
+        });
+        useHotkey("shift+m", ({ target }) => this.rtc.toggleMicrophone({ rootRef: () => target }), {
+            isAvailable: () => Boolean(this.rtc.selfSession),
+        });
+        useHotkey("shift+h", () => this.rtc.raiseHand(!this.rtc.selfSession.raisingHand), {
+            isAvailable: () => Boolean(this.rtc.selfSession),
         });
     }
 
@@ -508,7 +516,7 @@ export class Call extends Component {
     }
 
     get isControllerFloating() {
-        return this.rtc.isFullscreen || (this.channel.activeRtcSession && !this.ui.isSmall);
+        return this.rtc.isFullscreen || (this.channel.activeRtcSession && !this.ui.isSmall());
     }
 
     onMouseleaveMain(ev) {

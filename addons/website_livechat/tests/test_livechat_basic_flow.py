@@ -3,12 +3,13 @@
 from freezegun import freeze_time
 
 from odoo import fields, _
+from odoo.addons.bus.tests.common import pop_store_version
 from odoo.addons.mail.tools.discuss import Store
 from odoo.addons.website_livechat.tests.common import TestLivechatCommon
 from odoo.tests.common import HttpCase, new_test_user
 
 
-class TestLivechatBasicFlowHttpCase(HttpCase, TestLivechatCommon):
+class TestLivechatBasicFlowHttpCase(TestLivechatCommon, HttpCase):
     def test_channel_created_on_user_interaction(self):
         self.start_tour('/', 'im_livechat_request_chat', login=None)
         channel = self.env["discuss.channel"].search(
@@ -171,8 +172,10 @@ class TestLivechatBasicFlowHttpCase(HttpCase, TestLivechatCommon):
         guest = self.env["mail.guest"].search([], order="id desc", limit=1)
         operator_member = channel.with_user(self.operator).self_member_id
         guest_member = channel.channel_member_ids.filtered(lambda m: m.guest_id == guest)
+        data = Store().add(channel, "_store_channel_fields")._build_result()
+        pop_store_version(data)
         self.assertEqual(
-            Store().add(channel, "_store_channel_fields")._build_result(),
+            data,
             {
                 "discuss.channel": self._filter_channels_fields(
                     {
@@ -194,6 +197,7 @@ class TestLivechatBasicFlowHttpCase(HttpCase, TestLivechatCommon):
                         "last_interest_dt": fields.Datetime.to_string(channel.last_interest_dt),
                         "livechat_channel_id": self.livechat_channel.id,
                         "livechat_channel_member_history_ids": channel.livechat_channel_member_history_ids.ids,
+                        "livechat_channel_has_agents": True,
                         "livechat_end_dt": False,
                         "livechat_lang_id": channel.livechat_lang_id.id,
                         "livechat_note": False,
@@ -212,7 +216,7 @@ class TestLivechatBasicFlowHttpCase(HttpCase, TestLivechatCommon):
                 ),
                 "discuss.channel.member": [
                     {
-                        "channel_role": False,
+                        "channel_role": "owner",
                         "create_date": fields.Datetime.to_string(operator_member.create_date),
                         "id": operator_member.id,
                         "invitation_sent_dt": False,
@@ -354,6 +358,7 @@ class TestLivechatBasicFlowHttpCase(HttpCase, TestLivechatCommon):
         self.assertFalse(channel.with_user(self.operator).self_member_id)
         channel_w_user = channel.with_user(self.user_public).with_context(guest=guest)
         data = Store().add(channel_w_user, "_store_channel_fields")._build_result()
+        pop_store_version(data)
         self.assertEqual(
             data["discuss.channel"],
             self._filter_channels_fields(
@@ -375,6 +380,7 @@ class TestLivechatBasicFlowHttpCase(HttpCase, TestLivechatCommon):
                     "last_interest_dt": fields.Datetime.to_string(channel.last_interest_dt),
                     "livechat_channel_member_history_ids": channel.livechat_channel_member_history_ids.ids,
                     "livechat_end_dt": fields.Datetime.to_string(agent_left_dt),
+                    "livechat_channel_has_agents": True,
                     "member_count": 1,
                     "message_needaction_counter": 0,
                     "message_needaction_counter_bus_id": 0,
@@ -438,7 +444,7 @@ class TestLivechatBasicFlowHttpCase(HttpCase, TestLivechatCommon):
     def test_store_add_livechat_visitor(self):
         """Test livechat_visitor_id is sent with livechat channels data even when there is no
         visitor."""
-        self.target_visitor = None
+        self.patch(type(self), 'target_visitor', None)
         channel_data = self.make_jsonrpc_request(
             "/im_livechat/get_session",
             {"channel_id": self.livechat_channel.id},
@@ -451,7 +457,7 @@ class TestLivechatBasicFlowHttpCase(HttpCase, TestLivechatCommon):
         self.assertEqual(channel_info["livechat_visitor_id"], False)
 
 
-class TestLivechatBasicFlowHttpCaseMobile(HttpCase, TestLivechatCommon):
+class TestLivechatBasicFlowHttpCaseMobile(TestLivechatCommon, HttpCase):
     browser_size = '375x667'
     touch_enabled = True
 

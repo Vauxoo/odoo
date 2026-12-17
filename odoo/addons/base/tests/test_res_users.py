@@ -13,6 +13,7 @@ from odoo.http import request_var
 from odoo.tests import (
     Form,
     HttpCase,
+    RecordCapturer,
     TransactionCase,
     freeze_time,
     new_test_user,
@@ -60,7 +61,7 @@ class UsersCommonCase(TransactionCase):
         users.invalidate_recordset()
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestUsers(UsersCommonCase):
 
     def test_name_search(self):
@@ -295,6 +296,22 @@ class TestUsers(UsersCommonCase):
 
         self.assertEqual(user.context_get()['lang'], 'en_US')
 
+    def test_non_internal_user_multiple_emails(self):
+        multiple_emails = 'user1@example.com, user2@example.com'
+
+        portal_user = new_test_user(self.env, 'portal_user', groups='base.group_portal')
+        public_user = new_test_user(self.env, 'public_user', groups='base.group_public')
+        for user in portal_user | public_user:
+            with self.subTest(user=user.login), self.assertRaises(ValidationError):
+                user.email = multiple_emails
+            with self.subTest(partner=user.login), self.assertRaises(ValidationError):
+                user.partner_id.email = multiple_emails
+
+        internal_user = new_test_user(self.env, 'internal_user', email=multiple_emails)
+        internal_user.partner_id.email = multiple_emails
+        with self.assertRaises(ValidationError):
+            internal_user.group_ids = self.env.ref('base.group_portal')
+
     def test_user_self_update(self):
         """ Check that the user has access to write his phone. """
         test_user = self.env['res.users'].create({'name': 'John Smith', 'login': 'jsmith'})
@@ -341,6 +358,7 @@ class TestUsers(UsersCommonCase):
             'name': 'Foo',
             'login': 'foo',
             'employee': True,
+            'signature': '<p>Foo custom signature</p>',
         })
         foo_before, = user_foo.read()
         del foo_before['create_date']
@@ -356,6 +374,7 @@ class TestUsers(UsersCommonCase):
         self.assertEqual(user_foo.employee, user_bar.employee)
         self.assertNotEqual(user_foo.id, user_bar.id)
         self.assertNotEqual(user_foo.partner_id.id, user_bar.partner_id.id)
+        self.assertFalse(user_bar.signature, "signature should not be copied")
 
     @mute_logger('odoo.models')
     def test_copy_with_ancestor(self):
@@ -383,7 +402,7 @@ class TestUsers(UsersCommonCase):
         self.assertEqual(user_bar.login, 'bar', "login is given from copy parameters")
         self.assertFalse(user_bar.password, "password should not be copied from original record")
         self.assertEqual(user_bar.name, 'Bar', "name is given from specific partner")
-        self.assertEqual(user_bar.signature, user_foo.signature, "signature should be copied")
+        self.assertFalse(user_bar.signature, "signature should not be copied")
 
 
 @tagged('post_install', '-at_install', 'groups')
@@ -548,8 +567,8 @@ class TestUsers2(UsersCommonCase):
         user.write({'group_ids': [Command.set([group_visitor.id])]})
         self.assertEqual(user.group_ids & groups, group_visitor)
         self.assertEqual(user.all_group_ids & groups, group_visitor)
-        self.assertEqual(user.read(['group_ids'])[0]['group_ids'], [group_visitor.id])
-        self.assertEqual(set(user.read(['all_group_ids'])[0]['all_group_ids']), set((group_visitor + group_regular).ids))
+        self.assertEqual(user.group_ids.ids, [group_visitor.id])
+        self.assertEqual(set(user.all_group_ids.ids), set((group_visitor + group_regular).ids))
 
         # remove group_visitor
         user.write({'group_ids': [Command.unlink(group_visitor.id)]})
@@ -559,15 +578,15 @@ class TestUsers2(UsersCommonCase):
         user.write({'group_ids': [Command.set([group_manager.id])]})
         self.assertEqual(user.group_ids & groups, group_manager)
         self.assertEqual(user.all_group_ids & groups, group_visitor + group_manager + group_user)
-        self.assertEqual(user.read(['group_ids'])[0]['group_ids'], [group_manager.id])
-        self.assertEqual(set(user.read(['all_group_ids'])[0]['all_group_ids']), set((group_visitor + group_manager + group_user + group_regular).ids))
+        self.assertEqual(user.group_ids.ids, [group_manager.id])
+        self.assertEqual(set(user.all_group_ids.ids), set((group_visitor + group_manager + group_user + group_regular).ids))
 
         # add user in group_user, and check field value
         user.write({'group_ids': [Command.link(group_user.id)]})
         self.assertEqual(user.group_ids & groups, group_manager + group_user)
         self.assertEqual(user.all_group_ids & groups, group_visitor + group_manager + group_user)
-        self.assertEqual(set(user.read(['group_ids'])[0]['group_ids']), set((group_manager + group_user).ids))
-        self.assertEqual(set(user.read(['all_group_ids'])[0]['all_group_ids']), set((group_visitor + group_manager + group_user + group_regular).ids))
+        self.assertEqual(set(user.group_ids.ids), set((group_manager + group_user).ids))
+        self.assertEqual(set(user.all_group_ids.ids), set((group_visitor + group_manager + group_user + group_regular).ids))
 
         groups = self.env['res.groups'].search([('all_user_ids', '=', user.id)])
         self.assertEqual(groups, user.all_group_ids)
@@ -627,6 +646,64 @@ class TestUsers2(UsersCommonCase):
 
             with self.assertRaises(ValidationError, msg="The user cannot be at the same time in groups: ['Membre', 'Portal', 'Foo / Small user group']"):
                 user_form.save()
+
+    def test_share_after_group_membership_change(self):
+        """Adding or removing the internal group updates user and partner share flags."""
+        user = self.env['res.users'].create({
+            'name': 'Share test',
+            'login': 'group_membership_share',
+            'group_ids': [Command.set([])],
+        })
+        partner = user.partner_id
+        for su in (True, False):
+            with self.subTest(su=su):
+                group = self.env.ref('base.group_user').with_user(self.env.ref('base.user_admin')).sudo(su)
+                # Read the share flags before writing so stale cached values are detected.
+                self.assertTrue(user.share)
+                self.assertTrue(partner.partner_share)
+
+                group.write({'user_ids': [Command.link(user.id)]})
+                self.assertFalse(user.share)
+                self.assertFalse(partner.partner_share)
+
+                group.write({'user_ids': [Command.unlink(user.id)]})
+                self.assertTrue(user.share)
+                self.assertTrue(partner.partner_share)
+
+    def test_share_after_group_implication_change(self):
+        """Changing inherited internal-user status updates share without changing explicit user groups."""
+        admin = self.env.ref('base.user_admin')
+        implied = self.env['res.groups'].create({'name': 'Share implied group'})
+        group = self.env['res.groups'].create({
+            'name': 'Share parent group',
+            'implied_ids': [Command.link(implied.id)],
+        })
+        user = self.env['res.users'].create({
+            'name': 'Share test',
+            'login': 'group_implication_share',
+            'group_ids': [Command.set(group.ids)],
+        })
+        partner = user.partner_id
+        for su in (True, False):
+            with self.subTest(su=su):
+                internal = self.env.ref('base.group_user').with_user(admin).sudo(su)
+                child = implied.with_user(admin).sudo(su)
+
+                def assert_share(share):
+                    self.assertEqual(user.share, share)
+                    self.assertEqual(partner.partner_share, share)
+
+                # Keep the user's explicit groups unchanged:
+                # only the transitive hierarchy changes.
+                assert_share(True)
+                child.write({'implied_ids': [Command.link(internal.id)]})
+                assert_share(False)
+                internal.write({'implied_by_ids': [Command.unlink(child.id)]})
+                assert_share(True)
+                internal.write({'implied_by_ids': [Command.link(child.id)]})
+                assert_share(False)
+                child.write({'implied_ids': [Command.unlink(internal.id)]})
+                assert_share(True)
 
     def test_view_group_hierarchy(self):
         """Test that the group hierarchy shows up in the correct language of the user."""
@@ -734,12 +811,34 @@ class TestUsers2(UsersCommonCase):
         with self.assertRaises(AccessError):
             other.login = "foo"
 
+    def test_write_group_ids_access_cache(self):
+        group = self.env['res.groups'].create({'name': 'Read test parameters'})
+        self.env['ir.access'].create({
+            'name': 'Read test parameters',
+            'model_id': self.env['ir.model']._get('ir.config_parameter').id,
+            'group_id': group.id,
+            'operation': 'r',
+        })
+        parameter = self.env['ir.config_parameter'].create({
+            'key': 'test_res_users.access_cache',
+            'value': 'test',
+        }).with_user(self.user_internal)
+
+        self.user_internal.write({'group_ids': [Command.link(group.id)]})
+        self.assertTrue(parameter.has_access('read'))  # fills the cache
+
+        self.user_internal.write({'group_ids': [Command.unlink(group.id)]})
+        self.assertFalse(parameter.has_access('read'))
+
     @warmup
     def test_write_group_ids_performance(self):
         contact_creation_group = self.env.ref("base.group_partner_manager")
         self.assertNotIn(contact_creation_group, self.user_internal.group_ids)
         # Process any tracking message at flush for cleaner queryCount
         self.flush_tracking()
+        # read company_ids to normalize cache between enterprise and community:
+        # l10n_au_hr_payroll_api reads them during write (_records_to_log)
+        self.user_internal.company_ids
 
         # all modules: 51, base: 17; nightly: +1
         with self.assertQueryCount(52):
@@ -832,7 +931,7 @@ class TestUsers2(UsersCommonCase):
         self.cr.flush()
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestUsersTweaks(TransactionCase):
     def test_superuser(self):
         """ The superuser is inactive and must remain as such. """
@@ -986,6 +1085,18 @@ class TestApiKeys(UsersCommonCase):
         with self.assertRaisesRegex(UserError, 'The provided API key is invalid or does not belong to the current user'):
             self.env['res.users.apikeys'].with_user(SUPERUSER_ID).generate(
                 self.api_key, 'scope', 'Another key', self.tomorrow)
+
+    def test_generate_apikey_readonly(self):
+        # Can create a readonly key
+        with RecordCapturer(self.env['res.users.apikeys'], []) as capture:
+            self.env['res.users.apikeys'].with_user(self.user_internal).generate(
+                self.api_key, 'scope', 'A readonly key', self.tomorrow, readonly=True)
+        self.assertTrue(capture.records.readonly)
+
+    def test_generate_apikey_updates_api_key_ids(self):
+        self.assertEqual(len(self.user_internal.api_key_ids), 1)  # load the keys in cache
+        self.env['res.users.apikeys'].with_user(self.user_internal)._generate('scope', 'Another key', self.tomorrow)
+        self.assertEqual(len(self.user_internal.api_key_ids), 2)
 
 
 class TestResUsersForm(TransactionCase):

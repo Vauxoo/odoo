@@ -2,7 +2,7 @@
 <templates xml:space="preserve">
 
     <t t-name="discuss.ChannelInvitation">
-        <ActionPanel t-if="this.props.channel" close="this.props.close" title="this.inviteTitle" resizable="!!this.env.inMeetingView" minWidth="this.env.inMeetingView ? 300 : undefined" initialWidth="this.env.inMeetingView ? 400 : undefined" icon="'person_add'">
+        <ActionPanel t-if="this.props.channel" close="this.props.close" title="this.inviteTitle" resizable="!!this.ancestors.inMeetingView" minWidth="this.ancestors.inMeetingView ? 300 : undefined" initialWidth="this.ancestors.inMeetingView ? 400 : undefined" icon="'person_add'">
             <t t-call="discuss.ChannelInvitation.main"/>
         </ActionPanel>
         <t t-else="" t-call="discuss.ChannelInvitation.main"/>
@@ -25,7 +25,7 @@
                         <i class="oi o-discuss-ChannelInvitation-iconPlus position-absolute bg-white rounded-circle" data-icon="add_circle"/>
                     </div>
                 </div>
-                <div class="d-flex flex-column o-pt-2_5">
+                <div class="d-flex flex-column o-pt-2_5 o-min-height-0">
                     <p t-if="this.selectablePartners.length === 0 and this.state.selectableEmails.length === 0" class="mx-1 my-0 smaller text-muted opacity-50">
                         <t t-if="this.props.channel">No one found to invite.</t>
                         <t t-else="">No users found.</t>
@@ -69,7 +69,7 @@
                 <hr t-if="this.store.self_user and this.props.channel?.invitationLink" class="invisible my-2"/>
                 <t t-if="this.props.channel?.invitationLink">
                     <div class="input-group position-relative d-flex align-items-center justify-content-center">
-                        <input class="form-control rounded-pill px-3 py-2 smaller" type="text" t-att-value="this.props.channel.invitationLink" readonly="" disabled="" t-on-focus="this.onFocusInvitationLinkInput"/>
+                        <input class="form-control rounded-pill ps-3 pe-5 py-2 smaller text-truncate" type="text" t-att-value="this.props.channel.invitationLink" readonly="" disabled="" t-on-focus="this.onFocusInvitationLinkInput"/>
                         <button class="o-discuss-ChannelInvitation-copyInvitationLinkButton btn btn-primary o_btn_circle position-absolute" title="Copy Invitation Link" t-on-click="() => this.props.channel.copyInvitationLink()">
                             <i class="oi" data-icon="content_copy"/>
                         </button>
@@ -110,7 +110,7 @@
                         <span class="text-truncate" t-out="selectablePartner.name"/>
                     </div>
                     <div class="d-flex flex-column flex-grow-1 gap-1" name="selectablePartnerDetail">
-                        <span t-if="selectablePartner.email" t-out="selectablePartner.email" class="text-truncate text-start smaller text-600 fw-normal lh-1"/>
+                        <span t-if="selectablePartner.displayEmail" t-out="selectablePartner.displayEmail" class="text-truncate text-start smaller text-600 fw-normal lh-1"/>
                     </div>
                 </t>
                 <div t-else="" class="overflow-hidden d-flex flex-column align-items-baseline">

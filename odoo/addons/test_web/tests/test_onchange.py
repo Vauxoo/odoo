@@ -34,14 +34,15 @@ def strip_prefix(prefix, names):
     return [name[size:] for name in names if name.startswith(prefix)]
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestOnchange(SavepointCaseWithUserDemo):
 
-    def setUp(self):
-        super().setUp()
-        self.Discussion = self.env['test_orm.discussion']
-        self.Message = self.env['test_orm.message']
-        self.EmailMessage = self.env['test_orm.emailmessage']
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.Discussion = cls.env['test_orm.discussion']
+        cls.Message = cls.env['test_orm.message']
+        cls.EmailMessage = cls.env['test_orm.emailmessage']
 
     def test_default_get(self):
         """ checking values returned by default_get() """
@@ -1006,7 +1007,7 @@ class TestOnchange(SavepointCaseWithUserDemo):
             self.assertEqual(form.total, 10)
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestComputeOnchange2(TransactionCase):
 
     def test_create(self):

@@ -16,6 +16,7 @@ import { useActiveElement } from "@web/core/ui/ui_plugin";
 import { useService } from "@web/core/utils/hooks";
 import { useSubEnv } from "@web/owl2/utils";
 import { useCrossDocumentListener } from "../utils/hooks";
+import { getSelection } from "../utils/selection";
 
 export class EditorOverlay extends Component {
     static template = xml`
@@ -67,7 +68,11 @@ export class EditorOverlay extends Component {
 
         if (this.props.positionOptions?.updatePositionOnResize ?? true) {
             const resizeObserver = new ResizeObserver(() => {
-                position.unlock();
+                // A preview resizes the content without the user moving the
+                // selection. Skip repositioning so it doesn't jump.
+                if (!this.props.shared.getIsPreviewing()) {
+                    position.unlock();
+                }
             });
             useOnChange(
                 () => [this.rootRef()],
@@ -105,7 +110,7 @@ export class EditorOverlay extends Component {
             // rangeElement is a sibling of the editable, so position_hook's scroll
             // listener won't detect editable.contains(rangeElement) as true. Listen
             // directly so scrolling within the editable still triggers repositioning.
-            useListener(editable, "scroll", () => position.unlock());
+            useListener(editable, "scroll", () => position.unlock(), { passive: true });
         }
         const positionOptions = {
             position: "bottom-start",
@@ -116,7 +121,17 @@ export class EditorOverlay extends Component {
                 this.updateVisibility(el, solution, scrollContainer);
             },
         };
-        position = usePosition(this.rootRef, getTarget, positionOptions);
+        position = usePosition(
+            this.rootRef,
+            // Dropdown updates can trigger repositioning during a preview.
+            // Skip these updates to keep the overlay stable.
+            () => {
+                if (!this.props.shared.getIsPreviewing()) {
+                    return getTarget();
+                }
+            },
+            positionOptions
+        );
 
         this.overlayState = proxy({ isOverlayVisible: true });
         useSubEnv({ overlayState: this.overlayState });
@@ -124,7 +139,7 @@ export class EditorOverlay extends Component {
 
     getSelectionTarget() {
         const doc = this.props.editable.ownerDocument;
-        const selection = doc.getSelection();
+        const selection = getSelection(this.props.editable);
         const selectionData = this.props.shared.getSelectionData();
         if (!selection || !selection.rangeCount || !this.props.isOverlayOpen()) {
             return null;

@@ -48,8 +48,7 @@ class TransactionExpressionCase(TransactionCase):
         return sql
 
 
-@tagged('res_partner')
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestExpression(TestOrmPartnerCommon, SavepointCaseWithUserDemo, TransactionExpressionCase):
 
     @classmethod
@@ -1504,7 +1503,7 @@ class TestExpression(TestOrmPartnerCommon, SavepointCaseWithUserDemo, Transactio
         self.assertFalse(partner.filtered_domain(domain), "We should not find the record anymore (parent_id is inaccessible)")
 
 
-@tagged('res_partner')
+@tagged('at_install', '-post_install')
 class TestExpression2(TransactionExpressionCase):
 
     def test_long_table_alias(self):
@@ -1514,7 +1513,7 @@ class TestExpression2(TransactionExpressionCase):
         self.env['test_orm.domain_expression.users'].search([('name', '=', 'test')])
 
 
-@tagged('res_partner')
+@tagged('at_install', '-post_install')
 class TestBypassAccess(TransactionExpressionCase):
 
     def test_bypass_search_access(self):
@@ -1763,8 +1762,7 @@ class TestBypassAccess(TransactionExpressionCase):
         )
 
 
-@tagged('res_partner')
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestQueries(TransactionCase):
 
     def test_logic(self):
@@ -2060,15 +2058,15 @@ class TestQueries(TransactionCase):
             Model.name_search('foo', operator='not ilike')
 
 
-@tagged('res_partner')
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestMany2one(TransactionCase):
-    def setUp(self):
-        super().setUp()
-        self.User = self.env['test_orm.domain_expression.users'].with_context(active_test=False)
-        self.Partner = self.env['test_orm.partner'].with_context(active_test=False)
-        self.partner = self.env['test_orm.partner'].create([{'name': 'foo'}])
-        self.business = self.env['test_orm.business'].create([{'partner_id': self.partner.id}])
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.User = cls.env['test_orm.domain_expression.users'].with_context(active_test=False)
+        cls.Partner = cls.env['test_orm.partner'].with_context(active_test=False)
+        cls.partner = cls.env['test_orm.partner'].create([{'name': 'foo'}])
+        cls.business = cls.env['test_orm.business'].create([{'partner_id': cls.partner.id}])
 
     def test_inherited(self):
         with self.assertQueries(['''
@@ -2125,7 +2123,8 @@ class TestMany2one(TransactionCase):
             ON ("test_orm_partner__business_id"."partner_id" = "test_orm_partner__business_id__partner_id"."id")
             WHERE ("test_orm_partner"."business_id" IS NOT NULL
                 AND "test_orm_partner__business_id"."id" IS NOT NULL
-                AND "test_orm_partner__business_id__partner_id"."name" LIKE %s)
+                AND ("test_orm_partner__business_id__partner_id"."id" IS NOT NULL
+                    AND "test_orm_partner__business_id__partner_id"."name" LIKE %s))
             ORDER BY ...
         ''']):
             self.Partner.search([('business_id.partner_id.name', 'like', self.business.name)])
@@ -2158,11 +2157,12 @@ class TestMany2one(TransactionCase):
         with self.assertQueries(['''
             SELECT "test_orm_partner"."id"
             FROM "test_orm_partner"
-            WHERE ("test_orm_partner"."business_id" IS NULL OR "test_orm_partner"."business_id" NOT IN (
-                SELECT "test_orm_business"."id"
+            WHERE NOT EXISTS (SELECT 1 FROM (SELECT "test_orm_business"."id"
                 FROM "test_orm_business"
                 WHERE "test_orm_business"."name" LIKE %s
-            ))
+                ) AS "test_orm_partner__business_id__exists"
+                WHERE "test_orm_partner__business_id__exists"."id" = "test_orm_partner"."business_id"
+            )
             ORDER BY ...
         ''']):
             self.Partner.search(['!', ('business_id.name', 'like', self.business.name)])
@@ -2272,7 +2272,8 @@ class TestMany2one(TransactionCase):
                 ("test_orm_partner__business_id"."partner_id" = "test_orm_partner__business_id__partner_id"."id")
             WHERE ("test_orm_partner"."business_id" IS NOT NULL
                 AND "test_orm_partner__business_id"."id" IS NOT NULL
-                AND "test_orm_partner__business_id__partner_id"."name" LIKE %s)
+                AND ("test_orm_partner__business_id__partner_id"."id" IS NOT NULL
+                    AND "test_orm_partner__business_id__partner_id"."name" LIKE %s))
             ORDER BY ...
         ''']):
             self.Partner.search([('business_id.partner_id.name', 'like', self.business.name)])
@@ -2303,7 +2304,8 @@ class TestMany2one(TransactionCase):
                 ("test_orm_partner__business_id"."partner_id" = "test_orm_partner__business_id__partner_id"."id")
             WHERE ("test_orm_partner"."business_id" IS NOT NULL
                 AND "test_orm_partner__business_id"."id" IS NOT NULL
-                AND "test_orm_partner__business_id__partner_id"."name" LIKE %s)
+                AND ("test_orm_partner__business_id__partner_id"."id" IS NOT NULL
+                    AND "test_orm_partner__business_id__partner_id"."name" LIKE %s))
             ORDER BY ...
         ''']):
             self.Partner.search([('business_id.partner_id.name', 'like', self.business.name)])
@@ -2322,7 +2324,8 @@ class TestMany2one(TransactionCase):
                 ("test_orm_partner__business_id"."partner_id" = "test_orm_partner__business_id__partner_id"."id")
             WHERE ("test_orm_partner"."business_id" IS NOT NULL
                 AND "test_orm_partner__business_id"."id" IS NOT NULL
-                AND "test_orm_partner__business_id__partner_id"."name" LIKE %s)
+                AND ("test_orm_partner__business_id__partner_id"."id" IS NOT NULL
+                    AND "test_orm_partner__business_id__partner_id"."name" LIKE %s))
             ORDER BY ...
         ''']):
             self.Partner.search([('business_id.partner_id.name', 'like', self.business.name)])
@@ -2377,11 +2380,12 @@ class TestMany2one(TransactionCase):
         with self.assertQueries(['''
             SELECT "test_orm_partner"."id"
             FROM "test_orm_partner"
-            WHERE ("test_orm_partner"."business_id" IS NULL OR "test_orm_partner"."business_id" NOT IN (
-                SELECT "test_orm_business"."id"
+            WHERE NOT EXISTS (SELECT 1 FROM (SELECT "test_orm_business"."id"
                 FROM "test_orm_business"
                 WHERE "test_orm_business"."name" LIKE %s
-            ))
+                ) AS "test_orm_partner__business_id__exists"
+                WHERE "test_orm_partner__business_id__exists"."id" = "test_orm_partner"."business_id"
+            )
             ORDER BY ...
         ''']):
             self.Partner.search([('business_id', 'not like', "blablabla")])
@@ -2401,13 +2405,13 @@ class TestMany2one(TransactionCase):
             self.assertGreater(len(self.Partner.name_search('test')), 0)
 
 
-@tagged('res_partner')
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestOne2many(TransactionCase):
-    def setUp(self):
-        super().setUp()
-        self.Partner = self.env['test_orm.domain_expression.partner'].with_context(active_test=False)
-        self.partner = self.Partner.create({
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.Partner = cls.env['test_orm.domain_expression.partner'].with_context(active_test=False)
+        cls.partner = cls.Partner.create({
             'name': 'Foo',
             'bank_ids': [
                 Command.create({'account_number': '123'}),
@@ -2592,7 +2596,8 @@ class TestOne2many(TransactionCase):
                     AND "test_orm_domain_expression_partner"."parent_id" IS NOT NULL
                     AND ("test_orm_domain_expression_partner"."state_id" IS NOT NULL
                         AND "test_orm_domain_expression_partner__state_id"."id" IS NOT NULL
-                        AND "test_orm_domain_expression_partner__state_id__country_id"."code" LIKE %s)
+                        AND ("test_orm_domain_expression_partner__state_id__country_id"."id" IS NOT NULL
+                            AND "test_orm_domain_expression_partner__state_id__country_id"."code" LIKE %s))
                 )
             ) AS __sub WHERE __inverse = "test_orm_domain_expression_partner"."id")
             ORDER BY ...
@@ -2644,12 +2649,12 @@ class TestOne2many(TransactionCase):
             self.Partner.search([('bank_ids', '=', False)], order='id')
 
 
-@tagged('res_partner')
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestMany2many(TransactionCase):
-    def setUp(self):
-        super().setUp()
-        self.Partner = self.env['test_orm.partner'].with_context(active_test=False)
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.Partner = cls.env['test_orm.partner'].with_context(active_test=False)
 
     def test_regular(self):
         self.Partner.search([('category_id', 'in', [1, 2, 3])], order='id')
@@ -2854,7 +2859,7 @@ class TestMany2many(TransactionCase):
             self.Partner.search([('category_id', '=', False)], order='id')
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestAnyfy(TransactionCase):
     def _test_combine_anies(self, domain, expected):
         model = self.env['test_orm.partner']

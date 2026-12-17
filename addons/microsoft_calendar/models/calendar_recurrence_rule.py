@@ -12,20 +12,12 @@ class CalendarRecurrence(models.Model):
     # Don't sync by default. Sync only when the recurrence is applied
     need_sync_m = fields.Boolean(default=False)
 
-    def _compute_rrule(self):
-        # Note: 'need_sync_m' is set to False to avoid syncing the updated recurrence with
-        # Outlook, as this update may already come from Outlook. If not, this modification will
-        # be already synced through the calendar.event.write()
-        for recurrence in self:
-            if recurrence.rrule != recurrence._rrule_serialize():
-                recurrence.write({'rrule': recurrence._rrule_serialize()})
-
     def _inverse_rrule(self):
         # Note: 'need_sync_m' is set to False to avoid syncing the updated recurrence with
         # Outlook, as this update mainly comes from Outlook (the 'rrule' field is not directly
         # modified in Odoo but computed from other fields).
         for recurrence in self.filtered('rrule'):
-            values = self._rrule_parse(recurrence.rrule, recurrence.dtstart)
+            values = recurrence._rrule_parse(recurrence.rrule, recurrence.dtstart)
             recurrence.with_context(dont_notify=True).write(dict(values, need_sync_m=False))
 
     def _apply_recurrence(self, specific_values_creation=None, no_send_edit=False, generic_values_creation=None):
@@ -46,7 +38,8 @@ class CalendarRecurrence(models.Model):
                     'active': False,
                     'need_sync_m': True,
                 }]
-                event._microsoft_delete(event.user_id, event.microsoft_id)
+                if event.microsoft_id:
+                    event._microsoft_delete(event.user_id, event.microsoft_id)
                 event.ms_universal_event_id = False
         self.env['calendar.event'].with_context(skip_contact_description=True).create(vals)
         self.calendar_event_ids.need_sync_m = False

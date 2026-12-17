@@ -6,30 +6,67 @@ from unittest.mock import Mock, patch
 from werkzeug.urls import url_parse
 
 from odoo.addons.http_routing.tests.common import MockRequest
-from odoo.tests import tagged, common
+from odoo.tests import common
 from odoo.exceptions import UserError
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install, fails post install
 class TestMenu(common.TransactionCase):
-    def setUp(self):
-        super(TestMenu, self).setUp()
-        self.nb_website = self.env['website'].search_count([])
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.nb_website = cls.env['website'].search_count([])
 
-    def test_01_menu_got_duplicated(self):
+    def test_01_menu_not_duplicated(self):
         Menu = self.env['website.menu']
         total_menu_items = Menu.search_count([])
 
-        self.menu_root = Menu.create({
+        menu_root = Menu.create({
             'name': 'Root',
         })
 
-        self.menu_child = Menu.create({
+        Menu.create({
             'name': 'Child',
-            'parent_id': self.menu_root.id,
+            'parent_id': menu_root.id,
         })
+        self.assertEqual(total_menu_items + 2, Menu.search_count([]), "Creating template menus should not duplicate them (only importing)")
 
-        self.assertEqual(total_menu_items + self.nb_website * 2, Menu.search_count([]), "Creating a menu without a website_id should create this menu for every website_id")
+    def test_menu_visible_password_view_skips_handle_visibility(self):
+        """ When a password protected page is accessed, the request contains a
+        password. This test ensures that if a menu contains a link to another
+        password protected page, the password in the current request is never
+        tested against the linked page. """
+        View = self.env['ir.ui.view']
+        Page = self.env['website.page']
+        Menu = self.env['website.menu']
+
+        default_website = self.env.ref('base.default_website')
+
+        view = View.create({
+            'name': 'Protected',
+            'type': 'qweb',
+            'arch': '<div>protected</div>',
+            'key': 'test.menu_protected_view',
+            'visibility': 'password',
+        })
+        page = Page.create({
+            'view_id': view.id,
+            'url': '/menu-protected',
+            'is_published': True,
+            'website_id': default_website.id,
+        })
+        menu = Menu.create({
+            'name': 'Protected menu',
+            'page_id': page.id,
+            'website_id': default_website.id,
+        })
+        public_user = self.env.ref('base.public_user')
+        with MockRequest(self.env(user=public_user), website=default_website) as mock_request:
+            mock_request.params = {'visibility_password': 'secret'}
+            menu_pub = mock_request.env['website.menu'].browse(menu.id)
+            with patch.object(self.registry['ir.ui.view'], '_handle_visibility') as mocked_handle_visibility:
+                is_visible = menu_pub.is_visible
+                mocked_handle_visibility.assert_not_called()
+            self.assertTrue(is_visible)
 
     def test_02_menu_count(self):
         Menu = self.env['website.menu']
@@ -56,24 +93,6 @@ class TestMenu(common.TransactionCase):
 
         self.assertEqual(total_menu_items + 2, Menu.search_count([]), "Creating 2 new menus should create only 2 menus records")
 
-    def test_03_default_menu_for_new_website(self):
-        Website = self.env['website']
-        Menu = self.env['website.menu']
-        total_menu_items = Menu.search_count([])
-
-        # Simulating website.menu created on module install (blog, shop, forum..) that will be created on default menu tree
-        default_menu = self.env.ref('website.main_menu')
-        Menu.create({
-            'name': 'Sub Default Menu',
-            'parent_id': default_menu.id,
-        })
-        self.assertEqual(total_menu_items + 1 + self.nb_website, Menu.search_count([]), "Creating a default child menu should create it as such and copy it on every website")
-
-        # Ensure new website got a top menu
-        total_menus = Menu.search_count([])
-        Website.create({'name': 'new website'})
-        self.assertEqual(total_menus + 3, Menu.search_count([]), "New website's bootstraping should have duplicate default menu tree (Top/Home/Sub Default Menu)")
-
     def test_04_specific_menu_translation(self):
         IrModuleModule = self.env['ir.module.module']
         if self.env['website'].search_count([]) == 1:
@@ -92,6 +111,7 @@ class TestMenu(common.TransactionCase):
             'name': 'Menu in english',
             'url': 'turlututu',
         })
+        template_menu._copy_menu_hierarchy()
         new_menus = Menu.search([]) - existing_menus
         specific1, specific2 = new_menus.with_context(lang='fr_FR') - template_menu
 
@@ -270,10 +290,12 @@ class TestMenu(common.TransactionCase):
 
     def test_07_menu_hierarchy_validation(self):
         Menu = self.env['website.menu']
+        default_menu = self.env.ref('website.main_menu')
 
         # Validation 1: Parent menu validation
         self.main_menu = Menu.create({
             'name': 'Main',
+            'parent_id': default_menu.id
         })
         self.child_menu_1 = Menu.create({
             'name': 'Child1',
@@ -292,9 +314,11 @@ class TestMenu(common.TransactionCase):
         self.mega_menu = Menu.create({
             'name': 'Mega menu',
             'is_mega_menu': True,
+            'website_id': self.env.ref('base.default_website').id,
         })
         self.another_menu = Menu.create({
             'name': 'Sample_menu',
+            'parent_id': default_menu.id,
         })
 
         # Attempt to assign a parent to the mega menu and a child to it,
@@ -348,27 +372,96 @@ class TestMenu(common.TransactionCase):
         with self.assertRaises(UserError):
             top_menu.is_mega_menu = True
 
+    def test_09_default_multilevel_menu_for_new_website(self):
+        Website = self.env['website']
+        Menu = self.env['website.menu']
+        default_menu = self.env.ref('website.main_menu')
+
+        # Simulating website.menu created on module install (blog, shop, forum..) that will be created on default menu tree
+        # use _load_records to ensure menus are copied to all websites
+        Menu._load_records([{
+            'xml_id': 'website.test_module_menu',
+            'values': {
+                'name': 'Module Menu',
+                'parent_id': default_menu.id,
+            }
+        }])
+        Menu._load_records([{
+            'xml_id': 'website.grand_child_menu',
+            'values': {
+                'name': 'Grand Child Menu',
+                'parent_id': self.env.ref('website.test_module_menu').id,
+            }
+        }])
+
+        all_websites = self.env['website'].search([])
+        template_menus = Menu.search([('website_id', '=', False), ('id', 'child_of', default_menu.id)])
+        external_ids = template_menus.get_external_id()
+        for template_menu in template_menus:
+            # website_helpdesk creates website specific menus manually, throwing off counts
+            # website_event creates menus (demo data) without a website too
+            # check all template menus by external id instead
+            for website in all_websites:
+                self.assertTrue(
+                    self.env.ref(website._website_xmlid(external_ids.get(template_menu.id)), raise_if_not_found=False),
+                    "All default menus should be copied to every website",
+                )
+
+        # Ensure new website gets the complete default menu structure
+        new_website = Website.create({'name': 'new website'})
+        self.assertEqual(len(template_menus), Menu.search_count([('website_id', '=', new_website.id)]), "New website's bootstrapping should have a duplicate default menu tree")
+
+        # Integrity checks
+        new_website.invalidate_recordset(['menu_id'])
+        for website in all_websites + new_website:
+            top = website.menu_id
+            self.assertTrue(top and not top.parent_id, f"{website.name} root menu issue")
+            sub = top.child_id.filtered(lambda m: m.name == 'Module Menu')
+            self.assertEqual(len(sub), 1, f"website {website.name} missing 'Module Menu'")
+            self.assertEqual(
+                sub.child_id.mapped('name'), ['Grand Child Menu'],
+                f"Grand child menu mismatch on website {website.name}",
+            )
+
+        self.assertFalse(
+            Menu.search([('website_id', '=', False)]).parent_id.website_id,
+            "a template menu must not be a child of a website-specific menu",
+        )
+
+    def test_10_main_menu_ignores_child_without_website(self):
+        website = self.env.ref('base.default_website')
+        menu = self.env['website.menu'].create({
+            'name': 'No website',
+            'url': '/no-website',
+            'parent_id': website.menu_id.id,
+            'website_id': False,
+        })
+        self.env.invalidate_all()
+
+        self.assertNotIn(menu, website.menu_id.child_id)
+
 
 class TestMenuHttp(common.HttpCase):
-    def setUp(self):
-        super().setUp()
-        self.page_url = '/page_specific'
-        self.page = self.env['website.page'].create({
-            'url': self.page_url,
-            'website_id': self.ref('base.default_website'),
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.page_url = '/page_specific'
+        cls.page = cls.env['website.page'].create({
+            'url': cls.page_url,
+            'website_id': cls.env.ref('base.default_website').id,
             # ir.ui.view properties
             'name': 'Base',
             'type': 'qweb',
             'arch': '<div>Specific View</div>',
             'key': 'test.specific_view',
         })
-        self.menu = self.env['website.menu'].create({
+        cls.menu = cls.env['website.menu'].create({
             'name': 'Page Specific menu',
-            'page_id': self.page.id,
-            'url': self.page_url,
-            'website_id': self.ref('base.default_website'),
+            'page_id': cls.page.id,
+            'url': cls.page_url,
+            'website_id': cls.env.ref('base.default_website').id,
         })
-        self.headers = {"Content-Type": "application/json"}
+        cls.headers = {"Content-Type": "application/json"}
 
     def simulate_rpc_save_menu(self, data, to_delete=None):
         self.authenticate("admin", "admin")

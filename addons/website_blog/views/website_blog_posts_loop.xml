@@ -23,7 +23,7 @@ according to the enabled options.
                     <t t-else="">Articles</t>
                 </div>
                 <span t-if="search" class="align-items-baseline border d-inline-flex ps-2 rounded mb-2">
-                    <i class="oi me-2 text-muted" data-icon="search"/>
+                    <i class="oi me-2 text-muted" data-icon="search" role="img" aria-hidden="true"/>
                     <t t-out="search"/>
                     <a t-att-href="blog_url(search=False, tag=tag)" class="btn border-0 py-1 post_link">×</a>
                 </span>
@@ -37,7 +37,7 @@ according to the enabled options.
                     <t t-call="website_blog.tags_list" tags="other_tags" dismissibleBtn="True"/>
                 </t>
                 <span t-if="date_begin" class="align-items-baseline border d-inline-flex ps-2 rounded mb-2">
-                    <i class="oi me-2 text-muted" data-icon="calendar_today"/>
+                    <i class="oi me-2 text-muted" data-icon="calendar_today" role="img" aria-hidden="true"/>
                     <t t-out="date_begin" t-options="{'widget': 'date', 'format': 'MMM yyyy'}"/>
                     <a t-attf-href="#{blog_url(date_begin=False, date_end=False, tag=tag)}" class="btn border-0 py-1 post_link">×</a>
                 </span>
@@ -62,7 +62,7 @@ according to the enabled options.
                     <t t-set="blog_post" t-value="posts[0]"/>
                     <article t-attf-class="o_wblog_post o_wblog_split_grid_sticky o_sticky_reactive position-static position-xl-sticky sticky-xl-top" name="blog_post">
                         <t t-if="opt_posts_loop_show_cover">
-                            <a t-attf-href="/blog/#{slug(blog_post.blog_id)}/#{slug(blog_post)}" class="stretched-link"/>
+                            <a t-attf-href="/blog/#{slug(blog_post.blog_id)}/#{slug(blog_post)}" class="stretched-link" aria-hidden="true" tabindex="-1"/>
                             <t t-call="website.record_cover"
                                 _record="blog_post"
                                 additionnal_classes.f="o_wblog_post_cover justify-content-end p-5 text-white overflow-hidden">
@@ -306,7 +306,7 @@ according to the enabled options.
 
 <!-- ======   Sub-Template: Posts list : Posts Heading  =================== -->
 <template id="post_heading">
-    <a t-attf-href="/blog/#{slug(blog_post.blog_id)}/#{slug(blog_post)}" t-attf-class="o_blog_post_title text-reset #{_link_classes}">
+    <a t-attf-href="/blog/#{slug(blog_post.blog_id)}/#{slug(blog_post)}" t-attf-class="o_blog_post_title d-block text-reset #{_link_classes}">
         <h2 t-field="blog_post.name" t-attf-class="text-wrap-pretty #{_heading_classes or 'h5'} #{posts_list_show_parent_blog and 'mt-1'}">
             Untitled Post
         </h2>
@@ -317,15 +317,15 @@ according to the enabled options.
 <template id="post_info">
     <div t-attf-class="d-flex flex-wrap align-items-center justify-content-between small #{_info_classes or 'flex-grow-1 my-2'}">
         <div class="px-2 d-none d-xl-block">
-            <span class="text-nowrap" title="Comments"><i class="oi oi-filled text-muted me-1" data-icon="chat_bubble"/><t t-out="len(blog_post.message_ids)"/></span>
-            <span class="text-nowrap ps-2" title="Views"><i class="oi text-muted me-1" data-icon="bar_chart"/><t t-out="blog_post.visits"/></span>
+            <span class="text-nowrap" title="Comments"><i class="oi oi-filled text-muted me-1" data-icon="chat_bubble" role="img" aria-hidden="true"/><t t-out="blog_post.comment_count"/></span>
+            <span class="text-nowrap ps-2" title="Views"><i class="oi text-muted me-1" data-icon="bar_chart" role="img" aria-hidden="true"/><t t-out="blog_post.visits"/></span>
         </div>
     </div>
 </template>
 
 <!-- ======   Sub-Template: Posts list : Posts Cover  ====================== -->
 <template id="post_cover_image">
-    <a t-attf-href="/blog/#{slug(blog_post.blog_id)}/#{slug(blog_post)}" t-attf-class="text-reset text-decoration-none #{_link_classes}">
+    <a t-attf-href="/blog/#{slug(blog_post.blog_id)}/#{slug(blog_post)}" t-attf-class="text-reset text-decoration-none #{_link_classes}" aria-hidden="true" tabindex="-1">
         <t t-call="website.record_cover"
             _record="blog_post"
             display_opt_name.translate="Blog Post Cover"
@@ -334,6 +334,8 @@ according to the enabled options.
             <t t-call="website_blog.post_unpublished_badge" _badge_classes.f="o_wblog_unpublished mt-2 me-2 #{_badge_classes}"/>
         </t>
     </a>
+    <!-- The badge above is hidden with the link: screen readers get this copy. -->
+    <t t-call="website_blog.post_unpublished_badge" _badge_classes.f="visually-hidden #{_badge_classes}"/>
 </template>
 
 <!-- ======   Sub-Template: Posts list : Posts Teaser  ============= -->
@@ -359,11 +361,11 @@ according to the enabled options.
     <t t-elif="not blog_post.website_published" t-set="state" t-value="'Unpublished'"/>
     <t t-else="" t-set="state" t-value="False"/>
     <small t-if="state" t-attf-class="badge w-auto h-auto o_not_editable #{state == 'Scheduled' and 'bg-warning' or 'bg-danger'} #{is_mobile_icon and 'd-none d-lg-block'} #{_badge_classes}">
-        <i class="oi me-2" t-att-data-icon="'schedule' if state == 'Scheduled' else 'block'" role="presentation"/><t t-out="state"/>
+        <i class="oi me-2" t-att-data-icon="'schedule' if state == 'Scheduled' else 'block'" role="img" aria-hidden="true"/><t t-out="state"/>
     </small>
     <!-- Only display the icon on mobile if asked -->
     <small t-if="state and is_mobile_icon" t-attf-class="o_wblog_mobile_badge badge w-auto h-auto o_not_editable d-lg-none #{state == 'Scheduled' and 'bg-warning' or 'bg-danger'} #{_badge_classes}">
-        <i class="oi" t-att-data-icon="'schedule' if state == 'Scheduled' else 'block'" role="presentation" t-att-title="state"/>
+        <i class="oi" t-att-data-icon="'schedule' if state == 'Scheduled' else 'block'" role="img" t-att-aria-label="state" t-att-title="state"/>
     </small>
 </template>
 

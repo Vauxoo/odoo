@@ -1,6 +1,5 @@
-import { proxy } from "@odoo/owl";
+import { proxy, usePlugin } from "@odoo/owl";
 
-import { location } from "@web/core/browser/browser";
 import {
     isAndroidApp,
     isDisplayStandalone,
@@ -8,19 +7,15 @@ import {
     isIosApp,
 } from "@web/core/browser/feature_detection";
 import { _t } from "@web/core/l10n/translation";
+import { NotificationPlugin } from "@web/core/notifications/notification_plugin";
 import { registry } from "@web/core/registry";
 
 async function getIosPwaPermission() {
-    if (location.protocol !== "https:") {
-        return "denied";
-    }
     const registration = await window.navigator.serviceWorker?.getRegistration();
     return (await registration?.pushManager.permissionState()) ?? "prompt";
 }
 
 export const notificationPermissionService = {
-    dependencies: ["notification"],
-
     _normalizePermission(permission) {
         switch (permission) {
             case "default":
@@ -32,12 +27,8 @@ export const notificationPermissionService = {
         }
     },
 
-    /**
-     * @param {import("@web/env").OdooEnv} env
-     * @param {import("services").ServiceFactories} services
-     */
-    async start(env, services) {
-        const notification = services.notification;
+    async start() {
+        const notification = usePlugin(NotificationPlugin);
         let permission;
         try {
             if (isIOS() && isDisplayStandalone()) {

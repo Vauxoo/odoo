@@ -245,60 +245,6 @@ class TestAccountMoveOutRefundOnchanges(AccountTestInvoicingCommon):
         self.assertInvoiceValues(self.invoice, [
             {
                 **self.product_line_vals_1,
-                'partner_id': self.partner_b.id,
-            },
-            {
-                **self.product_line_vals_2,
-                'partner_id': self.partner_b.id,
-            },
-            {
-                **self.tax_line_vals_1,
-                'partner_id': self.partner_b.id,
-            },
-            {
-                **self.tax_line_vals_2,
-                'partner_id': self.partner_b.id,
-            },
-            {
-                **self.term_line_vals_1,
-                'name': 'installment #1',
-                'partner_id': self.partner_b.id,
-                'account_id': self.partner_b.property_account_receivable_id.id,
-                'amount_currency': -423.0,
-                'credit': 423.0,
-            },
-            {
-                **self.term_line_vals_1,
-                'name': 'installment #2',
-                'partner_id': self.partner_b.id,
-                'account_id': self.partner_b.property_account_receivable_id.id,
-                'amount_currency': -987.0,
-                'credit': 987.0,
-                'date_maturity': fields.Date.from_string('2019-02-28'),
-            },
-        ], {
-            **self.move_vals,
-            'partner_id': self.partner_b.id,
-            'fiscal_position_id': self.fiscal_pos_a.id,
-            'invoice_payment_term_id': self.pay_terms_b.id,
-            'amount_untaxed': 1200.0,
-            'amount_tax': 210.0,
-            'amount_total': 1410.0,
-        })
-
-        # Remove lines and recreate them to apply the fiscal position.
-        move_form = Form(self.invoice)
-        move_form.invoice_line_ids.remove(0)
-        move_form.invoice_line_ids.remove(0)
-        with move_form.invoice_line_ids.new() as line_form:
-            line_form.product_id = self.product_a
-        with move_form.invoice_line_ids.new() as line_form:
-            line_form.product_id = self.product_b
-        move_form.save()
-
-        self.assertInvoiceValues(self.invoice, [
-            {
-                **self.product_line_vals_1,
                 'account_id': self.product_b.property_account_income_id.id,
                 'partner_id': self.partner_b.id,
                 'tax_ids': self.tax_sale_b.ids,
@@ -959,6 +905,31 @@ class TestAccountMoveOutRefundOnchanges(AccountTestInvoicingCommon):
              **self.move_vals,
              'currency_id': self.other_currency.id,
          })
+
+    def test_out_refund_reverse_storno(self):
+        # The product lines of a credit note made from an invoice, and the negative lines of an invoice,
+        # should be storno as the other lines
+        self.env.company.account_storno = True
+        invoice = self.env['account.move'].create({
+            'move_type': 'out_invoice',
+            'partner_id': self.partner_a.id,
+            'invoice_date': fields.Date.from_string('2019-01-01'),
+            'invoice_line_ids': [
+                Command.create({'name': 'positive', 'price_unit': 1000.0, 'tax_ids': []}),
+                Command.create({'name': 'negative', 'price_unit': -100.0, 'tax_ids': []}),
+            ],
+        })
+        invoice.action_post()
+        self.assertRecordValues(invoice.invoice_line_ids, [
+            {'is_storno': False, 'debit': 0.0, 'credit': 1000.0},
+            {'is_storno': True, 'debit': 0.0, 'credit': -100.0},
+        ])
+
+        credit_note = invoice._reverse_moves()
+        self.assertRecordValues(credit_note.invoice_line_ids, [
+            {'is_storno': True, 'debit': 0.0, 'credit': -1000.0},
+            {'is_storno': True, 'debit': -100.0, 'credit': 0.0},
+        ])
 
     def test_out_refund_reverse_caba(self):
         tax_waiting_account = self.env['account.account'].create({

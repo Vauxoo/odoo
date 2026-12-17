@@ -24,7 +24,7 @@ class AccountAnalyticLine(models.Model):
         readonly=False,
         init_storage=lambda model: None,
         index="btree_not_null",
-        domain=lambda self: str(self._domain_so_line()),
+        ui_domain=lambda self: str(self._domain_so_line()),
     )
     order_id = fields.Many2one(
         string="Customer Order",
@@ -243,7 +243,7 @@ class AccountAnalyticLine(models.Model):
             return
 
         plan_id = self.env["account.analytic.plan"].browse(
-            self.env["ir.config_parameter"].get_int("sale.analytic_plan_sale_orders")
+            self.env["ir.config_parameter"].sudo().get_int("sale.analytic_plan_sale_orders")
         )
         if not plan_id:
             plan_id, _other_plans = self.env["account.analytic.plan"]._get_all_plans()

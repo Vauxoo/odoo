@@ -1855,19 +1855,19 @@ test("search menus are still available when switching between actions", async ()
     await mountWithCleanup(WebClient);
     await getService("action").doAction(1);
     expect(queryAllTexts(".breadcrumb-item, .o_breadcrumb .active")).toEqual(["Partners Action 1"]);
-    expect(".o_searchview_dropdown_toggler").toHaveCount(1);
+    expect(".o_search_bar_menu_anchor").toHaveCount(1);
 
     await getService("action").doAction(3);
     expect(queryAllTexts(".breadcrumb-item, .o_breadcrumb .active")).toEqual([
         "Partners Action 1",
         "Partners",
     ]);
-    expect(".o_searchview_dropdown_toggler").toHaveCount(1);
+    expect(".o_search_bar_menu_anchor").toHaveCount(1);
 
     // go back using the breadcrumbs
     await contains(".o_control_panel .breadcrumb-item a").click();
     expect(queryAllTexts(".breadcrumb-item, .o_breadcrumb .active")).toEqual(["Partners Action 1"]);
-    expect(".o_searchview_dropdown_toggler").toHaveCount(1);
+    expect(".o_search_bar_menu_anchor").toHaveCount(1);
 });
 
 test.tags("desktop");
@@ -1928,7 +1928,7 @@ test("current_action doesn't contains _originalAction", async () => {
         static template = xml`<div>This is a Client Action</div>`;
     }
 
-    const myAction = (env, action) => {
+    const myAction = (action) => {
         registry.category("actions").add("myAction", myActionComponent, { force: true });
         return action;
     };
@@ -2801,7 +2801,7 @@ test("execute a window action with mobile_view_mode", async () => {
 test.tags("desktop");
 test("[Offline] navigate through window actions", async () => {
     expect.errors(6); // 6x ConnectionLostError
-    const setOffline = mockOffline();
+    const setOffline = mockOffline((route) => expect.step(`offline: ${route}`));
 
     await mountWithCleanup(WebClient);
 
@@ -2855,12 +2855,20 @@ test("[Offline] navigate through window actions", async () => {
         `Connection to "/web/dataset/call_kw/partner/web_read" couldn't be established`,
         `Connection to "/web/dataset/call_kw/partner/web_read" couldn't be established`,
     ]);
+    expect.verifySteps([
+        "offline: /web/dataset/call_kw/partner/web_search_read",
+        "offline: /web/dataset/call_kw/partner/web_search_read",
+        "offline: /web/dataset/call_kw/partner/web_search_read",
+        "offline: /web/dataset/call_kw/partner/web_read",
+        "offline: /web/dataset/call_kw/partner/web_read",
+        "offline: /web/dataset/call_kw/partner/web_read",
+    ]);
 });
 
 test.tags("desktop");
 test("[Offline] execute unavailable action", async () => {
     expect.errors(2); // 2x ConnectionLostError
-    const setOffline = mockOffline();
+    const setOffline = mockOffline((route) => expect.step(`offline: ${route}`));
 
     await mountWithCleanup(WebClient);
     await getService("action").doAction(3);
@@ -2888,12 +2896,16 @@ test("[Offline] execute unavailable action", async () => {
         // restore of previous action as action 4 threw an error
         `Connection to "/web/dataset/call_kw/partner/web_search_read" couldn't be established`,
     ]);
+    expect.verifySteps([
+        "offline: /web/dataset/call_kw/partner/get_views",
+        "offline: /web/dataset/call_kw/partner/web_search_read",
+    ]);
 });
 
 test.tags("desktop");
 test("[Offline] open the asked viewType", async () => {
     expect.errors(1); // 1x ConnectionLostError
-    const setOffline = mockOffline();
+    const setOffline = mockOffline((route) => expect.step(`offline: ${route}`));
 
     await mountWithCleanup(WebClient);
 
@@ -2914,12 +2926,13 @@ test("[Offline] open the asked viewType", async () => {
     expect.waitForErrors([
         `Connection to "/web/dataset/call_kw/partner/web_search_read" couldn't be established`,
     ]);
+    expect.verifySteps(["offline: /web/dataset/call_kw/partner/web_search_read"]);
 });
 
 test.tags("desktop");
 test("[Offline] switch view with unavailable search", async () => {
     expect.errors(3); // 3x ConnectionLostError
-    const setOffline = mockOffline();
+    const setOffline = mockOffline((route) => expect.step(`offline: ${route}`));
 
     Partner._views.search = `
         <search>
@@ -2967,12 +2980,17 @@ test("[Offline] switch view with unavailable search", async () => {
         `Connection to "/web/dataset/call_kw/partner/web_search_read" couldn't be established`,
         `Connection to "/web/dataset/call_kw/partner/web_search_read" couldn't be established`,
     ]);
+    expect.verifySteps([
+        "offline: /web/dataset/call_kw/partner/web_search_read",
+        "offline: /web/dataset/call_kw/partner/web_search_read",
+        "offline: /web/dataset/call_kw/partner/web_search_read",
+    ]);
 });
 
 test.tags("mobile");
 test("[Offline] switch view with unavailable search (mobile)", async () => {
     expect.errors(3); // 3x ConnectionLostError
-    const setOffline = mockOffline();
+    const setOffline = mockOffline((route) => expect.step(`offline: ${route}`));
 
     Partner._views.search = `
         <search>
@@ -3017,5 +3035,10 @@ test("[Offline] switch view with unavailable search (mobile)", async () => {
         `Connection to "/web/dataset/call_kw/partner/web_search_read" couldn't be established`,
         `Connection to "/web/dataset/call_kw/partner/web_search_read" couldn't be established`,
         `Connection to "/web/dataset/call_kw/partner/web_search_read" couldn't be established`,
+    ]);
+    expect.verifySteps([
+        "offline: /web/dataset/call_kw/partner/web_search_read",
+        "offline: /web/dataset/call_kw/partner/web_search_read",
+        "offline: /web/dataset/call_kw/partner/web_search_read",
     ]);
 });

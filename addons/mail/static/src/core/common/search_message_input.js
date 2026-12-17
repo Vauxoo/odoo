@@ -1,6 +1,7 @@
-import { MessageSearchState } from "@mail/core/common/message_search_hook";
-import { Component, t, useListener, useProps } from "@odoo/owl";
+import { MessageSearchPlugin } from "@mail/core/common/message_search_plugin";
+import { Component, t, useListener, usePlugin, useProps } from "@odoo/owl";
 import { SearchInput } from "@mail/core/common/search_input";
+import { useAncestors } from "@mail/core/common/ancestor_plugin";
 import { Dropdown } from "@web/core/dropdown/dropdown";
 import { DropdownItem } from "@web/core/dropdown/dropdown_item";
 import { _t } from "@web/core/l10n/translation";
@@ -32,11 +33,12 @@ export class SearchMessageInput extends Component {
 
     setup() {
         super.setup();
+        this.ancestors = useAncestors();
         this.store = useService("mail.store");
         this.MESSAGE_SEARCH_FILTERS = MESSAGE_SEARCH_FILTERS;
+        this.messageSearch = usePlugin(MessageSearchPlugin);
         this.props = useProps({
             closeSearch: t.function([]).optional(),
-            messageSearch: t.instanceOf(MessageSearchState),
             thread: t.instanceOf(this.store["mail.thread"]),
         });
         useListener(
@@ -53,9 +55,8 @@ export class SearchMessageInput extends Component {
 
     /** @param {SearchFilter} searchFilter */
     onChangeSearchFilter(searchFilter) {
-        if (searchFilter.id !== this.props.messageSearch.search_filter) {
-            this.props.messageSearch.lastEmptyTerm = undefined;
-            this.props.messageSearch.search_filter = searchFilter.id;
+        if (searchFilter.id !== this.messageSearch.searchFilter()) {
+            this.messageSearch.searchFilter.set(searchFilter.id);
         }
     }
 

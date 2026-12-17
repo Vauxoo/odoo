@@ -1,6 +1,6 @@
 from odoo import api, fields, models, _
 from odoo.exceptions import UserError, ValidationError
-from odoo.tools import float_is_zero
+from odoo.tools import float_is_zero, sql
 
 
 class StockPicking(models.Model):
@@ -31,14 +31,15 @@ class StockPicking(models.Model):
         )
         if not stockable_lines:
             return pickings
-        positive_lines = stockable_lines.filtered(lambda l: l._get_qty_to_move() > 0)
-        negative_lines = stockable_lines - positive_lines
+        positive_lines, negative_lines = stockable_lines.partitioned(lambda l: l._get_qty_to_move() > 0)
+        session_id = stockable_lines.order_id.session_id
 
         if positive_lines:
             location_id = picking_type.default_location_src_id.id
-            positive_picking = self.env['stock.picking'].create(
-                self._prepare_picking_vals(partner, picking_type, location_id, location_dest_id)
-            )
+            positive_picking = self.env['stock.picking'].create({
+                **self._prepare_picking_vals(partner, picking_type, location_id, location_dest_id),
+                'pos_session_id': session_id.id,
+            })
 
             positive_picking._create_move_from_pos_order_lines(positive_lines)
             try:
@@ -99,9 +100,10 @@ class StockPicking(models.Model):
                 return_picking_type = picking_type
                 return_location_id = picking_type.default_location_src_id.id
 
-            negative_picking = self.env['stock.picking'].create(
-                self._prepare_picking_vals(partner, return_picking_type, location_dest_id, return_location_id)
-            )
+            negative_picking = self.env['stock.picking'].create({
+                **self._prepare_picking_vals(partner, return_picking_type, location_dest_id, return_location_id),
+                'pos_session_id': session_id.id,
+            })
             negative_picking._create_move_from_pos_order_lines(negative_lines)
             try:
                 with self.env.cr.savepoint():
@@ -154,8 +156,11 @@ class StockPicking(models.Model):
                         returnable_qty_by_product[keys] -= move.quantity
 
     def _send_confirmation_email(self):
-        # Avoid sending Mail/SMS for POS deliveries
-        pickings = self.filtered(lambda p: p.picking_type_id != p.picking_type_id.warehouse_id.pos_type_id)
+        # Over the counter sales need no Mail/SMS confirmation
+        pickings = self.filtered(lambda p:
+            p.picking_type_id != p.picking_type_id.warehouse_id.pos_type_id
+            and not (p.pos_session_id and not p.pos_order_id.shipping_date)
+        )
         return super(StockPicking, pickings)._send_confirmation_email()
 
 
@@ -187,6 +192,13 @@ class StockPickingType(models.Model):
 
     @api.constrains('active')
     def _check_active(self):
+        # The default for pos.config.picking_type_id may create picking types while
+        # that column is still being added, so this constraint cannot query it yet.
+        if self.env.context.get('module') and not sql.column_exists(
+            self.env.cr, self.env['pos.config']._table, 'picking_type_id',
+        ):
+            return
+
         for picking_type in self:
             if picking_type.active:
                 continue

@@ -6,12 +6,6 @@
         t-inherit="web.SearchPanelContent"
         t-inherit-mode="primary"
     >
-        <div t-ref="this.root" position="attributes">
-            <attribute
-                name="class" add="o_product_catalog_search_panel px-3" remove="px-2" separator=" "
-            />
-        </div>
-
         <header position="attributes">
             <attribute name="class" remove="text-uppercase" separator=" "/>
         </header>
@@ -27,13 +21,14 @@
             </section>
         </section>
 
-        <div class="o_search_panel_empty_state me-3" position="replace"/>
+        <div class="o_search_panel_empty_state" position="replace"/>
     </t>
 
     <t t-name="account.ProductCatalog.Sections">
         <header class="d-flex align-items-center cursor-default mb-3">
             <b class="me-2" t-out="this.orderName"/>
             <button
+                t-if="this.canCreateSections"
                 t-attf-class="btn btn-sm ms-auto #{this.uiService.isSmall ? 'btn-link p-0' : 'btn-secondary'}"
                 t-on-click="() => this.enableSectionInput()"
                 title="Add a section"

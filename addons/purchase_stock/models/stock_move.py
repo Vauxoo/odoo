@@ -50,15 +50,20 @@ class StockMove(models.Model):
     def _compute_description_picking(self):
         super()._compute_description_picking()
         for move in self:
-            if move.purchase_line_id:
+            # A dropship delivery slip is read by the end customer: no vendor data on it.
+            if move.purchase_line_id and not move.description_picking_manual and not move._is_dropshipped():
                 current_description = move.description_picking
                 seller = move.purchase_line_id.sudo().selected_seller_id
                 vendor_reference = f'[{seller.product_code}]' if seller.product_code else ''
                 vendor_reference += f' {seller.product_name}' if seller.product_name else ''
                 if current_description and vendor_reference.strip() in current_description:
                     vendor_reference = ''
-                no_variant_attributes = '\n'.join(f'{attribute.attribute_id.name}: {attribute.name}' for attribute in move.purchase_line_id.sudo().product_no_variant_attribute_value_ids)
-                move.description_picking = (no_variant_attributes + '\n' + vendor_reference + '\n' + (current_description or '')).strip()
+                product = move.product_id.with_context(lang=move._get_lang())
+                has_receipt_description = bool(product._get_picking_description(move.picking_type_id))
+                no_variant_attributes = ''
+                if has_receipt_description:
+                    no_variant_attributes = '\n'.join(f'{attribute.attribute_id.name}: {attribute.name}' for attribute in move.purchase_line_id.sudo().product_no_variant_attribute_value_ids)
+                move.description_picking = '\n'.join(part for part in (no_variant_attributes, vendor_reference, current_description) if part).strip()
 
     def write(self, vals):
         res = super().write(vals)
@@ -260,8 +265,7 @@ class StockMove(models.Model):
         if not self.purchase_line_id:
             return super()._get_value_from_quotation(quantity)
         price_unit = self.purchase_line_id._get_stock_move_price_unit(self.date)
-        uom_quantity = self.uom_id._compute_quantity(quantity, self.product_id.uom_id)
-        quantity = min(quantity, uom_quantity)
+        quantity = min(quantity, self.uom_id._compute_quantity(self.quantity, self.product_id.uom_id))
         cost_ratio = self._get_cost_ratio(quantity)
         value = price_unit * cost_ratio
         return {

@@ -535,6 +535,45 @@ test("Custom choice template using a slot", async () => {
     expect(".coolClass:eq(0)").toHaveText("Hello");
 });
 
+test("Select a group choice after the parent rerendered", async () => {
+    class MyParent extends Component {
+        static components = { SelectMenu };
+        static template = xml`
+            <SelectMenu groups="this.groups" onSelect.bind="this.onSelect">
+                <span class="select_menu_test" t-out="this.state.label"/>
+            </SelectMenu>
+        `;
+        setup() {
+            this.state = proxy({ label: "Select something" });
+            this.groups = [
+                {
+                    label: "Group A",
+                    choices: [
+                        { label: "Hello", value: "hello" },
+                        { label: "World", value: "world" },
+                    ],
+                },
+            ];
+        }
+        onSelect(value) {
+            expect.step(value);
+        }
+    }
+    const parent = await mountSingleApp(MyParent);
+    await open();
+    expect(".o_select_menu_menu input").toHaveCount(1);
+
+    // rerender the parent with the same groups while the menu is open
+    parent.state.label = "Still selecting";
+    await animationFrame();
+    expect(".o_select_menu_menu p:contains(No results)").toHaveCount(0);
+    expect(".o_select_menu_item").toHaveCount(2);
+
+    await click(".o_select_menu_item:contains(World)");
+    await animationFrame();
+    expect.verifySteps(["world"]);
+});
+
 test("Custom slot for the bottom area sends the current search value", async () => {
     class MyParent extends Component {
         static components = { SelectMenu };
@@ -1496,4 +1535,41 @@ test("Ensure the Dropdown uses the correct 'position' value", async () => {
     await open();
     // If a value is set, the position should be the one defined in the props
     expect(position).toBe("top-start");
+});
+
+test("id and name props properly set", async () => {
+    class DoubleSelectMenu extends Component {
+        static components = { SelectMenu };
+        static template = xml`
+            <SelectMenu
+                id="'id-select-menu-input'"
+                name="'name-select-menu-input'"
+                choices="this.choices"
+            />
+            <SelectMenu
+                id="'id-select-menu-button'"
+                name="'name-select-menu-button'"
+                choices="this.choices"
+            >The other one</SelectMenu>
+        `;
+        setup() {
+            this.choices = [
+                { label: "Hello", value: "hello" },
+                { label: "World", value: "world" },
+            ];
+        }
+    }
+
+    await mountSingleApp(DoubleSelectMenu);
+
+    expect(".o_select_menu").toHaveCount(2);
+    expect(".o_select_menu_toggler").toHaveCount(2);
+
+    expect("input.o_select_menu_toggler").toHaveCount(1);
+    expect("input.o_select_menu_toggler").toHaveAttribute("id", "id-select-menu-input");
+    expect("input.o_select_menu_toggler").toHaveAttribute("name", "name-select-menu-input");
+
+    expect("button.o_select_menu_toggler").toHaveCount(1);
+    expect("button.o_select_menu_toggler").toHaveAttribute("id", "id-select-menu-button");
+    expect("button.o_select_menu_toggler").toHaveAttribute("name", "name-select-menu-button");
 });

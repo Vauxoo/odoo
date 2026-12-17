@@ -17,14 +17,13 @@ from concurrent.futures import ThreadPoolExecutor
 from lxml import etree, html
 from markupsafe import Markup
 from requests import RequestException
-from urllib.parse import urlparse, urlsplit
+from urllib.parse import urlsplit
 from werkzeug import urls
 
-from odoo import api, fields, models, tools, release
+from odoo import api, fields, models, modules, tools, release
 from odoo.addons.website.models.ir_http import sitemap_qs2dom
 from odoo.addons.website.tools import (
     adapt_dark_palette_content,
-    get_base_domain,
     similarity_score,
     text_from_html,
 )
@@ -72,7 +71,6 @@ DEFAULT_BLOCKED_THIRD_PARTY_DOMAINS = '\n'.join([  # noqa: FLY002
     'facebook.com', 'facebook.net', 'fb.com', 'fb.me', 'fb.watch',
     'tiktok.com',
     'x.com', 'twitter.com', 't.co',
-    'googletagmanager.com', 'google-analytics.com',
     # List from https://www.google.com/supported_domains
     'google.com', 'google.ad', 'google.ae', 'google.com.af', 'google.com.ag', 'google.al',
     'google.am', 'google.co.ao', 'google.com.ar', 'google.as', 'google.at', 'google.com.au',
@@ -108,6 +106,8 @@ DEFAULT_BLOCKED_THIRD_PARTY_DOMAINS = '\n'.join([  # noqa: FLY002
     'google.co.zw', 'google.cat',
 ])
 
+CTA_PRIORITY_DEFAULT = 10
+
 
 class Website(models.CachedModel):
     _name = 'website'
@@ -128,7 +128,7 @@ class Website(models.CachedModel):
 
     language_ids = fields.Many2many(
         'res.lang', 'website_lang_rel', 'website_id', 'lang_id', string="Languages",
-        default=_active_languages, required=True)
+        default=_active_languages, ui_required=True)
     language_count = fields.Integer('Number of languages', compute='_compute_language_count')
     default_lang_id = fields.Many2one('res.lang', string="Default Language", default=_default_language, required=True)
     auto_redirect_lang = fields.Boolean('Autoredirect Language', default=True, help="Should users be redirected to their browser's language")
@@ -140,6 +140,7 @@ class Website(models.CachedModel):
         ondelete='restrict',
     )
     configurator_done = fields.Boolean(help='True if configurator has been completed or ignored')
+    brief = fields.Text(string="Brief", help="A short description of what this website is about: industry, aim of the website, vibe. AI features read it to tailor their output.")
     block_third_party_domains = fields.Boolean(
         'Block 3rd-party domains',
         help="Block 3rd-party domains that may track users (YouTube, Google Maps, etc.).",
@@ -229,7 +230,7 @@ class Website(models.CachedModel):
 
     def _compute_menu(self):
         # prefetch all accessible menus at once
-        all_menus = self.env['website.menu'].search_fetch(Domain('website_id', 'in', self.ids + [False]))
+        all_menus = self.env['website.menu'].search_fetch(Domain('website_id', 'in', self.ids))
 
         # use field parent_id (1 query) to determine field child_id (2 queries by level)
         children = dict.fromkeys(all_menus, ())
@@ -241,15 +242,6 @@ class Website(models.CachedModel):
 
         for website in self:
             menus = all_menus.filtered(lambda m: m.website_id == website)
-
-            # add the child menu without contained into menu with a website
-            for menu in all_menus.filtered(lambda m: not m.website_id):
-                parent = menu.parent_id
-                while parent:
-                    if parent.website_id == website:
-                        menus += menu
-                        break
-                    parent = parent.parent_id
 
             # prefetch every website.page and ir.ui.view at once
             menus.mapped('is_visible')
@@ -298,6 +290,12 @@ class Website(models.CachedModel):
             lambda menu: re.search(r"[/](([^/=?&]+-)?[0-9]+)([/]|$)", menu.url) or menu.sudo().group_ids
         ))
 
+    @api.model
+    def name_create(self, name):
+        if 'import_file' in self.env.context:
+            raise ValueError("Websites cannot be created from an import file.")
+        return super().name_create(name)
+
     @api.model_create_multi
     def create(self, vals_list):
         for vals in vals_list:
@@ -336,32 +334,38 @@ class Website(models.CachedModel):
                 company = self.env['res.company'].browse(values['company_id'])
                 super(Website, public_user_to_change_websites).write(dict(values, user_id=company and company._get_public_user().id))
 
-        default_policy_page_to_unlink = self.env['website.page']
+        default_policy_pages_to_unlink = self.env['website.page']
+        websites_to_write = self - public_user_to_change_websites
+        result = True
         if 'cookies_bar' in values or ('cookie_policy_id' in values and not values['cookie_policy_id']):
-            default_policy_page = self.env['website.page'].search([
-                ('website_id', '=', self.id),
+            default_policy_pages = self.env['website.page'].search([
+                ('website_id', 'in', self.ids),
                 ('url', '=', '/cookie-policy'),
             ])
-            if not values.get('cookies_bar', self.cookies_bar):
-                default_policy_page_to_unlink = default_policy_page
-                values['cookie_policy_id'] = False
-            elif not values.get('cookie_policy_id', self.cookie_policy_id):
-                cookies_view = self.env.ref('website.cookie_policy', raise_if_not_found=False)
-                if cookies_view:
-                    cookies_view.with_context(website_id=self.id).write({'website_id': self.id})
-                    specific_cook_view = self.with_context(website_id=self.id).viewref('website.cookie_policy')
-                    if not default_policy_page:
-                        default_policy_page = self.env['website.page'].create({
-                            'is_published': True,
-                            'website_indexed': False,
-                            'url': '/cookie-policy',
-                            'website_id': self.id,
-                            'view_id': specific_cook_view.id,
-                        })
-                    values["cookie_policy_id"] = default_policy_page
+            for website in self:
+                default_policy_page = default_policy_pages.filtered(lambda page: page.website_id == website)
+                if not values.get('cookies_bar', website.cookies_bar):
+                    default_policy_pages_to_unlink |= default_policy_page
+                    values['cookie_policy_id'] = False
+                elif not values.get('cookie_policy_id', website.cookie_policy_id):
+                    cookies_view = self.env.ref('website.cookie_policy', raise_if_not_found=False)
+                    if cookies_view:
+                        cookies_view.with_context(website_id=website.id).write({'website_id': website.id})
+                        specific_cook_view = website.with_context(website_id=website.id).viewref('website.cookie_policy')
+                        if not default_policy_page:
+                            default_policy_page = self.env['website.page'].create({
+                                'is_published': True,
+                                'website_indexed': False,
+                                'url': '/cookie-policy',
+                                'website_id': website.id,
+                                'view_id': specific_cook_view.id,
+                            })
+                        super(Website, website).write({**values, 'cookie_policy_id': default_policy_page.id})
+                        websites_to_write -= website
 
-        result = super(Website, self - public_user_to_change_websites).write(values)
-        default_policy_page_to_unlink.unlink()
+        if websites_to_write:
+            result = super(Website, websites_to_write).write(values)
+        default_policy_pages_to_unlink.unlink()
 
         if 'logo' in values:
             self._ensure_logo_media_attachment()
@@ -409,6 +413,12 @@ class Website(models.CachedModel):
             lambda b: (b.res_id, b.checksum) not in mirrored,
         ).copy({'res_field': False})
 
+    def _website_xmlid(self, xmlid):
+        module_name = 'website'
+        if '.' in xmlid:
+            module_name, xmlid = xmlid.split('.', 1)
+        return f"{module_name}.{self.id}_{xmlid}"
+
     @api.model
     def _handle_create_write(self, vals):
         self._handle_favicon(vals)
@@ -418,6 +428,7 @@ class Website(models.CachedModel):
     @api.model
     def _handle_favicon(self, vals):
         if icon := vals.get('favicon'):
+            icon = self._fields['favicon'].convert_to_cache(icon, self)
             filename = icon.filename if isinstance(icon, BinaryValue) else ''
             vals['favicon'] = BinaryBytes(image_process(icon, size=(256, 256), crop='center', output_format='ICO'), filename)
 
@@ -447,15 +458,11 @@ class Website(models.CachedModel):
     @api.constrains('domain')
     def _check_domain(self):
         for record in self:
-            if not record.domain:
+            if not record.domain_punycode:
+                # not a valid domain name, refused by the constraint in base
                 continue
 
-            try:
-                parsed = urlparse(record.domain)
-            except ValueError as e:
-                raise ValidationError(_("The provided website domain is not a valid URL.")) from e
-
-            if tools.urls._contains_dot_segments(parsed.path):
+            if tools.urls._contains_dot_segments(urlsplit(record.domain).path):
                 raise ValidationError(_("The domain path cannot contain relative path segments like '/./' or '/../'."))
 
     @api.constrains('homepage_url')
@@ -486,17 +493,11 @@ class Website(models.CachedModel):
 
         if default_website.id != first_website.id:
             existing_settings = filter(lambda s: s in self._fields, self._get_settings_to_copy_onto_new_default_website())
-            transferred_settings = []
             for s in existing_settings:
                 if default_website[s] and not first_website[s]:
                     # If s is set in the old default website and not in the new
                     # default website, transfer it
                     first_website[s] = default_website[s]
-                    field_description = self.env['ir.model.fields'].search([
-                        ('name', '=', s),
-                        ('model', '=', 'website'),
-                    ], limit=1).field_description
-                    transferred_settings.append(field_description)
 
             # Mark the first website as default
             self.env['ir.model.data']._update_xmlids([{
@@ -509,26 +510,22 @@ class Website(models.CachedModel):
             self.env['ir.model.data'].invalidate_model()
 
             # Display a notification to inform the user
-            if len(transferred_settings) > 0:
-                self.env.user._bus_send("simple_notification", {
-                    'type': 'info',
-                    'title': _("Default website changed"),
-                    'message': _(
-                        'The new default website is %(default_website_name)s. '
-                        'The following default settings were copied from the old default website '
-                        'to the new one: %(transferred_settings)s. Note that these settings are still '
-                        'present on the old default website.',
-                        default_website_name=first_website.name,
-                        transferred_settings=", ".join(transferred_settings)),
-                    'sticky': True,
-                })
-            else:
-                self.env.user._bus_send("simple_notification", {
-                    'type': 'success',
-                    'title': _("Default website changed"),
-                    'message': _('The new default website is %(default_website_name)s.',
-                        default_website_name=first_website.name),
-                })
+            self.env.user._bus_send("simple_notification", {
+                'type': 'success',
+                'message': _("Default website changed to %(default_website_name)s.",
+                    default_website_name=first_website.name),
+            })
+
+    @api.ondelete(at_uninstall=True)
+    def _unlink_recompute_companies(self):
+        companies = self.company_id
+        if not companies:
+            return None
+
+        def recompute_companies():
+            companies.env.transaction.invalidate_ormcache()
+            companies._compute_website_id()
+        return recompute_companies
 
     @api.ondelete(at_uninstall=False)
     def _unlink_except_default_website(self):
@@ -536,33 +533,24 @@ class Website(models.CachedModel):
         if default_website and default_website in self:
             raise UserError(_("You cannot delete default website %s. Try to change its settings instead", default_website.name))
 
-    def unlink(self):
-        self._remove_attachments_on_website_unlink()
+    def _delete_extra(self):
+        yield from super()._delete_extra()
+        yield self._attachments_on_website_to_unlink()
 
-        companies = self.company_id
-        res = super().unlink()
-        self.env.transaction.invalidate_ormcache()
-        companies._compute_website_id()
-        return res
-
-    def _remove_attachments_on_website_unlink(self):
+    def _attachments_on_website_to_unlink(self):
         # Do not delete invoices, delete what's strictly necessary
-        attachments_to_unlink = self.env['ir.attachment'].search([
+        return self.env['ir.attachment'].search([
             ('website_id', 'in', self.ids),
             '|', '|',
             ('key', '!=', False),  # theme attachment
             ('url', '=like', '/_custom/%'),  # customized theme attachment
             ('url', 'ilike', '.assets\\_'),
         ])
-        attachments_to_unlink.unlink()
 
     def create_and_redirect_configurator(self):
         self._force()
         configurator_action_todo = self.env.ref('website.website_configurator_todo')
         return configurator_action_todo.action_launch()
-
-    def _idna_url(self, url):
-        return get_base_domain(url.lower(), True).encode('idna').decode('ascii')
 
     def _is_indexable_url(self, url):
         """
@@ -576,7 +564,11 @@ class Website(models.CachedModel):
         :param url: the url to check
         :return: True if the url has to be indexed, False otherwise
         """
-        return self._idna_url(url) == self._idna_url(self.domain)
+        try:
+            domain = tools.urls.idna_encode(url)
+        except ValueError:
+            return False
+        return domain.removeprefix('www.') == (self.domain_punycode or '').removeprefix('www.')
 
     # ----------------------------------------------------------
     # Configurator
@@ -596,9 +588,58 @@ class Website(models.CachedModel):
         # For text content generation
         return self._api_rpc(route, params, 'website.olg_api_endpoint', DEFAULT_OLG_ENDPOINT, **kwargs)
 
+    def _get_configurator_olg_endpoint(self):
+        return DEFAULT_OLG_ENDPOINT
+
+    def _configurator_olg_request(self, route, params):
+        """Call an OLG configurator route, returning {} if it did not answer."""
+        if modules.module.current_test:
+            return {}
+        params['database_id'] = self.env['ir.config_parameter'].sudo().get_str('database.uuid')
+        params['version'] = release.version
+        url = tools.urls.urljoin(self._get_configurator_olg_endpoint(), route)
+        try:
+            response = requests.post(url, json=params, timeout=(3, 25))
+            response.raise_for_status()
+            return response.json()
+        except RequestException as e:
+            logger.warning("OLG %s failed: %s", route, e)
+            return {}
+
     @api.private
-    def get_cta_data(self, website_purpose, website_type):
-        return {'cta_btn_text': False, 'cta_btn_href': '/contactus', 'shop_btn_href': '#'}
+    def get_cta_data(self, website_type):
+        """Resolve CTA button data using a priority-based approach.
+
+        Each installed module contributes CTA candidates via
+        `_get_cta_candidates()`. The candidate with the highest priority wins.
+
+        :param str website_type: Type of the website
+        :return: CTA configuration dictionary
+        :rtype: dict
+        """
+        self.ensure_one()
+        candidates = self.with_context(lang=self.default_lang_id.code)._get_cta_candidates(website_type)
+        selected_cta = dict(max(candidates, key=lambda c: c[0])[1])
+        selected_cta['shop_btn_href'] = '#'
+        return selected_cta
+
+    def _get_cta_candidates(self, website_type):
+        """Return CTA candidates.
+
+        Each candidate is a tuple containing a priority and a dictionary
+        of CTA values.
+
+        :param str website_type: Type of the website (e.g. blog, event)
+        :return: List of (priority, values) tuples
+        :rtype: list[tuple[int, dict]]
+        """
+        return [(
+            CTA_PRIORITY_DEFAULT,
+            {
+                'cta_btn_text': False,
+                'cta_btn_href': '/contactus',
+            },
+        )]
 
     def _get_snippet_defaults(self, snippet):
         """Retrieve the default configuration for a given dynamic snippet."""
@@ -782,6 +823,11 @@ class Website(models.CachedModel):
             r['industries'] = []
         return r
 
+    def _get_configurator_preview_urls(self):
+        """Allow-list of the non-theme previews the preview route may render,
+        filled by website_sale with the ``preview_url`` of its ``const.py``."""
+        return set()
+
     def _get_configurator_theme_preview_url(self, theme_name):
         preview_path = f"{theme_name}/static/description/preview.html"
         try:
@@ -837,48 +883,81 @@ class Website(models.CachedModel):
                 break
         return themes_with_previews
 
-    def _ai_recommend_themes(self, theme_catalog, industry_name, website_type, positioning, count):
+    def _ai_recommend_themes(self, theme_catalog, industry_name, website_type, positioning, limit):
         """Use OLG to pick the best themes for a given business context."""
         if not industry_name:
             return []
-        try:
-            catalog_desc = "\n".join(
-                f"- {name}: {description}" for name, description in theme_catalog.items() if description
-            )
-            prompt = (
-                f"I'm building {website_type or 'a'} website for a {industry_name} business "
-                f"with a {positioning or 'general'} positioning.\n"
-                f"Available themes:\n{catalog_desc}\n\n"
-                f"Pick the {count} best-fitting themes. Return ONLY a JSON array of theme names, "
-                f"e.g. [\"theme_clean\", \"theme_cobalt\"]. No explanation."
-            )
-            database_id = self.env['ir.config_parameter'].sudo().get_str('database.uuid')
-            response = self._OLG_api_rpc(
-                route='/api/olg/1/chat',
-                params={
-                    'prompt': prompt,
-                    'conversation_history': [],
-                    'database_id': database_id,
-                },
-                timeout=15,
-            )
-            content = response.get('content', '') if isinstance(response, dict) else ''
-            if isinstance(content, str) and (match := re.search(r'\[[\s\S]*?\]', content)):
-                suggestions = json.loads(match.group())
-                if isinstance(suggestions, list):
-                    return [
-                        theme for theme in suggestions
-                        if isinstance(theme, str) and theme in theme_catalog
-                    ][:count]
-        except (AccessError, iap_tools.InsufficientCreditError, json.JSONDecodeError, RequestException):
-            pass
-        return []
+        response = self._configurator_olg_request('/api/olg/1/theme_recommendation', {
+            'themes': theme_catalog,
+            'industry': industry_name,
+            'website_type': website_type,
+            'positioning': positioning,
+            'limit': limit,
+        })
+        return response.get('themes', [])
+
+    @api.model
+    def configurator_palette_recommendation(self, palettes, industry_name, website_type='', positioning=''):
+        """Use OLG to pick the color palette fitting a business the best."""
+        self._check_configurator_access()
+        if not industry_name:
+            return {}
+        response = self._configurator_olg_request('/api/olg/1/palette_recommendation', {
+            'palettes': palettes,
+            'industry': industry_name,
+            'website_type': website_type,
+            'positioning': positioning,
+            'lang': self.env['res.lang']._get_data(code=self.env.user.lang).name,
+        })
+        return response.get('palette', {})
+
+    @api.model
+    def configurator_closest_industry(self, unknown_industry):
+        """Use OLG to match a typed industry against the known ones."""
+        self._check_configurator_access()
+        if not unknown_industry:
+            return {}
+        response = self._configurator_olg_request('/api/olg/1/closest_industry', {
+            'unknown_industry': unknown_industry,
+            'lang': self.env.user.lang or 'en_US',
+        })
+        return response.get('industry', {})
+
+    @api.model
+    def configurator_preview_headers(self, industry_name, website_type='', positioning='', limit=6):
+        """Use OLG to suggest homepage hero titles for a given business context."""
+        self._check_configurator_access()
+        if not industry_name:
+            return []
+        response = self._configurator_olg_request('/api/olg/1/preview_headers', {
+            'industry': industry_name,
+            'website_type': website_type,
+            'positioning': positioning,
+            'limit': limit,
+        })
+        return response.get('headers', [])
+
+    @api.model
+    def configurator_positionings(self, industry_name, sentence='', limit=6):
+        """Use OLG to suggest positionings for a given industry."""
+        self._check_configurator_access()
+        if not industry_name:
+            return []
+        response = self._configurator_olg_request('/api/olg/1/positioning', {
+            'industry': industry_name,
+            'sentence': sentence,
+            'lang': self.env['res.lang']._get_data(code=self.env.user.lang).name,
+            'limit': limit,
+        })
+        return response.get('positionings', [])
 
     @api.model
     def configurator_skip(self):
         self._check_configurator_access()
         website = self.env.website or self.env['website'].browse(self.env.context.get('host_id'))
         website.ensure_one()
+        if website.configurator_done:
+            return website.button_go_website()
         theme = self.env["ir.module.module"].search([("name", "=", "theme_default")])
         website.configurator_done = True
         return theme.with_context(website_id=website.id).button_choose_theme()
@@ -898,25 +977,29 @@ class Website(models.CachedModel):
             logger.warning(e.args[0])
 
     @api.model
-    def configurator_get_images(self, industry_id, theme=''):
+    def configurator_get_custom_resources(self, industry_id, theme=''):
         self._check_configurator_access()
         if not industry_id or industry_id <= 0:
             return {}
         try:
             custom_resources = self._website_api_rpc(
                 '/api/website/2/configurator/custom_resources/%s' % industry_id,
-                {'theme': theme or ''},
+                {'theme': theme or '', 'lang': self.env.context.get('lang')},
             )
         except (AccessError, RequestException) as e:
             logger.warning(
-                "Failed to fetch configurator images for industry %s: %s",
+                "Failed to fetch configurator resources for industry %s: %s",
                 industry_id,
                 e,
             )
             return {}
         if not isinstance(custom_resources, dict):
             return {}
-        return custom_resources.get('images', {})
+        return custom_resources
+
+    @api.model
+    def configurator_get_images(self, industry_id, theme=''):
+        return self.configurator_get_custom_resources(industry_id, theme).get('images', {})
 
     @api.model
     def configurator_apply(self, **kwargs):
@@ -942,6 +1025,21 @@ class Website(models.CachedModel):
         website = self.env['website'].browse(website.id)
 
         website.configurator_done = True
+
+        website_aims = {
+            'business': self.env._('present the business and get contacted'),
+            'ecommerce': self.env._('sell products online'),
+            'blog': self.env._('publish blog posts'),
+            'event': self.env._('promote events and sell tickets'),
+            'elearning': self.env._('sell and deliver online courses'),
+        }
+        brief_description = [self.env._('Industry: %s', kwargs['industry_name'])]
+        if website_aim := website_aims.get(kwargs.get('website_type')):
+            brief_description.append(self.env._('Website aim: %s', website_aim))
+        if (website_purpose := kwargs.get('website_purpose')) and website_purpose != 'general':
+            # Some users make a website purpose too long, we limit it here.
+            brief_description.append(self.env._('Vibe: %s', website_purpose[:50]))
+        website.brief = '\n'.join(brief_description)
 
         # Enable tour
         tour_asset_id = self.env.ref('website.configurator_tour')
@@ -973,8 +1071,18 @@ class Website(models.CachedModel):
                 )
 
         # Update CTA
-        cta_data = website.get_cta_data(kwargs.get('website_purpose'), kwargs.get('website_type'))
+        cta_data = website.get_cta_data(kwargs.get('website_type'))
         if cta_data['cta_btn_text']:
+            contactus_page = self.env.ref('website.contactus_page', raise_if_not_found=False)
+            if contactus_page and cta_data['cta_btn_href'] != '/contactus':
+                self.env['website.menu'].create({
+                    'name': website.with_context(lang=website.default_lang_id.code).env._("Contact us"),
+                    'url': '/contactus',
+                    'page_id': contactus_page.id,
+                    'parent_id': website.menu_id.id,
+                    'website_id': website.id,
+                    'sequence': 60,
+                })
             xpath_view = 'website.snippets'
             parent_view = self.env['website'].with_context(website_id=website.id).viewref(xpath_view)
             self.env['ir.ui.view'].create({
@@ -1341,7 +1449,7 @@ class Website(models.CachedModel):
 
         # Bootstrap default menu hierarchy, create a new minimalist one if no default
         if not self.menu_id and (default_menu := self.env.ref('website.main_menu', raise_if_not_found=False)):
-            self.copy_menu_hierarchy(default_menu)
+            default_menu._copy_menu_hierarchy(self)
         home_menu = self.env['website.menu'].search([('website_id', '=', self.id), ('url', '=', '/')])
         home_menu.page_id = homepage_page
 
@@ -1378,21 +1486,38 @@ class Website(models.CachedModel):
         match = re.search(r'--o-icon-font-family:\s*"([^"]*)"', self._get_scss_exports())
         return match[1] if match else ''
 
-    def copy_menu_hierarchy(self, top_menu):
-        def copy_menu(menu, t_menu):
-            new_menu = menu.copy({
-                'parent_id': t_menu.id,
-                'website_id': self.id,
-            })
-            for submenu in menu.child_id:
-                copy_menu(submenu, new_menu)
-        for website in self:
-            new_top_menu = top_menu.copy({
-                'name': _('Top Menu for Website %s', website.id),
-                'website_id': website.id,
-            })
-            for submenu in top_menu.child_id:
-                copy_menu(submenu, new_top_menu)
+    def _get_customize_data(self, keys, is_view_data=True):
+        """Return the views (or assets) of the given keys as this website sees them,
+        archived ones included, so the builder options can read and toggle them.
+
+        :param keys: list of views/assets keys
+        :param is_view_data: True = "ir.ui.view", False = "ir.asset"
+        """
+        self.ensure_one()
+        model = 'ir.ui.view' if is_view_data else 'ir.asset'
+        Model = self.env[model].with_context(active_test=False, website_id=self.id)
+        domain = Domain('key', 'in', keys) & self.website_domain()
+        return Model.search(domain).filter_duplicate()
+
+    def _toggle_customize_data(
+        self, enable=None, disable=None, is_view_data=True, reset_view_arch=False,
+    ):
+        """Enable and/or disable views/assets on this website, as the builder options do.
+
+        :param enable: list of views/assets keys to enable
+        :param disable: list of views/assets keys to disable
+        :param is_view_data: True = "ir.ui.view", False = "ir.asset"
+        :param reset_view_arch: restore the default template after disabling
+        """
+        if disable:
+            records = self._get_customize_data(disable, is_view_data).filtered('active')
+            if reset_view_arch:
+                records.reset_arch(mode='hard')
+            records.write({'active': False})
+
+        if enable:
+            records = self._get_customize_data(enable, is_view_data)
+            records.filtered(lambda x: not x.active).write({'active': True})
 
     @api.model
     def new_page(self, name=False, add_menu=False, template='website.default_page', ispage=True, namespace=None, page_values=None, menu_values=None, sections_arch=None, page_title=None):
@@ -1552,8 +1677,7 @@ class Website(models.CachedModel):
         page_model_name = 'Page'
 
         def _handle_views_and_pages(views):
-            page_views = views.filtered('page_ids')
-            views = views - page_views
+            page_views, views = views.partitioned('page_ids')
             if page_views:
                 dependencies.setdefault(page_model_name, [])
                 dependencies[page_model_name] += [{
@@ -1585,7 +1709,10 @@ class Website(models.CachedModel):
             domains = []
             for url, website_domain in search_criteria:
                 domains.append(Domain.AND([
-                    [(field_name, 'ilike', f'href=%{url}')],
+                    Domain.OR([
+                        [(field_name, 'ilike', f'href=%{url}')],
+                        [(field_name, 'ilike', f'data-success-page=%{url}')],
+                    ]),
                     website_domain if hasattr(Model, 'website_id') else [],
                 ]))
 
@@ -1705,12 +1832,8 @@ class Website(models.CachedModel):
         is_allowed_optional_cookies = self.env['ir.http']._is_allowed_cookie('optional')
         context = {'website_id': self.id, 'cookies_allowed': is_allowed_optional_cookies}
         if 'inherit_branding' not in self.env.context and not self.env.context.get('rendering_bundle'):
-            if editable:
-                # in edit mode add branding on ir.ui.view tag nodes
+            if (editable or has_group_restricted_editor) and not (translatable and self.env.context.get('edit_translations')):
                 context['inherit_branding'] = True
-            elif has_group_restricted_editor:
-                # will add the branding on fields (into values)
-                context['inherit_branding_auto'] = True
 
         return self.env['ir.qweb'].with_context(**context)._render(view.id, values)
 
@@ -1960,10 +2083,6 @@ class Website(models.CachedModel):
             Returns a boolean, whether the page is considered to exist for the
             current website. This is a heuristic and is not perfectly reliable.
         """
-        # The page exists if there is a 'website.page' record with this url
-        if len(self._get_website_pages(domain=[('url', '=', page), ('view_id', '!=', False)], limit=1)) > 0:
-            return True
-
         # The page is considered to exist if there is a 'website.rewrite' record
         # that does a redirect 301 or 302, for simplicity we do not check
         # further whether the redirection points to an existing url.
@@ -1973,13 +2092,45 @@ class Website(models.CachedModel):
         if len(self.env['website.rewrite'].search(redirects_domain, limit=1)) > 0:
             return True
 
-        router = self.env['ir.http'].routing_map().bind('')
+        return page in self._get_served_urls({page})
+
+    def _get_served_urls(self, urls, only_published=False):
+        """
+            Returns the subset of ``urls`` that are served on the website by a
+            'website.page' record or by a route, for the current user. This is
+            a heuristic and is not perfectly reliable. The 'website.page'
+            records are fetched once for all the urls.
+
+            :param set[str] urls: the urls to check
+            :param bool only_published: whether to include only published
+                'website.page' records
+            :rtype: set[str]
+        """
+        self.ensure_one()
+        # The page exists if there is a 'website.page' record with this url
+        domain_by_url = {url: Domain('url', '=ilike', escape_like_value(url)) for url in urls}
+        page_domain = Domain.OR(domain_by_url.values())
+        if only_published:
+            page_domain &= Domain('is_published', '=', True)
+        pages = self.with_context(website_id=self.id)._get_website_pages(domain=page_domain)
+        served = {url for url, domain in domain_by_url.items() if pages.filtered_domain(domain)}
+
+        # The routes may differ per website (e.g. 'website.rewrite' 404 or 308)
+        router = self.env['ir.http'].with_context(website_id=self.id).routing_map().bind('')
+        served.update(url for url in urls - served if self._is_url_routed(router, url))
+        return served
+
+    def _is_url_routed(self, router, url):
+        """
+            Returns a boolean, whether the url is served by a route of the given
+            router, for the current user.
+        """
         # If there is no rules matching this page, it does not exists
-        if not router.test(path_info=page, method='GET'):
+        if not router.test(path_info=url, method='GET'):
             return False
 
         try:
-            rule, args = router.match(page, method='GET', return_rule=True)
+            rule, args = router.match(url, method='GET', return_rule=True)
         except werkzeug.routing.RequestRedirect:
             # The page is considered to exist if it redirects (this happens if
             # there is a 'website.rewrite' 308), for simplicity we do not check
@@ -1993,6 +2144,8 @@ class Website(models.CachedModel):
                 if isinstance(args[arg], models.BaseModel):
                     # Models from `router.match` are missing users in their env
                     args[arg] = args[arg].with_user(self.env.uid)
+                    if not args[arg].with_context(website_id=self.id).has_access('read'):
+                        return False
                     # For record that may be related to a website, we skip them
                     # if they are for a different website than the current one
                     if hasattr(args[arg], 'website_id') and args[arg].website_id and args[arg].website_id != self:
@@ -2168,7 +2321,7 @@ class Website(models.CachedModel):
         snippet_assets = self.env['ir.asset'].with_context(active_test=False).search_fetch(
             [('path', 'like', '/static%/snippets/')],
             ['active', 'path'], order='id')
-        snippet_re = re.compile(r'(\w*)\/.*\/snippets\/(\w*)\/(\d{3})(?:_\w*)?\.(js|scss)')
+        snippet_re = re.compile(r'(\w*)\/.*\/snippets\/(\w*)\/(\d{3})(?:_\w*)?\.(js|scss|css)')
         # regex will match /module/static/[.../]/snippets/snippet_id/XXX[_variable].asset_type
         # _variable is not kept since only module, snippet_id, asset_version (XXX), asset_type are relevant
         html_fields = self._get_html_fields()
@@ -2329,13 +2482,15 @@ class Website(models.CachedModel):
         fuzzy_term = False
         search_details = self._search_get_details(search_type, order, options)
         if search and options.get('allowFuzzy', True):
-            fuzzy_term = self._search_find_fuzzy_term(search_details, search)
-            if fuzzy_term:
-                if fuzzy_term.lower() != search.lower():
-                    search = fuzzy_term
+            count, results = self._search_exact(search_details, search, offset, limit, order)
+            if not count:
+                fuzzy_term = self._search_find_fuzzy_term(search_details, search)
+                if fuzzy_term and fuzzy_term.lower() != search.lower():
+                    count, results = self._search_exact(search_details, fuzzy_term, offset, limit, order)
                 else:
                     fuzzy_term = False
-        count, results = self._search_exact(search_details, search, offset, limit, order)
+        else:
+            count, results = self._search_exact(search_details, search, offset, limit, order)
         return count, results, fuzzy_term
 
     def _search_exact(self, search_details, search, offset, limit, order):
@@ -2546,14 +2701,21 @@ class Website(models.CachedModel):
                         rel_table = direct_field.relation
                         rel_joinkey = direct_field.column2
                 subqueries.append(get_similarity_subquery(comodel, comodel_similarity_fields, id_column, rel_table, rel_joinkey))
+            # Rank only the records eligible for the provider domain, before the
+            # similarity LIMIT. The eligible ids are a sub-select (not fetched)
+            # to keep the domain's joins/aliases out of the similarity query.
             query = SQL("""
                 SELECT id,
                     MAX(similarity) as _best_similarity
-                FROM (%s) sub
+                FROM (%(subqueries)s) sub
+                WHERE id IN %(eligible_ids)s
                 GROUP BY id
                 ORDER BY _best_similarity DESC
                 LIMIT 1000
-            """, SQL("\nUNION ALL\n").join(subqueries))  # UNION ALL allows to hit GIST indexes in subplans.
+            """,
+                subqueries=SQL("\nUNION ALL\n").join(subqueries),  # UNION ALL allows to hit GIST indexes in subplans.
+                eligible_ids=model._search(domain).subselect(),
+            )
             ids = {row[0] for row in self.env.execute_query(query)}
             domain = Domain.AND([domain, Domain([('id', 'in', list(ids))])])
             records = model.search_read(domain, direct_fields, limit=limit)

@@ -2,23 +2,31 @@ from __future__ import annotations
 
 import typing
 from operator import attrgetter
-from xmlrpc.client import MAXINT  # TODO change this
 
 from odoo.exceptions import AccessError
 from odoo.tools import float_compare, float_is_zero, float_repr, float_round
 from odoo.tools.misc import SENTINEL, Sentinel
 
 from .fields import Field
+from .utils import RegistrySetupError, setup_warning
 
 if typing.TYPE_CHECKING:
     from .types import BaseModel, Environment
+    from numbers import Number
 
 
-class Integer(Field[int]):
-    """ Encapsulates an :class:`int`. """
+class Integer(Field[int, int]):
+    """ Encapsulates an :class:`int`.
+
+    :param bool bigint: whether the column must be able to hold a record id.
+        Some fields store the id of a record without declaring a relation to
+        it, and those ids follow the width of the database like any other one.
+    """
     type = 'integer'
     _column_type = ('int4', 'int4')
     falsy_value = 0
+
+    bigint = False
 
     aggregator = 'sum'
 
@@ -27,37 +35,30 @@ class Integer(Field[int]):
         # The default aggregator is None for sequence fields
         if 'aggregator' not in res and name == 'sequence':
             res['aggregator'] = None
+        if res.get('bigint'):
+            res['_id_column'] = True
         return res
 
-    def convert_to_column(self, value, record, values=None, validate=True):
+    def convert_to_column(self, value: Number | str | bool | None, record, values=None, validate=True) -> int:
         return int(value or 0)
 
     def convert_to_cache(self, value, records, validate=True):
-        if isinstance(value, dict):
-            # special case, when an integer field is used as inverse for a one2many
-            return value.get('id', None)
         return int(value or 0)
 
     def convert_to_record(self, value, record):
         return value or 0
-
-    def convert_to_read(self, value, record, use_display_name=True):
-        # Integer values greater than 2^31-1 are not supported in pure XMLRPC,
-        # so we have to pass them as floats :-(
-        if value and value > MAXINT:
-            return float(value)
-        return value
-
-    def _update_inverse(self, records: BaseModel, value: BaseModel):
-        self._update_cache(records, value.id or 0)
 
     def convert_to_export(self, value, record):
         if value or value == 0:
             return value
         return ''
 
+    def convert_to_write(self, value, record) -> int:
+        """Write format: number | numeric string | bool | None"""
+        return self.convert_to_cache(value, record)
 
-class Float(Field[float]):
+
+class Float(Field[float, float]):
     """ Encapsulates a :class:`float`.
 
     The precision digits are given by the (optional) ``digits`` attribute.
@@ -156,7 +157,7 @@ class Float(Field[float]):
     def _description_min_display_digits(self, env):
         return self.get_min_display_digits(env)
 
-    def convert_to_column(self, value, record, values=None, validate=True):
+    def convert_to_column(self, value: Number | typing.Literal[False] | None, record, values=None, validate=True) -> float | str:
         value_float = value = float(value or 0.0)
         if digits := self.get_digits(record.env):
             _precision, scale = digits
@@ -180,19 +181,22 @@ class Float(Field[float]):
             return value
         return ''
 
+    def convert_to_write(self, value, record) -> float:
+        return self.convert_to_cache(value, record, validate=False)
+
     round = staticmethod(float_round)
     is_zero = staticmethod(float_is_zero)
     compare = staticmethod(float_compare)
 
 
-class Monetary(Field[float]):
+class Monetary(Field[float, float]):
     """ Encapsulates a :class:`float` expressed in a given
-    :class:`res_currency<odoo.addons.base.models.res_currency.Currency>`.
+    :class:`res_currency<odoo.addons.base.models.res_currency.ResCurrency>`.
 
     The decimal precision and currency symbol are taken from the ``currency_field`` attribute.
 
     :param str currency_field: name of the :class:`Many2one` field
-        holding the :class:`res_currency <odoo.addons.base.models.res_currency.Currency>`
+        holding the :class:`res_currency <odoo.addons.base.models.res_currency.ResCurrency>`
         this monetary field is expressed in (default: `\'currency_id\'`)
     """
     type = 'monetary'
@@ -232,19 +236,20 @@ class Monetary(Field[float]):
             None
         )
 
-    def setup_nonrelated(self, model):
-        super().setup_nonrelated(model)
-        assert self.get_currency_field(model) in model._fields, \
-            "Field %s with unknown currency_field %r" % (self, self.get_currency_field(model))
-
-    def setup_related(self, model):
-        super().setup_related(model)
-        if self.inherited:
+    def _setup(self, model):
+        super()._setup(model)
+        if self.related and self.inherited:
             self.currency_field = self.related_field.get_currency_field(model.env[self.related_field.model_name])
-        assert self.get_currency_field(model) in model._fields, \
-            "Field %s with unknown currency_field %r" % (self, self.get_currency_field(model))
 
-    def convert_to_column_insert(self, value, record, values=None, validate=True):
+        cur_field = self.get_currency_field(model)
+        currency_field = model._fields.get(cur_field)
+        if currency_field is None:
+            raise RegistrySetupError(f"{self}: unknown currency_field {cur_field!r}")
+        currency_field.setup(model)
+        if currency_field.type != 'many2one' or currency_field.comodel_name != 'res.currency':
+            setup_warning(self, f"currency_field {cur_field!r} should be a many2one to res.currency")
+
+    def convert_to_column_insert(self, value, record, values=None, validate=True) -> float | str:
         # retrieve currency from values or record
         currency_field_name = self.get_currency_field(record)
         currency_field = record._fields[currency_field_name]
@@ -291,9 +296,6 @@ class Monetary(Field[float]):
 
     def convert_to_record(self, value, record):
         return value or 0.0
-
-    def convert_to_read(self, value, record, use_display_name=True):
-        return value
 
     def convert_to_write(self, value, record):
         return value

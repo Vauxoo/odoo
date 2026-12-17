@@ -84,7 +84,7 @@ class L10nMyEDITestNewSubmission(TestAccountMoveSendCommon):
         )
 
         # We will test the actual file in another test class, but we ensure it was generated as expected.
-        self.assertTrue(myinvois_document.myinvois_file_id)
+        self.assertTrue(myinvois_document.myinvois_file)
 
     @freeze_time('2024-07-15 10:00:00')
     def test_02_new_failed_submission(self):
@@ -333,9 +333,14 @@ class L10nMyEDITestNewSubmission(TestAccountMoveSendCommon):
         with patch(CONTACT_PROXY_METHOD, new=self._test_10_mock):
             # Issue the invoice, and get a valid status.
             self.basic_invoice.action_l10n_my_edi_send_invoice()
+            validation_time = datetime.strptime('2024-07-15 05:00:00', '%Y-%m-%d %H:%M:%S')
+            self.assertEqual(self.basic_invoice.l10n_my_edi_validation_time, validation_time)
             # Update the status, and receive a rejection request.
             self.basic_invoice.action_l10n_my_edi_update_status()
-            self.assertEqual(self.basic_invoice.l10n_my_edi_state, 'rejected')
+            self.assertRecordValues(self.basic_invoice, [{
+                'l10n_my_edi_state': 'rejected',
+                'l10n_my_edi_validation_time': validation_time,
+            }])
             # We then cancel the invoice as the reason is valid.
             action = self.basic_invoice.button_request_cancel()
             wizard = self.env[action['res_model']].with_context(action['context']).create({
@@ -345,7 +350,10 @@ class L10nMyEDITestNewSubmission(TestAccountMoveSendCommon):
             wizard.button_request_update()
             self.assertEqual(self.basic_invoice.l10n_my_edi_document_ids[0].myinvois_state, 'cancelled')
             # The invoice itself should reflect the cancellation too, same as in test_04.
-            self.assertEqual(self.basic_invoice.l10n_my_edi_state, 'cancelled')
+            self.assertRecordValues(self.basic_invoice, [{
+                'l10n_my_edi_state': 'cancelled',
+                'l10n_my_edi_validation_time': False,
+            }])
 
     @freeze_time('2024-07-15 10:00:00')
     def test_11_qr_code_generation(self):
@@ -613,6 +621,12 @@ class L10nMyEDITestNewSubmission(TestAccountMoveSendCommon):
         self.assertRecordValues(first_document, [{'is_superseded': True}])
         self.assertRecordValues(second_document, [{'myinvois_state': 'valid', 'is_superseded': False}])
         self.assertEqual(self.basic_invoice.l10n_my_edi_state, 'valid')
+
+    def test_18_document_too_large(self):
+        """ Ensure that a document refused by the proxy because it exceeds the MyInvois size limit shows a clear error. """
+        with patch(CONTACT_PROXY_METHOD, new=self._test_18_mock), \
+             self.assertRaisesRegex(UserError, r'This document is too large to be sent to MyInvois \(350 KB, the maximum is 250 KB\)'):
+            self.basic_invoice.action_l10n_my_edi_send_invoice()
 
     # -------------------------------------------------------------------------
     # Patched methods
@@ -1099,5 +1113,18 @@ class L10nMyEDITestNewSubmission(TestAccountMoveSendCommon):
                     'reference': 'document_tin_mismatch',
                     'data': 'C2584563299',
                 },
+            }
+        raise UserError('Unexpected endpoint called during a test: %s with params %s.' % (endpoint, params))
+
+    def _test_18_mock(self, endpoint, params):
+        """ Basic mocked method that simulate what the proxy would return depending on the endpoint. """
+        if endpoint == 'api/l10n_my_edi/1/submit_invoices':
+            return {
+                'submission_uid': '',
+                'documents': [{
+                    'move_id': params['documents'][0]['move_id'],
+                    'success': False,
+                    'errors': [{'reference': 'document_too_large', 'data': {'size': 350, 'max_size': 250}}],
+                }],
             }
         raise UserError('Unexpected endpoint called during a test: %s with params %s.' % (endpoint, params))

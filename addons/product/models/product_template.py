@@ -4,6 +4,7 @@ import itertools
 import logging
 
 from collections import defaultdict
+from copy import deepcopy
 
 from odoo import _, api, fields, models
 from odoo.exceptions import UserError, ValidationError
@@ -21,15 +22,19 @@ class ProductTemplate(models.Model):
     _inherit = ['mail.thread', 'mail.activity.mixin', 'image.mixin']
     _description = "Product"
     _explanation = "The abstract base representation of a product. It defines the generic properties (name, category, price) that apply to all its variants. If a product has no variations (like size/color), this acts as the main product record."
-    _order = "is_favorite desc, name"
+    _order = "is_favorite desc, name, id"
     _check_company_auto = True
     _check_company_domain = models.check_company_domain_parent_of
 
     @api.model
     def default_get(self, fields):
         res = super().default_get(fields)
-        if ('uom_id' in fields and not res.get('uom_id')) or self.env.context.get('default_uom_id') is False:
-            res['uom_id'] = self._default_uom_id().id
+        if 'uom_id' in fields and not res.get('uom_id'):
+            clean_ctxt = dict(self.env.context)
+            clean_ctxt.pop('default_uom_id', None)
+            # Since uom is required, always fallback on a default (if any) even when the context
+            # gives an empty default value.
+            res['uom_id'] = self.with_context(clean_ctxt).default_get(['uom_id']).get('uom_id', False)
         return res
 
     @api.ormcache()
@@ -44,7 +49,14 @@ class ProductTemplate(models.Model):
         return categories.browse(category_ids)
 
     def _domain_pricelist_rule_ids(self):
-        return Domain('pricelist_id', '=', False) | Domain('pricelist_id.active', '=', True)
+        return (
+            (Domain('pricelist_id', '=', False) | Domain('pricelist_id.active', '=', True))
+            & (
+                Domain('product_tmpl_id.active', '=', False)
+                | Domain('product_id', '=', False)
+                | Domain('product_id.active', '=', True)
+            )
+        )
 
     @api.model
     def _domain_fixed_pricelist_rule_ids(self):
@@ -157,7 +169,7 @@ class ProductTemplate(models.Model):
         'uom.uom', 'Unit', tracking=True,
         default=_default_uom_id, required=True, index=True,
         help="Default unit of measure used for all stock operations.")
-    uom_ids = fields.Many2many('uom.uom', string='Packagings', help="Additional packagings for this product which can be used for sales", domain="[('id', '!=', uom_id)]")
+    uom_ids = fields.Many2many('uom.uom', string='Packagings', help="Additional packagings for this product which can be used for sales", ui_domain="[('id', '!=', uom_id)]")
     uom_name = fields.Char(string='Unit Name', related='uom_id.name', readonly=True)
     company_id = fields.Many2one(
         'res.company', 'Company', index=True)
@@ -179,7 +191,7 @@ class ProductTemplate(models.Model):
         inverse='_inverse_import_attribute_values',
         store=False, copy=False)
 
-    product_variant_ids = fields.One2many('product.product', 'product_tmpl_id', 'Products', required=True)
+    product_variant_ids = fields.One2many('product.product', 'product_tmpl_id', 'Products', ui_required=True)
     # performance: product_variant_id provides prefetching on the first product variant only
     product_variant_id = fields.Many2one('product.product', 'Product', compute='_compute_product_variant_id')
 
@@ -765,7 +777,7 @@ class ProductTemplate(models.Model):
             template.base_unit_name = template.base_unit_id.name or template.uom_name
 
     @api.model
-    def load(self, fields, data):
+    def load(self, fields, data, *, limit=None):
         """
         Data import for products depends on the presence of variants.
         If 'import_attribute_values' is present, then the product.template files
@@ -793,7 +805,7 @@ class ProductTemplate(models.Model):
         if data_list_templates:
             template_fields = list(fields)
             template_fields.pop(column_no)
-            result = super().load(template_fields, data_list_templates)
+            result = super().load(template_fields, data_list_templates, limit=limit)
             if any(message['type'] == 'error' for message in result['messages']):
                 return result
         else:
@@ -801,7 +813,7 @@ class ProductTemplate(models.Model):
 
         if data_list_products:
             ProductProduct = self.env['product.product'].with_context(from_template_import=True)
-            result_product = ProductProduct.load(fields, data_list_products)
+            result_product = ProductProduct.load(fields, data_list_products, limit=limit)
             if any(message['type'] == 'error' for message in result_product['messages']):
                 return result_product
 
@@ -817,7 +829,7 @@ class ProductTemplate(models.Model):
         ''' Store the initial standard price in order to be able to retrieve the cost of a product template for a given date'''
         templates = super().create(vals_list)
         if self.env.context.get("create_product_product", True):
-            templates._create_variant_ids()
+            templates.with_context(with_warning_too_many_combination=True)._create_variant_ids()
 
         # This is needed to set given values to first variant after creation
         for template, vals in zip(templates, vals_list):
@@ -836,10 +848,10 @@ class ProductTemplate(models.Model):
     def write(self, vals):
         if 'uom_id' in vals:
             products = self.filtered(lambda template: template.uom_id.id != vals['uom_id']).product_variant_ids
-            products.with_context(skip_uom_conversion=True)._update_uom(vals['uom_id'])
+            products.sudo().with_context(skip_uom_conversion=True)._update_uom(vals['uom_id'])
         res = super().write(vals)
         if (self.env.context.get("create_product_product", True) and 'attribute_line_ids' in vals) or (vals.get('active') and len(self.product_variant_ids) == 0):
-            self._create_variant_ids()
+            self.with_context(with_warning_too_many_combination=True)._create_variant_ids()
         if 'active' in vals and not vals.get('active'):
             self.with_context(active_test=False).mapped('product_variant_ids').write({'active': vals.get('active')})
         if 'image_1920' in vals:
@@ -1311,13 +1323,13 @@ class ProductTemplate(models.Model):
         e.g: Black excludes XL and L
         -> XL excludes Black
         -> L excludes Black"""
-        result = dict(exclusions)
+        result = deepcopy(exclusions)
         for key, value in exclusions.items():
             for exclusion in value:
-                if exclusion in result and key not in result[exclusion]:
-                    result[exclusion].append(key)
-                else:
+                if exclusion not in result:
                     result[exclusion] = [key]
+                elif key not in result[exclusion]:
+                    result[exclusion].append(key)
 
         return result
 
@@ -1795,13 +1807,6 @@ class ProductTemplate(models.Model):
                 'product_name': self.product_variant_id.display_name,
             }
         return {}
-
-    @api.model
-    def get_empty_list_help(self, help_message):
-        self = self.with_context(
-            empty_list_help_document_name=_("product"),
-        )
-        return super().get_empty_list_help(help_message)
 
     @api.model
     def get_import_templates(self):

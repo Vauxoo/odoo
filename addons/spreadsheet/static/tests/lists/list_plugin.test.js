@@ -10,6 +10,8 @@ import { user } from "@web/core/user";
 
 import {
     addGlobalFilter,
+    copy,
+    paste,
     redo,
     selectCell,
     setCellContent,
@@ -35,7 +37,7 @@ import { LoadingDataError } from "@spreadsheet/o_spreadsheet/errors";
 import { toRangeData } from "@spreadsheet/../tests/helpers/zones";
 
 import { animationFrame } from "@odoo/hoot-mock";
-import * as spreadsheet from "@odoo/o-spreadsheet";
+import { EvaluationError, Model, constants, helpers, registries } from "@odoo/o-spreadsheet";
 import {
     defineSpreadsheetActions,
     defineSpreadsheetModels,
@@ -50,10 +52,9 @@ import { waitForDataLoaded } from "@spreadsheet/helpers/model";
 import { insertListInSpreadsheet } from "../helpers/list";
 
 import { createSheet, deleteSheet } from "../helpers/commands";
-const { DEFAULT_LOCALE, PIVOT_STATIC_TABLE_CONFIG } = spreadsheet.constants;
-const { deepCopy, toZone } = spreadsheet.helpers;
-const { cellMenuRegistry } = spreadsheet.registries;
-const Model = spreadsheet.Model;
+const { DEFAULT_LOCALE, PIVOT_STATIC_TABLE_CONFIG } = constants;
+const { deepCopy, toZone } = helpers;
+const { cellMenuRegistry } = registries;
 
 describe.current.tags("headless");
 defineSpreadsheetModels();
@@ -139,6 +140,15 @@ test("Return display_name of many2one field", async () => {
         columns: [{ name: "product_id", string: "Product" }],
     });
     expect(getCellValue(model, "A2")).toBe("xphone");
+});
+
+test("Return display_name of reference field", async () => {
+    const { model } = await createSpreadsheetWithList({
+        columns: [{ name: "ref", string: "Reference" }],
+    });
+    expect(getCellValue(model, "A2")).toBe("xphone");
+    expect(getCellValue(model, "A3")).toBe("EUR");
+    expect(getCellValue(model, "A4")).toBe("");
 });
 
 test("Boolean fields are correctly formatted", async () => {
@@ -1510,7 +1520,7 @@ test("An error is displayed if the list has invalid model", async function () {
     expect(getCellValue(model, "A1")).toBe("#ERROR");
     expect(getEvaluatedCell(model, "A1").message).toBe(`The model "unknown" does not exist.`);
     const listDataSource = model.getters.getListDataSource(listId);
-    expect(() => listDataSource.getFields()).toThrow(spreadsheet.EvaluationError);
+    expect(() => listDataSource.getFields()).toThrow(EvaluationError);
 });
 
 test("Support field chaining in list", async function () {
@@ -1563,6 +1573,20 @@ test("Field chaining can be more than 1 deep", async function () {
     setCellContent(model, "A1", `=ODOO.LIST.VALUE(${listId}, 2, "product_id.template_id.name")`);
     await animationFrame();
     expect(getCellValue(model, "A1")).toBe("xphone");
+});
+
+test("Support reference field at the end of a field chain", async function () {
+    Product._fields.ref = fields.Reference({
+        string: "Reference",
+        selection: [["res.currency", "Currency"]],
+    });
+    Product._records = [{ id: 37, ref: "res.currency,2" }];
+    Partner._records = [{ id: 1, product_id: 37 }];
+    const { model } = await createSpreadsheetWithList();
+    const listId = model.getters.getListIds()[0];
+    setCellContent(model, "A1", `=ODOO.LIST.VALUE(${listId}, 1, "product_id.ref")`);
+    await animationFrame();
+    expect(getCellValue(model, "A1")).toBe("USD");
 });
 
 test("Chaining fields are fetched with the same web_search_read", async function () {
@@ -1866,6 +1890,45 @@ test("Re-insert dynamic odoo lists", async () => {
     expect(getCellFormula(model, "U21")).toBe("=ODOO.LIST(1,5)");
 });
 
+test("copying a part of a dynamic list gives its static formulas", async () => {
+    const { model } = await createSpreadsheetWithList({ mode: "dynamic" });
+    copy(model, "A1:B3");
+    paste(model, "F1");
+    expect(getCellFormula(model, "F1")).toBe('=ODOO.LIST.HEADER(1,"foo")');
+    expect(getCellFormula(model, "G1")).toBe('=ODOO.LIST.HEADER(1,"bar")');
+    expect(getCellFormula(model, "F2")).toBe('=ODOO.LIST.VALUE(1,1,"foo")');
+    expect(getCellFormula(model, "G2")).toBe('=ODOO.LIST.VALUE(1,1,"bar")');
+    expect(getCellFormula(model, "F3")).toBe('=ODOO.LIST.VALUE(1,2,"foo")');
+    expect(getCellFormula(model, "G3")).toBe('=ODOO.LIST.VALUE(1,2,"bar")');
+    expect(getEvaluatedGrid(model, "F1:G3")).toEqual(getEvaluatedGrid(model, "A1:B3"));
+});
+
+test("copying only the dynamic list formula or the entire list keeps the dynamic formula", async () => {
+    const { model } = await createSpreadsheetWithList({ mode: "dynamic" });
+    copy(model, "A1");
+    paste(model, "F1");
+    expect(getCellFormula(model, "F1")).toBe("=ODOO.LIST(1,10)");
+
+    copy(model, "A1:D5");
+    paste(model, "F10");
+    expect(getCellFormula(model, "F10")).toBe("=ODOO.LIST(1,10)");
+    expect(getCell(model, "G11")).toBe(undefined);
+});
+
+test("copying a dynamic list with a hidden column gives the static formulas of the visible columns", async () => {
+    const { model } = await createSpreadsheetWithList({
+        mode: "dynamic",
+        columns: [
+            { name: "foo", string: "Foo" },
+            { name: "bar", string: "Bar", hidden: true },
+            { name: "date", string: "Date" },
+        ],
+    });
+    copy(model, "B2");
+    paste(model, "F1");
+    expect(getCellFormula(model, "F1")).toBe('=ODOO.LIST.VALUE(1,1,"date")');
+});
+
 test("fields added to the field definition are fetched only when needed", async () => {
     const spreadsheetData = {
         lists: {
@@ -1953,7 +2016,7 @@ test("Empty fieldPaths are treated as invalid fields in the datasource", async f
     // after the server call, the path were fetchd from the server but do not exist
     for (const fieldPath of ["", "badField"]) {
         expect(ds.getFieldFromFieldPath(fieldPath)).toBe(undefined);
-        expect(() => ds.getListCellValue(1, fieldPath)).toThrow(spreadsheet.EvaluationError);
-        expect(() => ds.getListHeaderValue(1, fieldPath)).toThrow(spreadsheet.EvaluationError);
+        expect(() => ds.getListCellValue(1, fieldPath)).toThrow(EvaluationError);
+        expect(() => ds.getListHeaderValue(1, fieldPath)).toThrow(EvaluationError);
     }
 });

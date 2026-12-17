@@ -31,8 +31,16 @@ export class PosOrderline extends PosOrderlineAccounting {
 
     constructAttributeString() {
         let attributeString = "";
+        // Values auto-selected because every line has a single value were never
+        // a choice: name the line like product display_name, without them.
+        const hasChosenValue = this.attribute_value_ids.some(
+            (value) =>
+                value.is_custom ||
+                value.attribute_id.display_type === "multi" ||
+                value.attribute_line_id?.product_template_value_ids.length !== 1
+        );
 
-        if (this.attribute_value_ids.length > 0) {
+        if (hasChosenValue) {
             for (const value of this.attribute_value_ids) {
                 if (value.is_custom) {
                     const customValue = this.custom_attribute_value_ids.find(
@@ -99,10 +107,6 @@ export class PosOrderline extends PosOrderlineAccounting {
         }
 
         this.setUnitPrice(this.price_unit);
-    }
-
-    get preparationKey() {
-        return this.uuid;
     }
 
     get quantityStr() {
@@ -174,12 +178,18 @@ export class PosOrderline extends PosOrderlineAccounting {
                 )?.custom_value || "";
 
             if (attrValue.attribute_id.display_type === "multi") {
-                if (!acc[attrValue.attribute_id.id]) {
-                    acc[attrValue.attribute_id.id] = { selected: [], custom_value: customValue };
+                if (!acc[attrValue.attribute_line_id.id]) {
+                    acc[attrValue.attribute_line_id.id] = {
+                        selected: [],
+                        custom_value: customValue,
+                    };
                 }
-                acc[attrValue.attribute_id.id].selected.push(attrValue);
+                acc[attrValue.attribute_line_id.id].selected.push(attrValue);
             } else {
-                acc[attrValue.attribute_id.id] = { selected: attrValue, custom_value: customValue };
+                acc[attrValue.attribute_line_id.id] = {
+                    selected: attrValue,
+                    custom_value: customValue,
+                };
             }
             return acc;
         }, {});
@@ -322,15 +332,12 @@ export class PosOrderline extends PosOrderlineAccounting {
     }
 
     setUnitPrice(price) {
-        const ProductPrice = this.models["decimal.precision"].find(
-            (dp) => dp.name === "Product Price"
-        );
         const parsed_price = !isNaN(price)
             ? price
             : isNaN(parseFloat(price))
             ? 0
             : parseFloat("" + price);
-        this.price_unit = ProductPrice.round(parsed_price || 0);
+        this.price_unit = parsed_price || 0;
     }
 
     displayDiscountPolicy() {
@@ -485,6 +492,10 @@ export class PosOrderline extends PosOrderlineAccounting {
         return this.prep_line_ids?.reduce((sum, pl) => sum + pl.quantity - pl.cancelled, 0) ?? 0;
     }
 
+    // Used to override inside `pos_discount`, `pos_loyalty`, `pos_deposit`.
+    isGlobalDiscountApplicable() {
+        return true;
+    }
     isServiceFeeApplicable() {
         return !this.isTipLine() && !this.isServiceFeeLine();
     }

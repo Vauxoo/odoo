@@ -39,9 +39,7 @@ export class TimeOffCalendarYearRenderer extends CalendarYearRenderer {
 
     /** @override **/
     async onDateClick(info) {
-        const is_mandatory_day = [...info.dayEl.classList].some((elClass) =>
-            elClass.startsWith("hr_mandatory_day_")
-        );
+        const is_mandatory_day = info.dayEl.classList.contains("hr_mandatory_day");
         this.mandatoryDayPopover.close();
         if (this.uiService.isSmall) {
             return super.onDateClick(info);
@@ -64,7 +62,11 @@ export class TimeOffCalendarYearRenderer extends CalendarYearRenderer {
             });
             const props = this.getPopoverProps(date, leaves);
             props["records"] = mandatory_days_data.concat(props["records"]);
-            this.mandatoryDayPopover.open(target, props, "o_cw_popover_holidays o_cw_popover");
+            this.mandatoryDayPopover.open(
+                target,
+                props,
+                "o_calendar_popover_holidays o_calendar_popover"
+            );
         } else if (leaves.length) {
             this.openPopover(target, date, leaves);
         } else if (this.props.model.canCreate) {
@@ -76,7 +78,7 @@ export class TimeOffCalendarYearRenderer extends CalendarYearRenderer {
         this.popover.open(
             target,
             this.getPopoverProps(date, records),
-            "o_cw_popover_holidays o_cw_popover"
+            "o_calendar_popover_holidays o_calendar_popover"
         );
     }
 
@@ -92,13 +94,13 @@ export class TimeOffCalendarYearRenderer extends CalendarYearRenderer {
         }
 
         const css = `
-            .fc-event-start.${className} {
+            .o_calendar_event_start.${className} {
                 clip-path: polygon(${start}% 0%, 100% 0%, 100% 100%, ${start}% 100%);
             }
-            .fc-event-end.${className} {
+            .o_calendar_event_end.${className} {
                 clip-path: polygon(0% 0%, ${end}% 0%, ${end}% 100%, 0% 100%);
             }
-            .fc-event-start.fc-event-end.${className} {
+            .o_calendar_event_start.o_calendar_event_end.${className} {
                 clip-path: polygon(${start}% 0%, ${end}% 0%, ${end}% 100%, ${start}% 100%);
             }
         `;
@@ -125,9 +127,9 @@ export class TimeOffCalendarYearRenderer extends CalendarYearRenderer {
             const isHourUnit = leave.rawRecord?.work_entry_type_request_unit === "hour";
             const leaveEnd = getLeaveLastMoment(leave);
             const isHalfStart =
-                leave.requestDateFromPeriod === "pm" || (isHourUnit && leave.start.c.hour >= 12);
+                leave.requestDuration === "pm" || (isHourUnit && leave.start.c.hour >= 12);
             const isHalfEnd =
-                leave.requestDateToPeriod === "am" || (isHourUnit && leaveEnd.c.hour <= 12);
+                leave.requestDuration === "am" || (isHourUnit && leaveEnd.c.hour <= 12);
             if (!isHalfStart && !isHalfEnd) {
                 return classesToAdd;
             }

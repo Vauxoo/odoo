@@ -24,14 +24,14 @@ class TestProfileAccess(TransactionCase):
 
     def test_admin_has_access(self):
         self.assertEqual(self.env['ir.profile'].search([('id', '=', self.test_profile.id)]), self.test_profile)
-        self.test_profile.read(['name'])
+        self.test_profile.fetch(['name'])
 
     def test_user_no_access(self):
         user = new_test_user(self.env, login='noProfile', groups='base.group_user')
         with self.with_user('noProfile'), self.assertRaises(AccessError):
             self.env['ir.profile'].search([])
         with self.assertRaises(AccessError):
-            self.test_profile.with_user(user).read(['name'])
+            self.test_profile.with_user(user).fetch(['name'])
 
 
 @tagged('post_install', '-at_install', 'profiling')
@@ -726,7 +726,7 @@ class TestPerformance(BaseCase):
 
 
 @tagged('-standard', 'profiling_memory')
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestMemoryProfiler(HttpCase):
     def test_memory_profiler(self):
         """Memory measurements are now embedded in each traces_async entry."""

@@ -1,7 +1,8 @@
-import { Plugin } from "@html_editor/plugin";
+import { Plugin, shared } from "@html_editor/plugin";
 import { closestBlock, isBlock } from "@html_editor/utils/blocks";
 import { splitTextNode } from "@html_editor/utils/dom";
 import {
+    isContentEditable,
     isEditorTab,
     isParagraphRelatedElement,
     isTextNode,
@@ -16,7 +17,6 @@ import {
 } from "@html_editor/utils/dom_traversal";
 import { parseHTML } from "@html_editor/utils/html";
 import { DIRECTIONS, childNodeIndex } from "@html_editor/utils/position";
-import { isHtmlContentSupported } from "@html_editor/core/selection_plugin";
 
 const tabHtml = '<span class="oe-tabs" contenteditable="false">\u0009</span>\u200B';
 const GRID_COLUMN_WIDTH = 40; //@todo Configurable?
@@ -35,12 +35,6 @@ function isIndentationTab(tab) {
 }
 
 /**
- * @typedef { Object } TabulationShared
- * @property { TabulationPlugin['indentBlocks'] } indentBlocks
- * @property { TabulationPlugin['outdentBlocks'] } outdentBlocks
- */
-
-/**
  * @typedef {(() => void | true)[]} shift_tab_overrides
  * @typedef {(() => void | true)[]} tab_overrides
  */
@@ -48,19 +42,19 @@ function isIndentationTab(tab) {
 export class TabulationPlugin extends Plugin {
     static id = "tabulation";
     static dependencies = ["dom", "selection", "history", "delete", "split"];
-    static shared = ["indentBlocks", "outdentBlocks"];
+    static shared = shared(["indentBlocks", "outdentBlocks"]);
     /** @type {import("plugins").EditorResources} */
     resources = {
         user_commands: [
             {
                 id: "tab",
                 run: this.handleTab.bind(this),
-                isAvailable: isHtmlContentSupported,
+                isAvailable: this.dependencies.dom.supportsHtmlContent,
             },
             {
                 id: "shiftTab",
                 run: this.handleShiftTab.bind(this),
-                isAvailable: isHtmlContentSupported,
+                isAvailable: this.dependencies.dom.supportsHtmlContent,
             },
         ],
         shortcuts: [
@@ -76,12 +70,8 @@ export class TabulationPlugin extends Plugin {
         /** Overrides */
         delete_forward_overrides: this.handleDeleteForward.bind(this),
 
-        is_node_splittable_predicates: (node) => {
-            // avoid merge
-            if (isEditorTab(node)) {
-                return false;
-            }
-        },
+        // avoid merge
+        properties: { predicate: isEditorTab, splittable: false },
     };
 
     handleTab() {
@@ -91,6 +81,9 @@ export class TabulationPlugin extends Plugin {
 
         const selection = this.dependencies.selection.getEditableSelection();
         if (selection.isCollapsed) {
+            if (!isContentEditable(selection.anchorNode)) {
+                return;
+            }
             this.insertTab();
         } else {
             this.dependencies.split.splitBlockSegments();

@@ -62,17 +62,16 @@ class AccountAnalyticLine(models.Model):
         # The task_id is set to False when there is no project_id on the line,
         # but at installation, no line is associated with a project
         init_storage=lambda model: None,
-        domain="[('allow_timesheets', '=', True), ('project_id', '=?', project_id), ('has_template_ancestor', '=', False)]")
+        ui_domain="[('allow_timesheets', '=', True), ('project_id', '=?', project_id), ('has_template_ancestor', '=', False)]")
     parent_task_id = fields.Many2one('project.task', related='task_id.parent_id', store=True, index='btree_not_null', init_storage=lambda model: None)
     project_id = fields.Many2one(
-        'project.project', 'Project', domain=_domain_project_id, index=True,
+        'project.project', 'Project', ui_domain=_domain_project_id, index=True,
         compute='_compute_project_id', inverse='_inverse_project_id', store=True, readonly=False, init_storage=lambda model: None)
     user_id = fields.Many2one(compute='_compute_user_id', store=True, readonly=False)
-    employee_id = fields.Many2one('hr.employee', "Employee", domain=_domain_employee_id, context={'active_test': False},
+    employee_id = fields.Many2one('hr.employee', "Employee", ui_domain=_domain_employee_id, context={'active_test': False},
         index=True, help="Define an 'hourly cost' on the employee to track the cost of their time.")
-    job_title = fields.Char(related='employee_id.job_title', export_string_translation=False)
     department_id = fields.Many2one('hr.department', "Department", compute='_compute_department_id', store=True, compute_sudo=True, init_storage=lambda model: None)
-    manager_id = fields.Many2one('hr.employee', "Manager", related='employee_id.parent_id', store=True, init_storage=lambda model: None)
+    manager_id = fields.Many2one('hr.employee', "Manager", compute='_compute_manager_id', store=True, init_storage=lambda model: None)
     encoding_uom_id = fields.Many2one('uom.uom', compute='_compute_encoding_uom_id', export_string_translation=False)
     partner_id = fields.Many2one(compute='_compute_partner_id', store=True, readonly=False)
     readonly_timesheet = fields.Boolean(compute="_compute_readonly_timesheet", compute_sudo=True, export_string_translation=False)
@@ -169,6 +168,11 @@ class AccountAnalyticLine(models.Model):
         for line in self:
             line.department_id = line.employee_id.department_id
 
+    @api.depends('employee_id.current_version_id.parent_id')
+    def _compute_manager_id(self):
+        for line in self:
+            line.manager_id = line.employee_id.current_version_id.parent_id
+
     def _compute_calendar_display_name(self):
         companies = self.company_id
         encoding_in_days_per_company = dict(zip(companies, [company.timesheet_encode_uom_id == self.env.ref('uom.product_uom_day') for company in companies]))
@@ -208,7 +212,11 @@ class AccountAnalyticLine(models.Model):
         # If it's a basic user then check if the timesheet is his own.
         if (
             not (self.env.user.has_group('hr_timesheet.group_hr_timesheet_approver') or self.env.su)
-            and any(analytic_line.user_id != self.env.user for analytic_line in self)
+            and any(
+                analytic_line.user_id != self.env.user
+                for analytic_line in self
+                if analytic_line.project_id or values.get('project_id') or values.get('task_id')
+            )
         ):
             raise AccessError(_("You cannot access timesheets that are not yours."))
 
@@ -413,6 +421,8 @@ class AccountAnalyticLine(models.Model):
         if self.env.user.has_group('hr_timesheet.group_hr_timesheet_user'):
             # Then, he is internal user, and we take the domain for this current user
             return self._access_domain('read')
+        elif self.env.user._is_public():
+            return Domain.FALSE
         return (
             (
                 Domain('message_partner_ids', 'child_of', [self.env.user.partner_id.commercial_partner_id.id])

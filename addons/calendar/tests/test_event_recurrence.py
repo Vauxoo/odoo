@@ -538,10 +538,10 @@ class TestUpdateRecurrentEvents(TestRecurrentEvents):
         self.assertTrue(self.recurrence.wed)
 
     def test_rrule_x_params_no_rrule_prefix(self):
-        self.recurrence.rrule = 'X-EVOLUTION-ENDDATE=20371102T114500Z:FREQ=WEEKLY;COUNT=720;BYDAY=MO'
+        self.recurrence.rrule = 'X-EVOLUTION-ENDDATE=20371102T114500Z:FREQ=WEEKLY;COUNT=730;BYDAY=MO'
         self.assertFalse(self.recurrence.tue)
         self.assertTrue(self.recurrence.mon)
-        self.assertEqual(self.recurrence.count, 720)
+        self.assertEqual(self.recurrence.count, 730)
         self.assertEqual(self.recurrence.rrule_type, 'weekly')
 
     def test_shift_all_base_inactive(self):
@@ -818,6 +818,16 @@ class TestUpdateRecurrentEvents(TestRecurrentEvents):
             (datetime(2019, 10, 30, 1, 0), datetime(2019, 10, 30, 2, 0)),
             (datetime(2019, 11, 6, 1, 0), datetime(2019, 11, 6, 2, 0)),
         ])
+
+    def test_edit_recurrence_field_on_empty_recordset(self):
+        """ Test that editing a recurrence field on an empty recordset does not raise an error in order to allow write method override"""
+        write_values = {
+            'recurrency': False,
+            'recurrence_update': 'future_events',
+            'rrule_type': False,
+        }
+        empty_recordset = self.env['calendar.event']
+        self.assertTrue(empty_recordset.write(write_values))
 
 
 @tagged('at_install', '-post_install')  # LEGACY at_install

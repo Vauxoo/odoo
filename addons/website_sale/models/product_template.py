@@ -13,7 +13,7 @@ from odoo.fields import Domain
 from odoo.http import request
 from odoo.modules.db import FunctionStatus
 from odoo.tools import float_round, is_html_empty, lazy
-from odoo.tools.sql import SQL
+from odoo.tools.sql import SQL, column_exists
 from odoo.tools.translate import adapt_translated_field_value, html_translate
 
 from odoo.addons.website.tools import text_from_html
@@ -47,6 +47,7 @@ class ProductTemplate(models.Model):
     ]
     _mail_post_access = "read"
     _check_company_auto = True
+    _add_seo_rels = True
 
     # === DEFAULT METHODS ===#
 
@@ -58,12 +59,18 @@ class ProductTemplate(models.Model):
         As we don't resequence the whole tree (as `sequence` does), this field
         might have negative value.
         """
+        start_sequence = 10000
+        # Schema initialization may evaluate the default before adding the column.
+        if self.env.context.get("module") and not column_exists(
+            self.env.cr, self._table, "website_sequence"
+        ):
+            return start_sequence
         self.env.cr.execute(
             SQL("SELECT MAX(website_sequence) FROM %s", SQL.identifier(self._table))
         )
         max_sequence = self.env.cr.fetchone()[0]
         if max_sequence is None:
-            return 10000
+            return start_sequence
         return max_sequence + 5
 
     # === FIELDS ===#
@@ -92,7 +99,7 @@ class ProductTemplate(models.Model):
     )
 
     alternative_product_ids = fields.Many2many(
-        string="Alternative Products",
+        string="Similar Products",
         help="Suggest alternatives to your customer (upsell strategy)."
         " Those products show up on the product page.",
         comodel_name="product.template",
@@ -102,7 +109,7 @@ class ProductTemplate(models.Model):
         check_company=True,
     )
     accessory_product_ids = fields.Many2many(
-        string="Accessory Products",
+        string="Accessories",
         help="Accessories show up when the customer reviews the cart before payment"
         " (cross-sell strategy).",
         comodel_name="product.product",
@@ -120,14 +127,14 @@ class ProductTemplate(models.Model):
     )
     # Whether a cron should automatically fill accessory products.
     suggest_accessory_products = fields.Boolean(
-        string="Suggest Accessory Products",
+        string="Suggest Accessories",
         compute="_compute_suggest_accessory_products",
         readonly=False,
         store=True,
     )
     # Whether a cron should automatically fill alternative products.
     suggest_alternative_products = fields.Boolean(
-        string="Suggest Alternative Products",
+        string="Suggest Similar Products",
         compute="_compute_suggest_alternative_products",
         readonly=False,
         store=True,
@@ -135,8 +142,6 @@ class ProductTemplate(models.Model):
     # Last update date of the optional, accessory and alternative products.
     suggested_products_last_update = fields.Datetime(string="Last update of suggested products")
 
-    website_size_x = fields.Integer(string="Size X", default=1)
-    website_size_y = fields.Integer(string="Size Y", default=1)
     website_ribbon_id = fields.Many2one(string="Ribbon", comodel_name="product.ribbon")
     minimum_quantity = fields.Integer(string="Minimum Quantity")
     website_sequence = fields.Integer(
@@ -329,8 +334,6 @@ class ProductTemplate(models.Model):
         return records
 
     def write(self, vals):
-        if "active" in vals and not vals["active"] and any(pt._is_donation() for pt in self):
-            raise ValidationError(self.env._("Donation products cannot be archived."))
         # Clear empty ecommerce description content to avoid side-effects on product pages
         # when there is no content to display anyway.
         if vals.get("description_ecommerce"):
@@ -376,6 +379,25 @@ class ProductTemplate(models.Model):
                 template_copy.product_template_image_ids
             ):
                 template_copy.product_template_image_ids[0].unlink()
+
+            # Set the image attribute values to the corresponding PTAVs of the copied template.
+            copied_ptavs = {
+                ptav.product_attribute_value_id.id: ptav.id
+                for ptav in template_copy.attribute_line_ids.product_template_value_ids
+            }
+
+            for original_image, copied_image in zip(
+                template.product_template_image_ids,
+                template_copy.product_template_image_ids,
+                strict=True,
+            ):
+                copied_image.with_context(skip_update_main_image=True).attribute_value_ids = [
+                    Command.set([
+                        copied_ptavs[ptav.product_attribute_value_id.id]
+                        for ptav in original_image.attribute_value_ids
+                        if ptav.product_attribute_value_id.id in copied_ptavs
+                    ])
+                ]
         return template_copies
 
     @api.ondelete(at_uninstall=False)
@@ -465,7 +487,7 @@ class ProductTemplate(models.Model):
             "name": self.display_name,
             "image_1920": image,
             "product_tmpl_id": self.id,
-            "sequence": self.product_template_image_ids.sorted("sequence")[:1].sequence - 1,
+            "sequence": min(self.product_template_image_ids.mapped("sequence"), default=0) - 1,
         })
 
     def _set_main_image_from_extra_images(self):
@@ -758,16 +780,22 @@ class ProductTemplate(models.Model):
             return {}
 
         currency = website.currency_id
-        pricelist_prices = pricelist_sudo._compute_price_rule(self, 1.0)
+        pricelist_prices_and_rules = pricelist_sudo._compute_price_rule(self, 1.0)
         comparison_prices_enabled = self.env["res.groups"]._is_feature_enabled(
             "website_sale.group_product_price_comparison"
         )
         uom_price_enabled = website.show_product_reference_price
+
+        PricelistItemSudo = self.env["product.pricelist.item"].sudo()
+
         res = {}
         for template in self:
-            pricelist_price, pricelist_rule_id = pricelist_prices[template.id]
+            pricelist_price, pricelist_rule_ids = pricelist_prices_and_rules[template.id]
+            pricelist_rule_id = next(iter(pricelist_rule_ids), False)
 
-            product_taxes = template.sudo().taxes_id._filter_taxes_by_company()
+            # Reset the prefetch so that the taxes of other companies are not computed (e.g. their
+            # `price_include`), which would read those companies.
+            product_taxes = template.sudo().taxes_id._filter_taxes_by_company().with_prefetch()
             taxes = fiscal_position_sudo.map_tax(product_taxes)
 
             base_price = None
@@ -780,15 +808,23 @@ class ProductTemplate(models.Model):
                     product_taxes=product_taxes,
                     taxes=taxes,
                     website=website,
+                    fiscal_position=fiscal_position_sudo,
                 ),
             }
-            pricelist_item_sudo = (
-                template.env["product.pricelist.item"].sudo().browse(pricelist_rule_id)
-            )
+
+            pricelist_item_sudo = PricelistItemSudo.browse(pricelist_rule_id)
             if pricelist_item_sudo._show_discount_on_shop():
-                pricelist_base_price = pricelist_item_sudo._compute_price_before_discount(
+                applied_price_rules_sudo = PricelistItemSudo.browse(pricelist_rule_ids)
+                base_rule = PricelistItemSudo
+                for rule_sudo in applied_price_rules_sudo[1:]:
+                    if not rule_sudo.is_plain_discount:
+                        base_rule = rule_sudo
+                        break
+
+                pricelist_base_price = base_rule._compute_price(
                     product=template, quantity=1.0, uom=template._get_main_uom(), currency=currency
                 )
+
                 if currency.compare_amounts(pricelist_base_price, pricelist_price) == 1:
                     base_price = pricelist_base_price
                     template_price_vals["base_price"] = template._apply_taxes_to_price(
@@ -797,6 +833,7 @@ class ProductTemplate(models.Model):
                         product_taxes=product_taxes,
                         taxes=taxes,
                         website=website,
+                        fiscal_position=fiscal_position_sudo,
                     )
 
             if not base_price and comparison_prices_enabled and template.compare_list_price:
@@ -919,6 +956,11 @@ class ProductTemplate(models.Model):
         price_context = product_or_template._get_product_price_context(combination)
         product_or_template = product_or_template.with_context(**price_context)
 
+        quantity = add_qty or 1.0
+        if self.env.context.get("website_sale_product_page") and product:
+            # Consider the lines the added quantity would be merged with
+            quantity += request.cart._get_mergeable_line_qty(product, uom, combination)
+
         combination_info = {
             "combination": combination,
             "product_id": product.id,
@@ -927,7 +969,7 @@ class ProductTemplate(models.Model):
             "is_combination_possible": self._is_combination_possible(combination=combination),
             **self.with_context(**price_context)._get_additional_combination_info(
                 product_or_template=product_or_template,
-                quantity=add_qty or 1.0,
+                quantity=quantity,
                 uom=uom,
                 website=website,
                 pricelist=pricelist if pricelist is not None else request.pricelist,
@@ -942,16 +984,6 @@ class ProductTemplate(models.Model):
                 product, combination_info
             )
             combination_info["currency_name"] = combination_info["currency"].name
-
-        if (
-            self.type == "combo"
-            and website.tax_display == "tax_included"
-            and not all(
-                tax.price_include
-                for tax in self.sudo().combo_ids.combo_item_ids.product_id.taxes_id
-            )
-        ):
-            combination_info["tax_disclaimer"] = self.env._("Taxes calculated at checkout.")
 
         return combination_info
 
@@ -977,9 +1009,9 @@ class ProductTemplate(models.Model):
             product=product_or_template, quantity=quantity, uom=uom, currency=currency
         )
 
-        pricelist_item = self.env["product.pricelist.item"].browse(pricelist_rule_id)
+        pricelist_item_sudo = self.env["product.pricelist.item"].sudo().browse(pricelist_rule_id)
         price_before_discount = self._get_price_before_discount(
-            pricelist_item, pricelist_price, product_or_template, quantity, uom, currency
+            pricelist_item_sudo, pricelist_price, product_or_template, quantity, uom, currency
         )
 
         has_discounted_price = currency.compare_amounts(price_before_discount, pricelist_price) == 1
@@ -988,9 +1020,8 @@ class ProductTemplate(models.Model):
             "price": pricelist_price,
             "raw_pricelist_price": pricelist_price,
             "has_discounted_price": has_discounted_price,
-            "discount_start_date": pricelist_item.date_start,
-            "discount_end_date": pricelist_item.date_end,
-            "show_extra_price": pricelist_item.compute_price != "fixed",
+            "discount_start_date": pricelist_item_sudo.date_start,
+            "discount_end_date": pricelist_item_sudo.date_end,
         }
 
         if (
@@ -1009,7 +1040,7 @@ class ProductTemplate(models.Model):
         # Apply taxes
         product_taxes = product_or_template.sudo().taxes_id._filter_taxes_by_company()
         taxes = self.env["account.tax"]
-        if product_taxes:
+        if product_taxes or product_or_template.type == "combo":
             taxes = fiscal_position.map_tax(product_taxes)
             # We do not apply taxes on the compare_list_price value because it's meant to be
             # a strict value displayed as is.
@@ -1020,6 +1051,7 @@ class ProductTemplate(models.Model):
                     product_taxes=product_taxes,
                     taxes=taxes,
                     website=website,
+                    fiscal_position=fiscal_position,
                 )
         is_zero_price = currency.is_zero(combination_info["price"])
         prevent_sale = website._prevent_product_sale(product_or_template, is_zero_price)
@@ -1043,8 +1075,12 @@ class ProductTemplate(models.Model):
 
         if combination_info["hide_price"]:
             # If the price should be hidden, we don't want to send any price information regarding
-            # the product
-            combination_info["compare_list_price"] = 0
+            # the product, including the price before discount
+            combination_info.update({
+                "compare_list_price": 0,
+                "has_discounted_price": False,
+                "list_price": combination_info["price"],
+            })
 
         if product_or_template._has_multiple_uoms():
             # for packaging pricings
@@ -1053,6 +1089,14 @@ class ProductTemplate(models.Model):
                 uom_price = pricelist._get_product_price(  # unit price in packaging UOM
                     product=product_or_template, quantity=quantity, uom=product_uom
                 )
+                if product_taxes:
+                    uom_price = product_or_template._apply_taxes_to_price(
+                        uom_price,
+                        currency,
+                        product_taxes=product_taxes,
+                        taxes=taxes,
+                        website=website,
+                    )
                 base_uom_price = product_uom._compute_price(  # convert packaging prices to base UOM
                     price=uom_price, to_unit=product_or_template.uom_id
                 )
@@ -1066,13 +1110,7 @@ class ProductTemplate(models.Model):
             product_sudo = product_or_template.sudo()
             minimum_quantity = request.cart._get_remaining_minimum_qty(product_sudo, uom=uom)
             if minimum_quantity > 1:
-                combination_info.update({
-                    "minimum_qty": minimum_quantity,
-                    "minimum_qty_reached_message": self.env._(
-                        "The minimum quantity to purchase this product is %(min_qty)s.",
-                        min_qty=minimum_quantity,
-                    ),
-                })
+                combination_info["minimum_qty"] = minimum_quantity
 
         if product_or_template.type == "combo":
             # The max quantity of a combo product is the max quantity of its combo with the lowest
@@ -1196,6 +1234,30 @@ class ProductTemplate(models.Model):
 
         return attr_images
 
+    def _apply_taxes_of_cheapest_combo_choices(
+        self, price, currency, *, product_or_template=None, fiscal_position=None
+    ):
+        combos = product_or_template.sudo().combo_ids
+        combo_prices = self.env["product.template"]._get_combo_choice_prices(
+            product_or_template, price, currency, self.env.company, fields.Date.context_today(self)
+        )
+        combo_item_prices = {
+            # Leave out the combo item's extra price to simplify the heuristic.
+            combo_item: combo_item.product_id._apply_taxes_to_price(
+                combo_prices[combo_item.combo_id], currency, fiscal_position=fiscal_position
+            )
+            for combo_item in combos.combo_item_ids
+        }
+        # Heuristic: pick the cheapest combo item for each combo choice.
+        cheapest_combo_items = [
+            min(combo.combo_item_ids, key=lambda combo_item: combo_item_prices[combo_item])
+            for combo in combos
+            if combo.combo_item_ids
+        ]
+        return sum(
+            combo_item_prices[combo_item] for combo_item in cheapest_combo_items if combo_item
+        )
+
     def _apply_taxes_to_price(
         self,
         price,
@@ -1206,8 +1268,24 @@ class ProductTemplate(models.Model):
         taxes=None,
         tax_display=None,
         website=None,
+        fiscal_position=None,
     ):
         product = product or self.env["product.product"]
+        if not tax_display:
+            show_tax = (website or self.env.website).tax_display
+            tax_display = "total_excluded" if show_tax == "tax_excluded" else "total_included"
+        if fiscal_position is None:
+            fiscal_position = (
+                request.fiscal_position if request else self.env["account.fiscal.position"]
+            )
+
+        if self.type == "combo" and tax_display == "total_included":
+            return self._apply_taxes_of_cheapest_combo_choices(
+                price,
+                currency,
+                product_or_template=product or self,
+                fiscal_position=fiscal_position,
+            )
 
         if product_taxes is None:
             product_taxes = self.sudo().taxes_id._filter_taxes_by_company()
@@ -1217,22 +1295,27 @@ class ProductTemplate(models.Model):
             return price
 
         if taxes is None:
-            taxes = request.fiscal_position.map_tax(product_taxes)
+            taxes = fiscal_position.map_tax(product_taxes)
 
-        price = product._get_tax_included_unit_price_from_price(
+        # Convert the display mode into the document tax mode expected below
+        website_tax_mode = "tax_excluded" if tax_display == "total_excluded" else "tax_included"
+
+        # Changes Fiscal Position when necessary
+        price_after_fp = product._get_tax_included_unit_price_from_price(
             price, product_taxes, product_taxes_after_fp=taxes
         )
-
-        # The list_price is always the price of one.
-        tax_details = taxes.compute_all(
-            price, currency, 1, product or self, self.env.user.partner_id
+        # Adapts the price to the needed tax mode
+        tax_included_price = product._adapt_price_unit_to_document_tax_mode(
+            product_price_unit=price_after_fp,
+            product_taxes=taxes,
+            product_uom=product.uom_id,
+            document_tax_mode=website_tax_mode,
         )
 
-        if not tax_display:
-            show_tax = (website or self.env.website).tax_display
-            tax_display = "total_excluded" if show_tax == "tax_excluded" else "total_included"
-
-        return tax_details[tax_display]
+        return float_round(
+            tax_included_price,
+            precision_digits=self.env["decimal.precision"].precision_get("Product Price"),
+        )
 
     def create_product_variant(self, product_template_attribute_value_ids):
         """Create if necessary and possible and return the id of the product
@@ -1401,7 +1484,28 @@ class ProductTemplate(models.Model):
         If the template has no images, the template itself is returned.
         """
         self.ensure_one()
-        return self.product_template_image_ids.sorted("sequence") or self
+        return (
+            self.product_template_image_ids.sorted("sequence").filtered(
+                lambda image: not image.has_attribute_value
+            )
+            or self
+        )
+
+    def _get_shop_images(self):
+        """Return the primary and secondary images to display on the shop page.
+
+        If the template has no primary or secondary images, fall back on the first 2 product images.
+        """
+        self.ensure_one()
+        all_images = self.product_template_image_ids.sorted("sequence")
+        Image = self.env["product.image"]
+        primary_image = next((i for i in all_images if i.type == "primary"), Image) or next(
+            (i for i in all_images if not i.type), Image
+        )
+        secondary_image = next((i for i in all_images if i.type == "secondary"), Image) or next(
+            (i for i in all_images - primary_image), Image
+        )
+        return (primary_image + secondary_image) or self
 
     def _get_product_page_documents(self, variant=None):
         self.ensure_one()
@@ -1418,12 +1522,7 @@ class ProductTemplate(models.Model):
 
     @api.model
     def _get_website_sale_search_fields(self, search_in_description=True):
-        search_fields = [
-            "name",
-            "variants_default_code",
-            "barcode",
-            "product_variant_ids.barcode",
-        ]
+        search_fields = ["name", "variants_default_code", "barcode", "product_variant_ids.barcode"]
         if search_in_description:
             search_fields.append("description_ecommerce")
         search_fields.extend((
@@ -1642,20 +1741,23 @@ class ProductTemplate(models.Model):
             return request.pricelist.with_context(self.env.context)
         return pricelist
 
-    def _website_show_quick_add(self, product=None):
+    def _website_show_quick_add(self, product=None, price=None):
+        """Return whether the "Add to cart" button can be shown for the product.
+
+        :param product.product product: The variant to check instead of the template, if any.
+        :param float price: The displayed price, in the website currency, if already computed. It
+            avoids computing the price again to check whether the product has a zero price.
+        :rtype: bool
+        """
         self.ensure_one()
         website = self.env.website
         product_or_template = product or self
+        is_zero_price = None if price is None else website.currency_id.is_zero(price)
         return (
             product_or_template._is_purchasable()
             and product_or_template._is_published()
             and bool(product_or_template._get_available_uoms())
-            and (
-                not website.prevent_sale
-                or not website._prevent_product_sale(
-                    product_or_template, not product_or_template._get_contextual_price()
-                )
-            )
+            and not website._prevent_product_sale(product_or_template, is_zero_price)
             and not product_or_template._is_sold_out()
         )
 
@@ -1714,12 +1816,13 @@ class ProductTemplate(models.Model):
             prices = request.pricelist._get_products_price(
                 variants, quantity=1, currency=website.currency_id
             )
+            product_url = self._get_localized_absolute_url()
             vals = {
                 "@type": "ProductGroup",
-                "@id": f"{base_url}{self.website_url}/#productgroup",
+                "@id": f"{product_url}/#productgroup",
                 "name": self.name,
                 "image": f"{base_url}{website.image_url(self, 'image_1920')}",
-                "url": f"{base_url}{self.website_url}",
+                "url": product_url,
                 "hasVariant": [
                     variant._prepare_jsonld_vals(precomputed_price=prices.get(variant.id))
                     for variant in variants
@@ -1809,12 +1912,8 @@ class ProductTemplate(models.Model):
                     ("assign", "!=", "manual")
                 ])
 
-            if auto_assign_ribbons:
-                variant = variant or self._get_variant_for_combination(
-                    self._get_first_available_combination()
-                )
             for rb in auto_assign_ribbons:
-                if rb._is_applicable_for(variant, price_vals):
+                if rb._is_applicable_for(variant or self, price_vals):
                     return rb
 
         return ribbon
@@ -1929,7 +2028,11 @@ class ProductTemplate(models.Model):
     def _get_first_available_combination(self, necessary_values=None):
         """Override of `product` to return the first combination that has stock."""
         res = super()._get_first_available_combination(necessary_values)
-        if not self.env.context.get("website_id"):
+        if (
+            not self.is_storable
+            or self.allow_out_of_stock_order
+            or not self.env.context.get("website_id")
+        ):
             return res
 
         for combination in self._get_possible_combinations(necessary_values):
@@ -1975,7 +2078,7 @@ class ProductTemplate(models.Model):
         :return: A dict containing additional data about the specified product.
         """
         data = super()._get_additional_configurator_data(
-            product_or_template, date, currency, pricelist, **kwargs
+            product_or_template, date, currency, pricelist, uom=uom, **kwargs
         )
 
         if (website := self.env.website) and product_or_template.is_product_variant:
@@ -1989,37 +2092,52 @@ class ProductTemplate(models.Model):
         return data
 
     def _mail_get_operation_for_mail_message_operation(self, message_operation):
-        if (
-            message_operation == "create"
-            and not self.env.user._is_internal()
-        ):
-            website = self.env.website or self.env['website'].browse(self.env.context.get('host_id'))
-            if not website.with_context(website_id=website.id).is_view_active('website_sale.product_comment'):
-                return [(Domain.TRUE, 'write')]
+        if message_operation == "create" and not self.env.user._is_internal():
+            website = self.env.website or self.env["website"].browse(
+                self.env.context.get("host_id")
+            )
+            if (
+                self.env.user._is_public()
+                or not website.with_context(website_id=website.id).is_view_active(
+                    "website_sale.product_comment"
+                )
+            ):
+                return [(Domain.TRUE, "write")]
         return super()._mail_get_operation_for_mail_message_operation(message_operation)
 
     @api.model
     def _create_extra_variant_images(self):
+        """Duplicate all template and variant main images as extra images.
+
+        The main images are stored as image fields (`image_1920` for templates and
+        `image_variant_1920` for variants), and the extra images are stored as `product.image`
+        records.
+
+        This method should only be called once, when the module is installed, to migrate existing
+        main images to extra images.
+        """
+        templates = self.env["product.template"].search([("image_1920", "!=", False)])
+        if not templates:
+            return
+
+        variants = templates.product_variant_ids
+        # Prefetch everything the loop below needs in as few batched queries as possible, instead
+        # of letting each field access lazily trigger its own.
+        templates.fetch(["display_name", "image_1920"])
+        variants.fetch([
+            "display_name",
+            "image_variant_1920",
+            "product_template_attribute_value_ids",
+        ])
+
         image_vals = []
-        for template in self.env["product.template"].search([("image_1920", "!=", False)]):
-            template_image = template.image_1920
-            first_extra_image = template.product_template_image_ids.sorted("sequence")[:1]
-            add_template_main_image = template_image.content != first_extra_image.image_1920.content
+        for template in templates:
             template_main_image_ptavs = self.env["product.template.attribute.value"]
 
             for product in template.product_variant_ids:
                 variant_image = product.image_variant_1920
-                first_extra_image_product = product.variant_image_ids.sorted("sequence")[:1]
-                if (
-                    add_template_main_image
-                    and not variant_image
-                    and template_image.content == product.image_1920.content
-                ):
+                if not variant_image:
                     template_main_image_ptavs |= product.product_template_attribute_value_ids
-                if (
-                    not variant_image
-                    or variant_image.content == first_extra_image_product.image_1920.content
-                ):
                     continue
 
                 image_vals.append({
@@ -2029,20 +2147,20 @@ class ProductTemplate(models.Model):
                         Command.set(product.product_template_attribute_value_ids.ids)
                     ],
                     "image_1920": variant_image,
-                    "sequence": first_extra_image_product.sequence - 1,
+                    "sequence": 11,
                 })
 
-            if add_template_main_image:
-                image_vals = [
-                    {
-                        "name": template.display_name,
-                        "product_tmpl_id": template.id,
-                        "attribute_value_ids": [Command.set(template_main_image_ptavs.ids)]
-                        if template_main_image_ptavs and len(template.product_variant_ids) > 1
-                        else False,
-                        "image_1920": template_image,
-                        "sequence": first_extra_image.sequence - 1,
-                    }
-                ] + image_vals  # Make sure the template image is created before the variant images.
+            image_vals.append({
+                "name": template.display_name,
+                "product_tmpl_id": template.id,
+                "attribute_value_ids": [Command.set(template_main_image_ptavs.ids)]
+                if template_main_image_ptavs and len(template.product_variant_ids) > 1
+                else False,
+                "image_1920": template.image_1920,
+                # Insert the template's main image before the variants' main images.
+                "sequence": 10,
+            })
 
+        # TODO(loti): this can be prohibitively slow or cause memory issues if there are many images
+        # to create. Investigate alternatives.
         self.env["product.image"].with_context(skip_update_main_image=True).create(image_vals)

@@ -30,7 +30,7 @@ class SaleOrderTemplate(models.Model):
 
     mail_template_id = fields.Many2one(
         comodel_name="mail.template",
-        string="Confirmation Mail",
+        string="Confirmation Email",
         domain=[("model", "=", "sale.order")],
         help="This e-mail template will be sent on confirmation. Leave empty to send nothing.",
     )
@@ -74,9 +74,10 @@ class SaleOrderTemplate(models.Model):
     share_template = fields.Boolean(string="Share", default=True)
     team_ids = fields.Many2many(string="Sales Team", comodel_name="crm.team")
     user_has_access = fields.Boolean(
-        string="Can User access",
+        string="Can User Access",
         compute="_compute_user_has_access",
         search="_search_user_has_access",
+        compute_sudo=True,
     )
     has_productless_lines = fields.Boolean(compute="_compute_has_productless_lines")
 
@@ -102,33 +103,22 @@ class SaleOrderTemplate(models.Model):
     @api.depends_context("uid")
     @api.depends("team_ids", "share_template", "team_ids.member_ids", "team_ids.user_id")
     def _compute_user_has_access(self):
-        for template in self:
-            template.user_has_access = (
-                template.share_template
-                and (
-                    not template.team_ids
-                    or self.env.user in template.team_ids.member_ids
-                    or self.env.user in template.team_ids.user_id
-                )
-            ) or template.create_uid == self.env.user
+        accessible = self.filtered_domain(self._search_user_has_access('in', {True}))
+        accessible.user_has_access = True
+        (self - accessible).user_has_access = False
 
     def _search_user_has_access(self, operator, value):
-        if operator not in {"=", "!="}:
+        if operator != 'in':
             return NotImplemented
 
-        if (operator == "=" and value) or (operator == "!=" and not value):
-            x2many_operator = "in"
-        else:
-            x2many_operator = "not in"
-
         return (
-            Domain("share_template", operator, value)
+            Domain("share_template", '!=', False)
             & (
-                Domain("team_ids", operator, not value)
-                | Domain("team_ids.member_ids", x2many_operator, self.env.user.ids)
-                | Domain("team_ids.user_id", x2many_operator, self.env.user.ids)
+                Domain("team_ids", '=', False)
+                | Domain("team_ids.member_ids", 'in', self.env.user.ids)
+                | Domain("team_ids.user_id", 'in', self.env.user.ids)
             )
-        ) | Domain("create_uid", x2many_operator, self.env.user.ids)
+        ) | Domain("create_uid", 'in', self.env.user.ids)
 
     @api.depends("sale_order_template_line_ids")
     def _compute_has_productless_lines(self):
@@ -293,12 +283,13 @@ class SaleOrderTemplate(models.Model):
             }),
             Command.create({
                 "product_id": self.env.ref("product.product_product_4c").id,
-                "product_uom_qty": 25,
+                "product_uom_qty": 24,
             }),
-            Command.create({"product_id": acoustic_bloc_screen_product.id, "product_uom_qty": 25}),
+            Command.create({"product_id": acoustic_bloc_screen_product.id, "product_uom_qty": 24}),
             Command.create({
                 "product_id": self.env.ref("product.product_delivery_01").id,
-                "product_uom_qty": 25,
+                "product_uom_qty": 4,
+                "product_uom_id": self.env.ref("uom.product_uom_pack_6").id,
             }),
             Command.create({
                 "name": self.env._("Options"),
@@ -333,23 +324,6 @@ class SaleOrderTemplate(models.Model):
         ]
 
     # === PUBLIC ===#
-
-    @api.model
-    def get_section_templates(self, company_id):
-        """Return section templates created by the current user for the given company and its
-        accessible branches.
-
-        :param int company_id: ID of the company to fetch templates for
-        :return: Section templates
-        :rtype: list[dict]
-        """
-        company = self.env["res.company"].browse(company_id)
-        domain = (
-            Domain("template_type", "=", "section")
-            & Domain("user_has_access", "=", True)
-            & self._check_company_domain(company)
-        )
-        return self.search_read(domain, fields=["id", "name", "create_uid"], load="")
 
     def prepare_section_template_order_lines(
         self, order_changes, fiscal_position_id, company_id, currency_id, fields_spec
@@ -403,11 +377,6 @@ class SaleOrderTemplate(models.Model):
     def _get_catalog_currency(self):
         self.ensure_one()
         return self.currency_id or self.company_id.currency_id or self.env.company.currency_id
-
-    def _get_product_catalog_domain(self):
-        return super()._get_product_catalog_domain() & Domain(
-            self.env["sale.order.template.line"]._product_id_domain()
-        )
 
     def _show_prices(self) -> bool:
         return False

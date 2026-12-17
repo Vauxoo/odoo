@@ -5,6 +5,7 @@ import logging
 from odoo import api, fields, models
 from odoo.exceptions import UserError
 from odoo.fields import Domain
+from odoo.tools.business_data import NO_FLAG_COUNTRIES
 
 _logger = logging.getLogger(__name__)
 
@@ -19,13 +20,7 @@ FLAG_MAPPING = {
     "RE": "fr",
     "MF": "fr",
     "UM": "us",
-    "XI": "uk",
 }
-
-NO_FLAG_COUNTRIES = [
-    "AQ", #Antarctica
-    "SJ", #Svalbard + Jan Mayen : separate jurisdictions : no dedicated flag
-]
 
 EUROPEAN_ECONOMIC_AREA_COUNTRY_CODES = {
     # EU Member States
@@ -72,7 +67,7 @@ class ResCountry(models.CachedModel):
              "\n%(state_code)s: the code of the state"
              "\n%(country_name)s: the name of the country"
              "\n%(country_code)s: the code of the country",
-        default='%(street)s\n%(street2)s\n%(city)s %(state_code)s %(zip)s\n%(country_name)s')
+        default='%(street)s\n%(street2)s\n%(zip)s %(city)s\n%(country_name)s')
     address_view_id = fields.Many2one(
         comodel_name='ir.ui.view', string="Input View",
         domain=[('model', '=', 'res.partner'), ('type', '=', 'form')],
@@ -90,11 +85,6 @@ class ResCountry(models.CachedModel):
                          'res_country_id', 'res_country_group_id', string='Country Groups')
     country_group_codes = fields.Json(compute="_compute_country_group_codes")
     state_ids = fields.One2many('res.country.state', 'country_id', string='States')
-    name_position = fields.Selection([
-            ('before', 'Before Address'),
-            ('after', 'After Address'),
-        ], string="Customer Name Position", default="before",
-        help="Determines where the customer/company name should be placed, i.e. after or before the address.")
     vat_label = fields.Char(string='Vat Label', translate=True, prefetch=True, help="Use this field if you want to change vat label.")
 
     state_required = fields.Boolean(default=False)

@@ -47,7 +47,7 @@ class HrLeave(models.Model):
                 leave_date = leave.date_from.astimezone(employee_timezone).date()
                 if leave.work_entry_type_request_unit == 'hour':
                     hours = leave.request_hour_to - leave.request_hour_from
-                elif leave.work_entry_type_request_unit == 'half_day' and leave.request_date_from_period == leave.request_date_to_period:
+                elif leave._is_half_day():
                     hours = leave_version_sudo.resource_calendar_id.hours_per_day / 2
                 else:  # Single-day leave
                     hours = leave_version_sudo.resource_calendar_id.hours_per_day
@@ -119,6 +119,15 @@ class HrLeave(models.Model):
 
     def _action_user_cancel(self, reason=None):
         res = super()._action_user_cancel(reason)
+        timesheets = self.sudo().timesheet_ids
+        timesheets.write({'holiday_id': False})
+        timesheets.unlink()
+        self._check_missing_global_leave_timesheets()
+        return res
+
+    def _move_validate_leave_to_confirm(self):
+        """ Remove the timesheets of the leaves sent back to approval, they are regenerated on validation """
+        res = super()._move_validate_leave_to_confirm()
         timesheets = self.sudo().timesheet_ids
         timesheets.write({'holiday_id': False})
         timesheets.unlink()

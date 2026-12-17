@@ -79,10 +79,8 @@ class TestMessagePostCommon(MailCommon, TestRecipients):
         })
         cls.user_admin.write({'notification_type': 'email'})
 
-    def setUp(self):
-        super().setUp()
         # patch registry to simulate a ready environment; see ``_message_auto_subscribe_notify``
-        self.patch(self.env.registry, 'ready', True)
+        cls.classPatch(cls.env.registry, 'ready', True)
 
 
 @tagged('mail_post', 'mail_notify')
@@ -639,6 +637,36 @@ class TestMessageNotify(TestMessagePostCommon):
                 ],
                 'subtype': 'mail.mt_note',
             }],
+        )
+
+    @users('employee')
+    @mute_logger('odoo.addons.mail.models.mail_mail')
+    def test_notify_thread_references(self):
+        """ Notifying on ``mail.thread`` has no document: other messages
+        without document must not be used as ancestors in references. """
+        with self.mock_mail_gateway():
+            # unrelated previous message
+            previous = self.env['mail.thread'].message_notify(
+                body=Markup('<p>Unrelated notification</p>'),
+                partner_ids=self.partner_1.ids,
+                subject='Unrelated',
+            )
+            new_notification = self.env['mail.thread'].message_notify(
+                body=Markup('<p>You have received a notification</p>'),
+                partner_ids=self.partner_1.ids,
+                subject='Related to nothing',
+            )
+        self.assertFalse(previous.model)
+        self.assertFalse(new_notification.model)
+        self.assertNotEqual(previous.message_id, new_notification.message_id)
+        self.assertMailMail(
+            self.partner_1,
+            'sent',
+            author=self.partner_employee,
+            mail_message=new_notification,
+            fields_values={
+                'references': new_notification.message_id,
+            },
         )
 
 

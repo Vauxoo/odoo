@@ -80,7 +80,7 @@ test("full slots remain available in POS", async () => {
     store.selectPreset(preset);
     await contains(".o_dialog .btn:contains('Tomorrow')").click();
 
-    const fullSlots = queryAll(".preset-slot-button.o_colorlist_item_numpad_color_1");
+    const fullSlots = queryAll(".preset-slot-button.o_colorlist_numpad.o_colorlist_color_1");
     const fullSlot = preset.availabilities["2019-03-12"].find(
         (s) => s.time === "2019-03-12 12:00:00"
     );
@@ -206,6 +206,31 @@ test("drag and drop reorders products", async () => {
     expect(products.get(6).pos_sequence).toBe(21);
 });
 
+test("price numpad button follows the restrict price control setting", async () => {
+    const { store, productScreen } = await mountProductScreen();
+    let loggedCashierId = 2; // Administrator
+    patchWithCleanup(store.accessRight, {
+        get loggedCashier() {
+            return this.data.models["res.users"].get(loggedCashierId);
+        },
+    });
+    const isPriceDisabled = () =>
+        Boolean(
+            productScreen.getNumpadButtons().find((button) => button.value === "price").disabled
+        );
+
+    store.config.restrict_price_control = false;
+    expect(isPriceDisabled()).toBe(false);
+    store.config.restrict_price_control = true;
+    expect(isPriceDisabled()).toBe(false);
+
+    loggedCashierId = 3; // User1
+    store.config.restrict_price_control = false;
+    expect(isPriceDisabled()).toBe(false);
+    store.config.restrict_price_control = true;
+    expect(isPriceDisabled()).toBe(true);
+});
+
 test("multiplePrinter using mock records", async () => {
     const store = await setupPosEnv();
     const printer = store.ticketPrinter;
@@ -216,6 +241,20 @@ test("multiplePrinter using mock records", async () => {
     localStorage.setItem(printer.printerStorageKey, "4");
     const defaultPrinter2 = await printer.selectPrinter();
     expect(defaultPrinter2.id).toBe(4);
+});
+
+test("fastValidate does not validate an empty order", async () => {
+    const store = await setupPosEnv();
+    store.addNewOrder();
+    const order = store.getOrder();
+    const productScreen = await mountWithCleanup(ProductScreen, {
+        props: { orderUuid: order.uuid },
+    });
+
+    await productScreen.fastValidate(order.config.fast_payment_method_ids[0]);
+
+    expect(order.state).toBe("draft");
+    expect(order.payment_ids.length).toBe(0);
 });
 
 test("addProductToOrder presets the variant matched by default_code search", async () => {

@@ -1,5 +1,5 @@
 import { expect, test } from "@odoo/hoot";
-import { animationFrame, waitFor, queryAll } from "@odoo/hoot-dom";
+import { animationFrame, waitFor, queryAll, queryOne } from "@odoo/hoot-dom";
 import { advanceTime } from "@odoo/hoot-mock";
 import { contains } from "@web/../tests/web_test_helpers";
 import {
@@ -85,7 +85,7 @@ test("test_combo_variant_mix: combo with variant and no_variant attributes", asy
         name: "Test Combo",
         combo_item_ids: [comboItemSmall, comboItemLarge],
         base_price: 20,
-        qty_free: 1,
+        included_qty: 1,
         qty_max: 1,
         is_upsell: false,
         sequence: 1,
@@ -167,7 +167,7 @@ test("test_convert_orderlines_to_combo: convert orderlines to combo and break", 
     expect(order.lines).toHaveLength(3);
     expect(order.priceIncl).toBe(61);
 
-    await Utils.ensurePane("left");
+    await Utils.ensurePane("cart");
     await waitFor(".combo-proposition");
     await contains(".combo-proposition button.btn").click();
     await animationFrame();
@@ -233,7 +233,7 @@ test("test_convert_orderlines_to_combo: convert orderlines to combo and break", 
         name: "S Third",
         combo_item_ids: [sci3],
         base_price: 10,
-        qty_free: 1,
+        included_qty: 1,
         qty_max: 1,
         is_upsell: false,
         sequence: 3,
@@ -251,7 +251,7 @@ test("test_convert_orderlines_to_combo: convert orderlines to combo and break", 
     await Utils.pickColor("Blue");
     await Utils.confirmConfigurator();
 
-    await Utils.ensurePane("left");
+    await Utils.ensurePane("cart");
     await waitFor(".combo-proposition");
     await contains(".combo-proposition button.btn").click();
     await animationFrame();
@@ -327,7 +327,7 @@ test("test_convert_orderlines_to_combo_with_upsell: combo suggestion shows price
     order = store.getOrder();
     expect(order.lines).toHaveLength(6);
 
-    await Utils.ensurePane("left");
+    await Utils.ensurePane("cart");
     await waitFor(".combo-proposition");
     await contains(".combo-proposition button.btn").click();
     await animationFrame();
@@ -840,7 +840,7 @@ test("test_convert_orderlines_to_combo_with_same_product: same product with diff
         name: "Desk Accessories Combo",
         combo_item_ids: [comboItem],
         base_price: 10,
-        qty_free: 1,
+        included_qty: 1,
         qty_max: 2,
         is_upsell: false,
         sequence: 3,
@@ -863,7 +863,7 @@ test("test_convert_orderlines_to_combo_with_same_product: same product with diff
     await Utils.clickDisplayedProduct("Combo Product 4");
     await Utils.clickDisplayedProduct("Combo Product 6");
 
-    await Utils.ensurePane("left");
+    await Utils.ensurePane("cart");
     await waitFor(".combo-proposition");
     await contains(".combo-proposition button.btn").click();
     await animationFrame();
@@ -878,4 +878,39 @@ test("test_convert_orderlines_to_combo_with_same_product: same product with diff
     expect(Utils.hasOrderline({ productName: "Combo Product 4", quantity: "1" })).toBe(true);
     expect(Utils.hasOrderline({ productName: "Combo Product 6", quantity: "1" })).toBe(true);
     expect(queryAll(".orderline")).toHaveLength(5);
+});
+
+test("ProductComboPriceButtonDisabled: price numpad button is disabled for combo lines", async () => {
+    const store = await setupAndMountPosApp({ use_pricelist: false });
+
+    createComboSetup(store, {
+        id: 8400,
+        name: "Office Combo",
+        price: 30,
+        combos: [
+            {
+                name: "Combo 1",
+                items: [{ name: "Combo Product 2", price: 11 }],
+                basePrice: 10,
+                qtyFree: 1,
+                qtyMax: 1,
+            },
+        ],
+    });
+    await animationFrame();
+
+    const order = store.getOrder();
+
+    await Utils.clickDisplayedProduct("TEST");
+    await Utils.ensurePane("cart");
+    expect(order.getSelectedOrderline().isPartOfCombo()).toBe(false);
+    expect(queryOne('.numpad button:contains("Price")').disabled).toBe(false);
+
+    await Utils.clickDisplayedProduct("Office Combo");
+    expect(order.getSelectedOrderline().isPartOfCombo()).toBe(true);
+    expect(queryOne('.numpad button:contains("Price")').disabled).toBe(true);
+
+    await Utils.clickOrderline("Combo Product 2");
+    expect(order.getSelectedOrderline().isPartOfCombo()).toBe(true);
+    expect(queryOne('.numpad button:contains("Price")').disabled).toBe(true);
 });

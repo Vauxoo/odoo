@@ -9,7 +9,7 @@ class AccountMoveSendBatchWizard(models.TransientModel):
     _inherit = ['account.move.send']
     _description = "Send Invoice Batch Wizard"
 
-    move_ids = fields.Many2many(comodel_name='account.move', required=True)
+    move_ids = fields.Many2many(comodel_name='account.move', ui_required=True)
     summary_data = fields.Json(compute='_compute_summary_data')
     alerts = fields.Json(compute='_compute_alerts')
 
@@ -39,6 +39,7 @@ class AccountMoveSendBatchWizard(models.TransientModel):
         for wizard in self:
             moves = wizard.move_ids._origin
             summary_data = defaultdict(lambda: {'count': 0, 'label': '', 'moves': []})
+            moves_without_email = []
 
             if not moves:
                 wizard.summary_data = summary_data
@@ -51,7 +52,8 @@ class AccountMoveSendBatchWizard(models.TransientModel):
                     'partner_name': move.partner_id.name or _("No Partner"),
                 }
 
-                for edi in self._get_default_extra_edis(move):
+                extra_edis_for_move = self._get_default_extra_edis(move)
+                for edi in extra_edis_for_move:
                     summary_data[edi]['count'] += 1
                     summary_data[edi]['moves'].append(move_info)
                     if not summary_data[edi]['label']:
@@ -60,19 +62,29 @@ class AccountMoveSendBatchWizard(models.TransientModel):
                 sending_methods_for_move = self._get_default_sending_methods(move)
                 lightweight_settings = {
                     'sending_methods': sending_methods_for_move,
-                    'extra_edis': self._get_default_extra_edis(move),
+                    'extra_edis': extra_edis_for_move,
                     'invoice_edi_format': self._get_default_invoice_edi_format(move, sending_methods=sending_methods_for_move),
                 }
                 if 'email' in sending_methods_for_move:
                     lightweight_settings['mail_partner_ids'] = move.partner_id.ids if move.partner_id.email else []
 
-                for sending_method in sending_methods_for_move:
-                    if self._is_applicable_to_move(sending_method, move, **lightweight_settings):
-                        summary_data[sending_method]['count'] += 1
-                        summary_data[sending_method]['moves'].append(move_info)
-                        if not summary_data[sending_method]['label']:
-                            summary_data[sending_method]['label'] = sending_methods[sending_method]
+                applicable_methods = self._get_applicable_sending_methods(move, lightweight_settings)
+                for sending_method in applicable_methods:
+                    summary_data[sending_method]['count'] += 1
+                    summary_data[sending_method]['moves'].append(move_info)
+                    if not summary_data[sending_method]['label']:
+                        summary_data[sending_method]['label'] = sending_methods[sending_method]
+                if not applicable_methods and 'email' in sending_methods_for_move:
+                    # The move would be sent by email only, but its partner has none
+                    moves_without_email.append(move_info)
 
+            if moves_without_email:
+                summary_data['email_missing'] = {
+                    'count': len(moves_without_email),
+                    'label': _("without email address"),
+                    'moves': moves_without_email,
+                    'is_error': True,
+                }
             wizard.summary_data = summary_data
 
     @api.depends('summary_data')

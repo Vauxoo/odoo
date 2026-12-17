@@ -50,7 +50,7 @@ class MailTemplate(models.Model):
     email_from = fields.Char('Send From',
                              help="Sender address (placeholders may be used here). If not set, the default "
                                   "value will be the author's email alias if configured, or email address.")
-    user_id = fields.Many2one('res.users', string='Owner', domain="[('share', '=', False)]")
+    user_id = fields.Many2one('res.users', string='Owner', ui_domain="[('share', '=', False)]")
     # recipients
     use_default_to = fields.Boolean(
         'Default Recipients',
@@ -81,7 +81,7 @@ class MailTemplate(models.Model):
         column1='mail_template_id',
         column2='ir_actions_report_id',
         string='Dynamic Reports',
-        domain="[('model', '=', model)]")
+        ui_domain="[('model', '=', model)]")
     email_layout_xmlid = fields.Char('Email Notification Layout', copy=False)
     email_layout_force_header = fields.Boolean('Force Header', default=False,
         help="If checked, the header will be always shown in the email body when this template is used with"
@@ -271,10 +271,6 @@ class MailTemplate(models.Model):
         self._fix_attachment_ownership()
         return True
 
-    def unlink(self):
-        self.unlink_action()
-        return super(MailTemplate, self).unlink()
-
     def copy(self, default=None):
         default = default or {}
         copy_attachments = 'attachment_ids' not in default
@@ -296,11 +292,9 @@ class MailTemplate(models.Model):
                     })
         return copies
 
+    @api.ondelete(at_uninstall=True)
     def unlink_action(self):
-        for template in self:
-            if template.ref_ir_act_window:
-                template.ref_ir_act_window.unlink()
-        return True
+        self.ref_ir_act_window.unlink()
 
     def create_action(self):
         ActWindow = self.env['ir.actions.act_window']

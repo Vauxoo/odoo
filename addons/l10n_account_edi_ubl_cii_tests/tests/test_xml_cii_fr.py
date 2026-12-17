@@ -21,6 +21,8 @@ class TestCIIFR(TestUBLCommon):
             'zip': "75000",
             'city': "Paris",
             'vat': 'FR05677404089',
+            'routing_scheme': '9957',
+            'routing_endpoint': 'FR05677404089',
             'country_id': cls.env.ref('base.fr').id,
             'bank_ids': [(0, 0, {'account_number': 'FR15001559627230', 'allow_out_payment': True})],
             'phone': '+1 (650) 555-0111',
@@ -35,6 +37,8 @@ class TestCIIFR(TestUBLCommon):
             'zip': "52330",
             'city': "Colombey-les-Deux-Églises",
             'vat': 'FR35562153452',
+            'routing_scheme': '9957',
+            'routing_endpoint': 'FR35562153452',
             'country_id': cls.env.ref('base.fr').id,
             'bank_ids': [(0, 0, {'account_number': 'FR90735788866632', 'allow_out_payment': True})],
             'ref': 'ref_partner_2',
@@ -126,6 +130,18 @@ class TestCIIFR(TestUBLCommon):
     # Test export - import
     ####################################################
 
+    def test_compute_siren_from_vat(self):
+        partner = self.env['res.partner'].create({
+            'name': 'French partner with only a VAT number',
+            'country_id': self.env.ref('base.fr').id,
+            'vat': 'FR23334175221',
+        })
+
+        self.assertRecordValues(partner, [{
+            'routing_scheme': '0225',
+            'routing_endpoint': '334175221',
+        }])
+
     def test_export_pdf(self):
         acc_bank = self.env['res.partner.bank'].create({
             'account_number': 'FR15001559627231',
@@ -148,9 +164,8 @@ class TestCIIFR(TestUBLCommon):
             }],
         )
 
-        pdf_attachment = invoice.ubl_cii_xml_id
         facturx_filename = self.env['account.edi.xml.cii']._export_invoice_filename(invoice)
-        self.assertEqual(pdf_attachment['name'], facturx_filename)
+        self.assertEqual(invoice.ubl_cii_xml_file.filename, facturx_filename)
 
     def test_export_import_invoice(self):
         invoice = self._generate_move(
@@ -183,7 +198,7 @@ class TestCIIFR(TestUBLCommon):
             ],
         )
         attachment = self._assert_invoice_attachment(
-            invoice.ubl_cii_xml_id,
+            invoice.ubl_cii_xml_file,
             xpaths='''
                 <xpath expr="./*[local-name()='ExchangedDocument']/*[local-name()='ID']" position="replace">
                         <ram:ID xmlns:ram="urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100">___ignore___</ram:ID>
@@ -198,7 +213,7 @@ class TestCIIFR(TestUBLCommon):
             expected_file_path='from_odoo/facturx_out_invoice.xml',
         )
         facturx_filename = self.env['account.edi.xml.cii']._export_invoice_filename(invoice)
-        self.assertEqual(attachment.name, facturx_filename)
+        self.assertEqual(attachment.filename, facturx_filename)
         self._assert_imported_invoice_from_etree(invoice, attachment)
 
     def test_export_import_refund(self):
@@ -232,7 +247,7 @@ class TestCIIFR(TestUBLCommon):
             ],
         )
         attachment = self._assert_invoice_attachment(
-            refund.ubl_cii_xml_id,
+            refund.ubl_cii_xml_file,
             xpaths='''
                 <xpath expr="./*[local-name()='ExchangedDocument']/*[local-name()='ID']" position="replace">
                         <ram:ID xmlns:ram="urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100">___ignore___</ram:ID>
@@ -244,7 +259,7 @@ class TestCIIFR(TestUBLCommon):
             expected_file_path='from_odoo/facturx_out_refund.xml'
         )
         facturx_filename = self.env['account.edi.xml.cii']._export_invoice_filename(refund)
-        self.assertEqual(attachment.name, facturx_filename)
+        self.assertEqual(attachment.filename, facturx_filename)
         self._assert_imported_invoice_from_etree(refund, attachment)
 
     def test_export_tax_included(self):
@@ -286,7 +301,7 @@ class TestCIIFR(TestUBLCommon):
             ],
         )
         self._assert_invoice_attachment(
-            invoice.ubl_cii_xml_id,
+            invoice.ubl_cii_xml_file,
             xpaths='''
                 <xpath expr="./*[local-name()='ExchangedDocument']/*[local-name()='ID']" position="replace">
                         <ram:ID xmlns:ram="urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100">___ignore___</ram:ID>
@@ -306,7 +321,7 @@ class TestCIIFR(TestUBLCommon):
             invoice_line_ids=[{'product_id': self.product_a.id}],
         )
         facturx_filename = self.env['account.edi.xml.cii']._export_invoice_filename(invoice)
-        self._test_encoding_in_attachment(invoice.ubl_cii_xml_id, facturx_filename)
+        self._test_encoding_in_attachment(invoice.ubl_cii_xml_file, facturx_filename)
 
     def test_export_with_fixed_taxes_case1(self):
         # CASE 1: simple invoice with a recupel tax
@@ -324,7 +339,7 @@ class TestCIIFR(TestUBLCommon):
             ],
         )
         self.assertEqual(invoice.amount_total, 121)
-        self._assert_invoice_attachment(invoice.ubl_cii_xml_id, None, 'from_odoo/facturx_ecotaxes_case1.xml')
+        self._assert_invoice_attachment(invoice.ubl_cii_xml_file, None, 'from_odoo/facturx_ecotaxes_case1.xml')
 
     def test_export_with_fixed_taxes_case2(self):
         # CASE 2: Same but with several ecotaxes
@@ -342,7 +357,7 @@ class TestCIIFR(TestUBLCommon):
             ],
         )
         self.assertEqual(invoice.amount_total, 121)
-        self._assert_invoice_attachment(invoice.ubl_cii_xml_id, None, 'from_odoo/facturx_ecotaxes_case2.xml')
+        self._assert_invoice_attachment(invoice.ubl_cii_xml_file, None, 'from_odoo/facturx_ecotaxes_case2.xml')
 
     def test_export_with_fixed_taxes_case3(self):
         # CASE 3: same as Case 1 but taxes are Price Included
@@ -364,7 +379,7 @@ class TestCIIFR(TestUBLCommon):
             ],
         )
         self.assertEqual(invoice.amount_total, 121)
-        self._assert_invoice_attachment(invoice.ubl_cii_xml_id, None, 'from_odoo/facturx_ecotaxes_case3.xml')
+        self._assert_invoice_attachment(invoice.ubl_cii_xml_file, None, 'from_odoo/facturx_ecotaxes_case3.xml')
 
     ####################################################
     # Test import
@@ -377,7 +392,7 @@ class TestCIIFR(TestUBLCommon):
             move_type='out_invoice',
             invoice_line_ids=[{'product_id': self.product_a.id}],
         )
-        self._test_import_partner(invoice.ubl_cii_xml_id, self.partner_1, self.partner_2)
+        self._test_import_partner(invoice.ubl_cii_xml_file, self.partner_1, self.partner_2)
 
     def test_import_in_journal_facturx(self):
         invoice = self._generate_move(
@@ -386,7 +401,7 @@ class TestCIIFR(TestUBLCommon):
             move_type='out_invoice',
             invoice_line_ids=[{'product_id': self.product_a.id}],
         )
-        self._test_import_in_journal(invoice.ubl_cii_xml_id)
+        self._test_import_in_journal(invoice.ubl_cii_xml_file)
 
     def test_import_and_create_partner_facturx(self):
         """ Tests whether the partner is created at import if no match is found when decoding the EDI attachment
@@ -446,7 +461,7 @@ class TestCIIFR(TestUBLCommon):
             'invoice_lines': [
                 {'price_unit': 95.24, 'price_subtotal': 95.24, 'quantity': 1, 'discount': 0, 'tax_ids': self.tax_5_purchase.ids},
                 {'price_unit': 100, 'price_subtotal': 100, 'quantity': 1, 'discount': 0, 'tax_ids': self.tax_5_purchase.ids},
-                {'price_unit': 190.48, 'price_subtotal': 171.43, 'quantity': 1, 'discount': 10.001049979000411, 'tax_ids': self.tax_5_purchase.ids},
+                {'price_unit': 171.43 + 19.05, 'price_subtotal': 171.43, 'quantity': 1, 'discount': 10.001049979000426, 'tax_ids': self.tax_5_purchase.ids},
                 {'price_unit': 200, 'price_subtotal': 180, 'quantity': 1, 'discount': 10.0, 'tax_ids': self.tax_5_purchase.ids},
             ]
         }
@@ -455,7 +470,7 @@ class TestCIIFR(TestUBLCommon):
             filename='facturx_out_invoice_tax_incl.xml',
             # Discount of line 3: when exporting the invoice, we compute the price tax excluded = 200/1.05 ~= 190.48
             # then, when computing the discount amount: 190.48 * 0.1 ~= 19.05 => price net amount = 171.43
-            # Thus, at import: price_unit = 190.48, and discount = 100 * (1 - 171.43 / 190.48) = 10.001049979
+            # Thus, at import: price_unit = 171.43 + 19.05, and discount = 100 * (1 - 171.43 / 190.48) = 10.001049979
             move_type='in_invoice',
             invoice_vals=invoice_vals,
         )
@@ -471,7 +486,7 @@ class TestCIIFR(TestUBLCommon):
         invoice_vals = {
             'amount_total': 233.47,
             'amount_tax': 14.99,
-            'invoice_lines': [{'price_subtotal': 20.5}, {'price_subtotal': 198.0}, {'price_subtotal': -0.02}]
+            'invoice_lines': [{'price_subtotal': 20.48}, {'price_subtotal': 198.0}]
         }
         # source: Avoir_FR_type380_EN16931.pdf
         self._assert_imported_invoice_from_file(
@@ -559,4 +574,4 @@ class TestCIIFR(TestUBLCommon):
             ]
         )
 
-        self._assert_invoice_attachment(invoice.ubl_cii_xml_id, None, 'from_odoo/facturx_positive_discount_price_unit.xml')
+        self._assert_invoice_attachment(invoice.ubl_cii_xml_file, None, 'from_odoo/facturx_positive_discount_price_unit.xml')

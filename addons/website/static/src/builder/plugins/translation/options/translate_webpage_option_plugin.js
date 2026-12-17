@@ -1,28 +1,18 @@
 import { proxy } from "@odoo/owl";
 import { BuilderAction } from "@html_builder/core/builder_action";
-import { Plugin } from "@html_editor/plugin";
+import { Plugin, shared } from "@html_editor/plugin";
 import { _t } from "@web/core/l10n/translation";
 import { rpc } from "@web/core/network/rpc";
 import { registry } from "@web/core/registry";
 import { uniqueId } from "@web/core/utils/functions";
-
-/**
- * @typedef { Object } TranslateWebpageOptionShared
- * @property { TranslateWebpageOptionPlugin['getTranslationState'] } getTranslationState
- */
+import { closestElement } from "@html_editor/utils/dom_traversal";
 
 /**
  * Action to translate the entire webpage using AI.
  */
 export class TranslateToAction extends BuilderAction {
     static id = "translateWebpageAI";
-    static dependencies = [
-        "translateWebpageOption",
-        "translation",
-        "history",
-        "domObserver",
-        "valueHistory",
-    ];
+    static dependencies = ["builderActions", "translateWebpageOption", "translation"];
 
     setup() {
         this.canTimeout = false;
@@ -96,9 +86,7 @@ export class TranslateToAction extends BuilderAction {
         const elements = Array.from(
             containerEl.querySelectorAll("[data-oe-translation-state='to_translate']:not(.o_dirty)")
         ).filter((el) => {
-            // TODO: fix `o_frontend_to_backend_buttons` to have no
-            // attribute `data-oe-translation-state`
-            if (el.closest(".o_not_editable, .o_frontend_to_backend_buttons, .o_brand_promotion")) {
+            if (el.closest(".o_not_editable")) {
                 return false;
             }
             const sha = el.dataset.oeTranslationSourceSha;
@@ -156,7 +144,10 @@ export class TranslateToAction extends BuilderAction {
                 while (walker.nextNode()) {
                     const node = walker.currentNode;
                     const text = node.textContent;
-                    enqueueTranslation(node, uniqueId("t_"), text);
+                    // o_translatable_text is handled above
+                    if (!closestElement(node, "textarea.o_translatable_text")) {
+                        enqueueTranslation(node, uniqueId("t_"), text);
+                    }
                 }
             }
         }
@@ -245,7 +236,16 @@ export class TranslateToAction extends BuilderAction {
             try {
                 translations = JSON.parse(response);
             } catch {
-                continue;
+                try {
+                    // Handle JSON structure AI errors:
+                    // - missing quote before closing curly brace
+                    // - double closing curly brace
+                    // - missing comma between array elements
+                    const ARRAY_ISSUE_REGEX = /(?:"?}}?,?)(\{"id":"t_)/g;
+                    translations = JSON.parse(response.replace(ARRAY_ISSUE_REGEX, '"},$1'));
+                } catch {
+                    continue;
+                }
             }
 
             for (const { id, text } of translations) {
@@ -262,27 +262,19 @@ export class TranslateToAction extends BuilderAction {
                     }
                 } else if (id.startsWith("ta_")) {
                     const { el, attribute } = node;
-                    const attributeInfo =
-                        this.dependencies.translation.getTranslationInfo(el)?.[attribute];
-                    if (attributeInfo && text != attributeInfo.translation) {
-                        const oldValue = attributeInfo.translation;
-                        this.dependencies.domObserver.applyCustomMutation({
-                            apply: () => (attributeInfo.translation = text),
-                            revert: () => (attributeInfo.translation = oldValue),
-                        });
+                    const translateAction =
+                        this.dependencies.builderActions.getAction("translateAttribute");
+                    const translateSpec = { editingElement: el, params: { mainParam: attribute } };
+                    if (
+                        this.dependencies.translation.hasTranslatedAttribute(el, attribute) &&
+                        text != translateAction.getValue(translateSpec)
+                    ) {
                         el.dataset.oeTranslationState = "translated";
-                        if (attribute === "textContent" || attribute === "value") {
-                            this.dependencies.valueHistory.setValue(el, text);
-                        }
-                        if (attribute !== "textContent") {
-                            el.setAttribute(attribute, text);
-                        }
+                        translateAction.apply({ ...translateSpec, value: text });
                     }
                 }
             }
         }
-        this.dependencies.history.commit();
-
         return numOfFailedTranslationNodes;
     }
 
@@ -301,7 +293,7 @@ export class TranslateToAction extends BuilderAction {
  */
 export class TranslateWebpageOptionPlugin extends Plugin {
     static id = "translateWebpageOption";
-    static shared = ["getTranslationState"];
+    static shared = shared(["getTranslationState"]);
 
     translationState = proxy({
         isTranslating: false,

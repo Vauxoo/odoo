@@ -1,6 +1,7 @@
 import datetime
 import inspect
 from datetime import date
+from functools import partial
 
 from freezegun import freeze_time
 from psycopg2 import IntegrityError
@@ -8,7 +9,7 @@ from psycopg2 import IntegrityError
 from odoo import Command
 from odoo.tests import tagged, Form
 from odoo.exceptions import UserError, ValidationError
-from odoo.tools import mute_logger
+from odoo.tools import mute_logger, float_compare
 from odoo.tools.date_utils import parse_iso_date
 
 from odoo.addons.hr_holidays.tests.common import TestHrHolidaysCommon
@@ -83,6 +84,15 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 f"{work_entry_type.unit_of_measure},{work_entry_type.allocation_validation_type},{work_entry_type.allows_negative}")
 
         cls.work_entry_type = _create_work_entry_type(work_entry_type_by_signature, {
+            'count_as': 'absence',
+            'requires_allocation': True,
+            'allocation_validation_type': 'hr',
+            'request_unit': 'day',
+            'unit_of_measure': 'day',
+        })
+        cls.time_type_day_2 = cls.env['hr.work.entry.type'].create({
+            'name': 'time_type_day_2',
+            'code': 'time_type_day_2',
             'count_as': 'absence',
             'requires_allocation': True,
             'allocation_validation_type': 'hr',
@@ -261,16 +271,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
             'first_day': 15,
             'action_with_unused_accruals': 'all',
         })
-        second_accrual_plan_level = Command.create({
-            'milestone_date': 'after',
-            'start_count': 12,
-            'start_type': 'month',
-            'added_value_type': 'day',
-            'added_value': 3,
-            'frequency': 'monthly',
-            'first_day': 15,
-            'action_with_unused_accruals': 'all',
-        })
         cls.accrual_plan_monthly_start_carryover_year_start = _create_accrual_plan(accrual_plan_by_signature, {
             'is_based_on_worked_time': False,
             'accrued_gain_time': 'start',
@@ -288,6 +288,16 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
             'work_entry_type_id': cls.work_entry_type_day.id,
         })
 
+        second_accrual_plan_level = Command.create({
+            'milestone_date': 'after',
+            'start_count': 12,
+            'start_type': 'month',
+            'added_value_type': 'day',
+            'added_value': 3,
+            'frequency': 'monthly',
+            'first_day': 15,
+            'action_with_unused_accruals': 'all',
+        })
         cls.accrual_plan_monthly_end_carryover_year_start_2_lvls = _create_accrual_plan(accrual_plan_by_signature, {
             'is_based_on_worked_time': False,
             'accrued_gain_time': 'end',
@@ -1469,6 +1479,17 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
             raise ArgumentsError('Expected a date (not a datetime) with the format YYYY-MM-DD!')
         return (parse_iso_date(end_date) - parse_iso_date(start_date)).days + 1
 
+    def _take_leave(self, employee, work_entry_type, date_from, date_to, nbr_of_days=None):
+        """ Return a callable creating and validating a leave, to be used as a step of the `_assert_*` helpers.
+            The creation is deferred so that the leave is created between two assertions.
+        """
+        def create_leave(error_msg):
+            leave = self._create_leave(employee, work_entry_type, date_from, date_to, validate=True)
+            if nbr_of_days is not None:
+                self.assertAlmostEqual(leave.number_of_days, nbr_of_days, msg=error_msg, places=5)
+            return leave
+        return create_leave
+
     def _assert_accrual_allocation_nbr_of_days_and_nextcall(self, allocation, assertions_by_date):
         """
         For each given tuple of the assertion, update the accrual at the given date,
@@ -1478,11 +1499,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
             - ('number_of_days', 'nextcall') tuple
         """
         self._assert_accrual_allocation(allocation, assertions_by_date, ('number_of_days', 'nextcall'))
-
-    def _build_create_leave_command(self, employee, work_entry_type):
-        return (
-            lambda date_from, date_to, approve=True:
-                lambda: self._create_leave(employee, work_entry_type, date_from, date_to, validate=approve))
 
     def _assert_accrual_allocation(self, allocation, assertions, tested_fields):
         """ For each assertion, assert allocation `tested_fields` values after running accrual update for the given test date
@@ -1498,9 +1514,9 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 self._run_update_accrual_cron()
                 error_msg_suffix = f'Error on {target_date}'
                 for field, expected_value in zip(tested_fields, field_values):
-                    self.assertEqual(allocation[field], expected_value, f'{error_msg_suffix} - wrong value for field {field}')
+                    self.assertAlmostEqual(allocation[field], expected_value, msg=f'{error_msg_suffix} - wrong value for field {field}', places=4)
 
-    def _assert_get_allocation_data(self, allocation, allocation_values_by_date, tested_fields):
+    def _assert_get_allocation_data_run_cron(self, allocation, allocation_values_by_date, tested_fields):
         """ Assert allocation and balance data from `get_allocation_data` for each test date.
             :param allocation_values_by_date: iterable of tuples with:
                 - test date
@@ -1511,6 +1527,7 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
             "Durations" use the allocation request unit.
             The value for the field 'allocated_duration' should always be specified (give the work entry type allocated duration).
             If the value for the field 'remaining_leaves' is not specified, it will be considered equal to the 'allocated_duration' (usefull for test case with no leaves).
+            Returns the list of the result of the callables of the `allocation_values_by_date`
         """
         if 'allocated_duration' not in tested_fields:
             raise ArgumentsError('The field allocated_duration must be asserted!')
@@ -1525,14 +1542,15 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
 
         work_entry_type = allocation.work_entry_type_id
         employee = allocation.employee_id
+        results = []
         for i, (target_date, *field_values) in enumerate(allocation_values_by_date):
             with freeze_time(target_date):
+                error_msg_suffix = f'On {target_date} - Assertion Number ({i})'
                 if callable(field_values[0]):
-                    field_values[0]()
+                    results.append(field_values[0](error_msg_suffix))
                     continue
 
                 self._run_update_accrual_cron()
-                error_msg_suffix = f'On {target_date} - assertion {i}'
                 expected_work_entry_type_remaining_leaves = None
                 expected_work_entry_type_allocated_duration = None
                 for field, expected_value in zip(tested_fields, field_values):
@@ -1555,38 +1573,63 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 leaves_taken = work_entry_type_data[employee][0][1]['leaves_taken']
                 work_entry_duration = remaining_leaves + leaves_taken
                 self.assertAlmostEqual(work_entry_duration, expected_work_entry_type_allocated_duration,
-                    msg=f'{error_msg_suffix} - Incorrect allocated duration', delta=0.01)
+                    msg=f'{error_msg_suffix} - Incorrect allocated duration', places=1)
                 self.assertAlmostEqual(remaining_leaves, expected_work_entry_type_remaining_leaves,
-                    msg=f'{error_msg_suffix} - Incorrect remaining leaves', delta=0.01)
+                    msg=f'{error_msg_suffix} - Incorrect remaining leaves', places=1)
+        return results
 
-    def _assert_get_allocation_data_future(self, allocation, assertions):
+    def _assert_get_allocation_data(self, work_entry_type, employee, assertions, tested_keys):
+        result = []
+        for i, (assertion_data) in enumerate(assertions):
+            error_msg_suffix = f'Assertion Number ({i})'
+            if callable(assertion_data):
+                result.append(assertion_data(error_msg_suffix))
+                continue
+
+            target_date, *assertion = assertion_data
+            self.assertEqual(len(assertion), len(tested_keys), 'Each assertion must give one value per tested key')
+
+            work_entry_type_data = work_entry_type.get_allocation_data(employee, target_date)[employee][0][1]
+            error_diffs = {}
+            for tested_key, expected_value in zip(tested_keys, assertion):
+                if float_compare(work_entry_type_data[tested_key], expected_value, precision_digits=2) != 0:
+                    error_diffs[tested_key] = {'expected': expected_value, 'actual_value': work_entry_type_data[tested_key]}
+
+            if error_diffs:
+                error_lines = [f'For "{key}":  expected {diff['expected']}  |    got: {diff['actual_value']}' for key, diff in error_diffs.items()]
+                error_lines.insert(0, error_msg_suffix)
+                self.fail('\n'.join(error_lines))
+        return result
+
+    def _assert_get_allocation_data_remaining_and_leaves(self, allocation, assertions):
         """ Assert allocation and balance future data from get_allocation_data for each test date.
             :param allocation_values_by_date: iterable of tuples with:
                 - test date
-                - (allocated_duration, remaining leaves) tuple for the work entry type of the given allocation,
-                using the unit `allocation.work_entry_type_id.unit_of_measure`
+                - (remaining_leaves, leaves_taken) tuple for the work entry type of the given allocation,
+                using the unit `allocation.work_entry_type_id.unit_of_measure`. If leaves_taken is not specified,
+                it is set to 0
         """
         work_entry_type = allocation.work_entry_type_id
         employee = allocation.employee_id
         for i, (target_date, *assertion) in enumerate(assertions):
+            error_msg_suffix = f'On {target_date} - Assertion Number ({i})'
             if callable(assertion[0]):
                 with freeze_time(target_date):
-                    assertion[0]()
+                    assertion[0](error_msg_suffix)
                     continue
 
             if len(assertion) == 2:
-                expected_allocated_duration, expected_left_duration = assertion
+                expected_left_duration, expected_leaves_taken = assertion
             elif len(assertion) == 1:
-                expected_allocated_duration = expected_left_duration = assertion[0]
+                expected_left_duration = assertion[0]
+                expected_leaves_taken = 0
             else:
                 raise ArgumentsError(f'One assertion should be compose of 1 or 2 float values, got {assertion}')
             work_entry_type_data = work_entry_type.get_allocation_data(employee, target_date)
             remaining_leaves = work_entry_type_data[employee][0][1]['remaining_leaves']
             leaves_taken = work_entry_type_data[employee][0][1]['leaves_taken']
-            work_entry_duration = remaining_leaves + leaves_taken
-            error_msg_suffix = f'On {target_date} - Assertion {i}'
             self.assertAlmostEqual(remaining_leaves, expected_left_duration, msg=f'{error_msg_suffix} - Incorrect remaining leaves duration', delta=0.01)
-            self.assertAlmostEqual(work_entry_duration, expected_allocated_duration, msg=f'{error_msg_suffix} - Incorrect allocated duration', delta=0.01)
+            self.assertAlmostEqual(leaves_taken, expected_leaves_taken, msg=f'{error_msg_suffix} - Incorrect allocated duration', places=1)
 
     @freeze_time('2025-09-01')
     def test_frequency_daily_worked_time_non_utc_timezone(self):
@@ -1621,7 +1664,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
             'date_from': date(2025, 9, 1),
             'number_of_days': 0,
         })
-        allocation.action_approve()
 
         self._assert_accrual_allocation(allocation, (
                 ("2025-09-02", 5),
@@ -1650,7 +1692,7 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
     def test_accrual_unlink(self):
         """ Assert unlinking an accrual plan that is still linked to an allocation raises an error """
         accrual_plan = self.dummy_accrual_plan
-        allocation = self.env['hr.leave.allocation'].with_user(self.user_hrmanager_id).create({
+        allocation = self.env['hr.leave.allocation'].with_user(self.user_hrmanager_id).with_context(allocation_skip_auto_approve=True).create({
             'name': 'Accrual allocation for employee',
             'accrual_plan_id': accrual_plan.id,
             'employee_id': self.employee_emp.id,
@@ -1675,7 +1717,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'work_entry_type_id': self.work_entry_type.id,
                 'number_of_days': 0,
             })
-            allocation.action_approve()
             self.assertFalse(allocation.nextcall, 'There should be no nextcall set on the allocation.')
             self.assertEqual(allocation.number_of_days, 0, 'There should be no days allocated yet.')
 
@@ -1700,7 +1741,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'work_entry_type_id': self.work_entry_type.id,
                 'number_of_days': 0,
             })
-            allocation.action_approve()
             self.assertEqual(allocation.nextcall, False)
             self.assertEqual(allocation.number_of_days, 0, 'There should be no days allocated yet.')
 
@@ -1716,8 +1756,7 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'work_entry_type_id': work_entry_type.id,
                 'request_date_from': '2017-12-06 08:00:00',
                 'request_date_to': '2017-12-06 17:00:00',
-                'request_date_from_period': 'am',
-                'request_date_to_period': 'am',
+                'request_duration': 'am',
             })
             leave.action_approve()
 
@@ -1740,7 +1779,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'work_entry_type_id': self.work_entry_type.id,
                 'number_of_days': 0,
             })
-            allocation.action_approve()
             self.assertFalse(allocation.nextcall, 'There should be no nextcall set on the allocation.')
             self.assertEqual(allocation.number_of_days, 0, 'There should be no days allocated yet.')
 
@@ -1759,7 +1797,7 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
         """
         with freeze_time("2017-12-05"):
             accrual_plan = self.accrual_plan_weekly
-            allocation = self.env['hr.leave.allocation'].with_user(self.user_hrmanager_id).create({
+            allocation = self.env['hr.leave.allocation'].with_user(self.user_hrmanager_id).with_context(allocation_skip_auto_approve=True).create({
                 'name': 'Accrual allocation for employee',
                 'accrual_plan_id': accrual_plan.id,
                 'employee_id': self.employee_emp.id,
@@ -1800,7 +1838,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'number_of_days': 0,
                 'date_from': '2021-09-03',
             })
-            allocation.action_approve()
             self.assertEqual(allocation.nextcall, False)
             self.assertEqual(allocation.number_of_days, 0, 'There should be no days allocated yet.')
 
@@ -1830,7 +1867,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'number_of_days': 0,
                 'date_from': '2021-08-31',
             })
-            allocation.action_approve()
             self.assertEqual(allocation.nextcall, False)
             self.assertEqual(allocation.number_of_days, 0, 'There should be no days allocated yet.')
 
@@ -1860,7 +1896,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'work_entry_type_id': self.work_entry_type.id,
                 'number_of_days': 0,
             })
-            allocation.action_approve()
             self.assertFalse(allocation.nextcall, 'There should be no nextcall set on the allocation.')
             self.assertEqual(allocation.number_of_days, 0, 'There should be no days allocated yet.')
 
@@ -1891,7 +1926,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'work_entry_type_id': self.work_entry_type.id,
                 'number_of_days': 0,
             })
-            allocation.action_approve()
             self.assertFalse(allocation.nextcall, 'There should be no nextcall set on the allocation.')
             self.assertEqual(allocation.number_of_days, 0, 'There should be no days allocated yet.')
 
@@ -1953,8 +1987,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'number_of_days': 0,
                 'state': 'confirm',
             })
-            allocations = allocation_not_worked_time | allocation_worked_time
-            allocations.action_approve()
             work_entry_type = self.work_entry_type_accrual_non_elligible_absence_day_day
             self._create_leave(self.employee_emp, work_entry_type, '2021-09-02', '2021-09-02', validate=True)
             self.assertFalse(allocation_not_worked_time.nextcall, 'There should be no nextcall set on the allocation.')
@@ -1998,7 +2030,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'work_entry_type_id': self.work_entry_type.id,
                 'number_of_days': 0,
             })
-            allocation_worked_time.action_approve()
 
         self._assert_accrual_allocation_nbr_of_days_and_nextcall(allocation_worked_time, (
             ('2025-09-01', 0, date(2025, 9, 2)),
@@ -2040,7 +2071,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'work_entry_type_id': self.work_entry_type.id,
                 'number_of_days': 0,
             })
-            allocation.action_approve()
 
         self._assert_accrual_allocation_nbr_of_days_and_nextcall(allocation, (
             ('2017-12-05', 0, False),
@@ -2064,7 +2094,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'work_entry_type_id': self.work_entry_type.id,
                 'number_of_days': 0,
             })
-            allocation.action_approve()
 
         self._assert_accrual_allocation_nbr_of_days_and_nextcall(allocation, (
             # First level start date is in the future (tomorrow), nextcall isn't set
@@ -2090,12 +2119,11 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
             'work_entry_type_id': self.work_entry_type.id,
             'number_of_days': 0,
         })
-        allocation.action_approve()
 
         hours_per_day = self.employee_emp.resource_calendar_id.hours_per_day
         # The first month covers 2025-01-02 -> 2025-01-31 (29 days)
         first_period_allocated_duration = 29 / 31 / hours_per_day
-        self._assert_get_allocation_data_future(allocation, (
+        self._assert_get_allocation_data_remaining_and_leaves(allocation, (
             # As the plan still hasn't started yet, assert allocated_duration is 0
             ('2024-10-10', 0),
             # One day before the last day of the first period
@@ -2126,7 +2154,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
             'work_entry_type_id': self.work_entry_type.id,
             'number_of_days': 0,
         })
-        allocation.action_approve()
         first_level, second_level = self.accrual_plan_2_lvls_weekly.level_ids
         self._assert_current_level(allocation, {
             '2017-12-05': None,
@@ -2150,7 +2177,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
             'work_entry_type_id': self.work_entry_type.id,
             'number_of_days': 0,
         })
-        allocation.action_approve()
         first_level, second_level = accrual_plan.level_ids
         # Second level starts on 2025-07-18 (10 days later), but the 'transition_mode' is set to 'end_of_accrual',
         # so the first level will "end its period" before transition
@@ -2178,7 +2204,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'work_entry_type_id': self.work_entry_type.id,
                 'number_of_days': 10,
             })
-            allocation.action_approve()
 
         self._assert_accrual_allocation_nbr_of_days_and_nextcall(allocation, (
             # 31 - 16 = 15 * 1 accrued days + the initial number of days > max number of days which is 20
@@ -2201,7 +2226,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'work_entry_type_id': self.work_entry_type.id,
                 'number_of_days': 8,
             })
-            allocation.action_approve()
 
         self._assert_accrual_allocation_nbr_of_days_and_nextcall(allocation, (
             ('2021-12-31', 8, date(2022, 1, 1)),
@@ -2232,7 +2256,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'work_entry_type_id': self.work_entry_type.id,
                 'number_of_days': 10,
             })
-            allocation.action_approve()
 
         self._assert_accrual_allocation_nbr_of_days_and_nextcall(allocation, (
             # Nextcall unset because the start of the first level is in the future
@@ -2265,7 +2288,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'work_entry_type_id': self.work_entry_type.id,
                 'number_of_days': 0,
             })
-            allocation.action_approve()
 
         first_period_total_days = self._get_period_days('2020-07-01', '2020-12-31')
         self._assert_accrual_allocation_nbr_of_days_and_nextcall(allocation, (
@@ -2293,7 +2315,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'work_entry_type_id': self.work_entry_type.id,
                 'number_of_days': 2,
             })
-            allocation.action_approve()
 
         self._assert_accrual_allocation_nbr_of_days_and_nextcall(allocation, (
             ('2022-01-31', 2, False),
@@ -2322,7 +2343,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'work_entry_type_id': self.work_entry_type.id,
                 'number_of_days': 0,
             })
-            allocation.action_approve()
 
         self._assert_accrual_allocation_nbr_of_days_and_nextcall(allocation, (
             # First level starts immediately, accruing 3 days for the year
@@ -2344,7 +2364,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'work_entry_type_id': self.work_entry_type.id,
                 'number_of_days': 0,
             })
-            allocation.action_approve()
 
         self._assert_accrual_allocation_nbr_of_days_and_nextcall(allocation, (
             ('2022-01-01', 0, date(2022, 1, 3)),
@@ -2373,7 +2392,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'work_entry_type_id': self.work_entry_type_hour.id,
                 'number_of_days': 0,
             })
-            allocation.action_approve()
 
         self._assert_accrual_allocation_nbr_of_days_and_nextcall(allocation, (
             ('2022-01-01', 0, date(2022, 1, 3)),
@@ -2429,7 +2447,7 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
             'allocated_duration': 'float',
             'remaining_leaves': 'float',
         }
-        self._assert_get_allocation_data(allocation, (
+        self._assert_get_allocation_data_run_cron(allocation, (
             # Assert yearly cap is respected (16 hours max)
             ('2024-12-31', 16 / self.hours_per_day, 16, 16),
         ), assertion_structure)
@@ -2439,7 +2457,7 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
             self.assertEqual(allocation.leaves_taken, 2)
             self.assertEqual(leave.number_of_hours, 2)
 
-        self._assert_get_allocation_data(allocation, (
+        self._assert_get_allocation_data_run_cron(allocation, (
             # Nothing more accrued because the yearly cap is reached
             ('2024-12-31', 16 / self.hours_per_day, 16, 14),
             # Assert the maximum leave is respected: the number_of_days is 24 (max available leaves) + 2 hours of the leave
@@ -2459,7 +2477,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
             'work_entry_type_id': self.work_entry_type.id,
             'number_of_days': 0,
         })
-        allocation.action_approve()
 
         self._assert_accrual_allocation_nbr_of_days_and_nextcall(allocation, (
             # Accruals should happen at the end of the period, on the next Monday
@@ -2471,7 +2488,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
 
         allocation = self._create_form_test_accrual_allocation(self.work_entry_type, '2023-04-24',
             self.employee_emp, accrual_plan, creator_user=self.user_hrmanager_id)
-        allocation.action_approve()
         self._assert_accrual_allocation_nbr_of_days_and_nextcall(allocation, (
             # Accruals happens at the start of the first level
             ("2023-04-24", 1, date(2023, 5, 1)),
@@ -2482,7 +2498,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
         with freeze_time("2023-12-25"):
             allocation = self._create_form_test_accrual_allocation(self.work_entry_type,
                 '2023-12-25', self.employee_emp, accrual_plan, creator_user=self.user_hrmanager_id)
-            allocation.action_approve()
 
         self._assert_accrual_allocation_nbr_of_days_and_nextcall(allocation, (
             ('2023-12-25', days := self._get_period_days('2023-12-25', '2024-01-12') / self._get_period_days('2023-12-13', '2024-01-12') * 1.5, date(2024, 1, 1)),
@@ -2505,7 +2520,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
         with freeze_time("2023-04-26"):
             allocation = self._create_form_test_accrual_allocation(
                 self.work_entry_type, '2023-04-26', self.employee_emp, accrual_plan, creator_user=self.user_hrmanager_id)
-            allocation.action_approve()
 
         self._assert_accrual_allocation_nbr_of_days_and_nextcall(allocation, (
             # Accrual for the entire week
@@ -2524,7 +2538,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
         accrual_plan = self.accrual_plan_monthly_start_carryover_allocation_lost
         with freeze_time("2023-04-26"):
             allocation = self._create_form_test_accrual_allocation(self.work_entry_type, '2023-04-26', self.employee_emp, accrual_plan)
-            allocation.action_approve()
 
         self._assert_accrual_allocation_nbr_of_days_and_nextcall(allocation, (
             ("2023-04-26", days := 1 / self._get_period_days('2023-04-26', '2023-05-26'), date(2023, 4, 27)),
@@ -2553,7 +2566,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'number_of_days': 0,
                 'date_from': '2023-04-20',
             })
-            allocation.action_approve()
 
         self._assert_accrual_allocation_nbr_of_days_and_nextcall(allocation, (
             # Accrual at the start of the first level
@@ -2581,7 +2593,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'number_of_days': 9,
                 'date_from': '2023-04-04',
             })
-            allocation.action_approve()
 
         self._assert_accrual_allocation_nbr_of_days_and_nextcall(allocation, (
             ("2023-04-04", 9, False),
@@ -2612,15 +2623,16 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
     @freeze_time('2023-09-01')
     def test_accrual_creation_on_anterior_date(self):
         accrual_plan = self.accrual_plan_weekly_carryover_lost
-        accrual_allocation = self.env['hr.leave.allocation'].new({
-            'name': 'Employee allocation',
-            'work_entry_type_id': self.work_entry_type.id,
-            'date_from': '2023-01-01',
-            'employee_id': self.employee_emp.id,
-            'accrual_plan_id': accrual_plan.id,
-        })
-        # As the duration is set to a onchange, we need to force that onchange to run
-        accrual_allocation._onchange_process_accrual_plans()
+
+        # the duration is set by a onchange, let's use the form view to create the allocation
+        with Form(self.env['hr.leave.allocation']) as form:
+            form.name = 'Employee allocation'
+            form.date_from = '2023-01-01'
+            form.work_entry_type_id = self.work_entry_type
+            form.accrual_plan_id = accrual_plan
+            form.employee_id = self.employee_emp
+
+        accrual_allocation = form.record
         accrual_allocation.action_approve()
         # The amount of days should be computed as if it was accrued since
         # the start date of the allocation.
@@ -2643,21 +2655,20 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
             'work_entry_type_id': work_entry_type.id,
             'number_of_days': 1 / self.hours_per_day,
         })
-        allocation.action_approve()
-        self._assert_get_allocation_data_future(allocation, (
+        self._assert_get_allocation_data_remaining_and_leaves(allocation, (
             # First level starts on 2024-01-01 and first period end is 2024-02-01
-            ('2024-01-01', 1, 1),
+            ('2024-01-01', 1),
             # Accruals keep going on monthly...
-            ('2024-02-01', 2, 2),
-            ('2024-03-01', 3, 3),
+            ('2024-02-01', 2),
+            ('2024-03-01', 3),
         ))
         self._create_leave(self.employee_emp, work_entry_type, '2024-02-05', '2024-02-05', 10, 11)
-        self._assert_get_allocation_data_future(allocation, (
-            ('2024-01-01', 1, 1),
-            ('2024-02-01', 2, 2),
+        self._assert_get_allocation_data_remaining_and_leaves(allocation, (
+            ('2024-01-01', 1),
+            ('2024-02-01', 2),
             # The 1 day leave is taken into account, the remaining leaves should decrease
-            ('2024-02-05', 2, 1),
-            ('2024-03-01', 3, 2),
+            ('2024-02-05', 1, 1),
+            ('2024-03-01', 2, 1),
         ))
 
     def test_added_type_during_onchange(self):
@@ -2675,7 +2686,7 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
     @freeze_time('2024-03-02')
     def test_accrual_creation_for_history(self):
         """ Assert modifying the form fields of an accrual allocation updates the `number_of_days` properly """
-        with Form(self.env['hr.leave.allocation'], 'hr_holidays.hr_leave_allocation_view_form_manager') as form:
+        with Form(self.env['hr.leave.allocation'].with_context(allocation_skip_auto_approve=True), 'hr_holidays.hr_leave_allocation_view_form_manager') as form:
             form.name = 'Test accrual allocation'
             form.accrual_plan_id = self.accrual_plan_monthly_end_carry_over_lost_year_start
             form.employee_id = self.employee_emp
@@ -2739,7 +2750,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
         })
         with freeze_time('2024-03-01'):
             accrual_allocation = self._create_form_test_accrual_allocation(self.work_entry_type, '2024-01-01', self.employee_emp, accrual_plan, creator_user=self.user_hrmanager)
-            accrual_allocation.action_approve()
 
         self._assert_accrual_allocation_nbr_of_days_and_nextcall(accrual_allocation, (
             # 3 months elapsed: 3 times accrued
@@ -2757,7 +2767,7 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
             'added_value': 1,
             'first_day': 1,
         })
-        allocations = self.env['hr.leave.allocation'].create([{
+        self.env['hr.leave.allocation'].create([{
                 'name': 'Regular allocation',
                 'date_from': '2024-05-01',
                 'work_entry_type_id': self.work_entry_type.id,
@@ -2772,7 +2782,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'number_of_days': 3,
             },
         ])
-        allocations.action_approve()
 
         leave = self._create_leave(self.employee_emp, self.work_entry_type, '2024-05-13', '2024-05-17', validate=True)
 
@@ -2832,40 +2841,39 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
         allocation = self._create_form_test_accrual_allocation(
             work_entry_type, '2024-02-01', self.employee_emp, accrual_plan, creator_user=self.user_hrmanager)
 
-        self._assert_get_allocation_data_future(allocation, (
+        self._assert_get_allocation_data_remaining_and_leaves(allocation, (
             # The available leaves maximum is reached
-            ('2024-03-01', 10, 10),
+            ('2024-03-01', 10),
         ))
         self._create_leave(self.employee_emp, work_entry_type, '2024-02-26', '2024-03-01', validate=True)
-        self._assert_get_allocation_data_future(allocation, (
+        self._assert_get_allocation_data_remaining_and_leaves(allocation, (
             # Only 5 days left
-            ('2024-03-01', 10, 5),
-            ('2024-03-02', 11, 6),
-            ('2024-03-03', 12, 7),
-            ('2024-03-04', 13, 8),
+            ('2024-03-01', 5, 5),
+            ('2024-03-02', 6, 5),
+            ('2024-03-03', 7, 5),
+            ('2024-03-04', 8, 5),
             # The available leaves maximum is reached again
-            ('2024-03-10', 15, 10),
+            ('2024-03-10', 10, 5),
         ))
         # 5 days leave (the 4th is a Monday)
         self._create_leave(self.employee_emp, work_entry_type, '2024-03-04', '2024-03-08', validate=True)
-        self._assert_get_allocation_data_future(allocation, (
+        self._assert_get_allocation_data_remaining_and_leaves(allocation, (
             # Only 5 hours left
-            ('2024-03-04', 13, 3),
+            ('2024-03-04', 3, 10),
             # The available leaves maximum is reached again
-            ('2024-03-11', 20, 10),
+            ('2024-03-11', 10, 10),
         ))
 
     @freeze_time('2024-01-01')
     def test_validate_leaves_with_more_days_than_allocation(self):
         """ Assert taking leave without having enough allocation raises error """
-        allocation = self.env['hr.leave.allocation'].create({
+        self.env['hr.leave.allocation'].create({
             'name': 'Accrual allocation for employee',
             'employee_id': self.employee_emp.id,
             'work_entry_type_id': self.work_entry_type.id,
             'number_of_days': 1,
         })
 
-        allocation.action_approve()
         # Should explode because the allocation doesn't give enough day to cover the entire leave
         with self.assertRaisesRegex(ValidationError, ' does not have a valid allocation for the leave type '):
             self._create_leave(self.employee_emp, self.work_entry_type, '2024-01-09', '2024-01-12')
@@ -2909,7 +2917,7 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
             })
             self.employee_hrmanager.resource_calendar_id = calendar_emp.id
             accrual_allocation = self._create_form_test_accrual_allocation(
-                self.work_entry_type, '2024-08-07', self.employee_emp, accrual_plan, creator_user=self.user_hrmanager)
+                self.work_entry_type, '2024-08-07', self.employee_emp, accrual_plan, creator_user=self.user_hrmanager, skip_auto_approve=True)
             # First level starts on 08-08, which is a Thursday, so the guy gets 2 days for that week (Thursday and Friday),
             # plus 5 days for the next week ('til 08-17 included which is a Friday)
             self.assertEqual(accrual_allocation.number_of_days, 7.0)
@@ -2933,7 +2941,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'number_of_days': 0,
                 'accrual_plan_id': accrual_plan.id,
             })
-            allocation.action_approve()
 
         year_2025_days = self._get_period_days("2025-01-01", "2025-12-31")
         self._assert_accrual_allocation_nbr_of_days_and_nextcall(allocation, (
@@ -2961,7 +2968,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'number_of_days': 0,
                 'accrual_plan_id': accrual_plan.id,
             })
-            allocation.action_approve()
 
         self._assert_accrual_allocation_nbr_of_days_and_nextcall(allocation, (
             ('2024-01-01', 1, date(2024, 2, 1)),
@@ -2987,7 +2993,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
         accrual_plan = self.accrual_plan_2_lvls_start_yearly_carryover_lost_all
         with freeze_time('2024-01-01'):
             allocation = self._create_form_test_accrual_allocation(self.work_entry_type, '2024-01-01', self.employee_emp, accrual_plan)
-            allocation.action_approve()
 
         year_2026_days = self._get_period_days('2026-01-01', '2026-12-31')
         self._assert_accrual_allocation_nbr_of_days_and_nextcall(allocation, (
@@ -3017,7 +3022,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'work_entry_type_id': self.work_entry_type.id,
                 'number_of_days': 0,
             })
-            allocation.action_approve()
 
         year_2024_first_period_days = self._get_period_days('2024-01-01', '2024-06-30')
         self._assert_accrual_allocation_nbr_of_days_and_nextcall(allocation, (
@@ -3058,7 +3062,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'work_entry_type_id': self.work_entry_type.id,
                 'number_of_days': 0,
             })
-            allocation.action_approve()
 
         self._assert_accrual_allocation(allocation, (
                 ('2023-01-01', False, date(2023, 5, 1)),
@@ -3098,7 +3101,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'work_entry_type_id': self.work_entry_type.id,
                 'number_of_days': 0,
             })
-            allocation.action_approve()
 
         assertions_structure = ('carried_over_days_expiration_date', 'number_of_days', 'nextcall')
         self._assert_accrual_allocation(allocation, (
@@ -3148,7 +3150,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'work_entry_type_id': self.work_entry_type.id,
                 'number_of_days': 0,
             })
-            allocation.action_approve()
 
         self._assert_accrual_allocation_nbr_of_days_and_nextcall(allocation, (
             # Start of the first level
@@ -3181,7 +3182,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
             'work_entry_type_id': self.work_entry_type.id,
             'number_of_days': 0,
         })
-        allocation.action_approve()
 
         self._assert_accrual_allocation_nbr_of_days_and_nextcall(allocation, (
             ('2024-01-01', 10, date(2024, 4, 1)),
@@ -3189,12 +3189,12 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
 
         # 4 days leave
         self._create_leave(self.employee_emp, self.work_entry_type, '2024-01-02', '2024-01-07', validate=True)
-        self._assert_get_allocation_data_future(allocation, (
+        self._assert_get_allocation_data_remaining_and_leaves(allocation, (
             # Carryover date, 4 days of leave -> 6 remaining days, only 5 days are carriedover, number of days = remaining + leaves taken
-            ('2024-04-01', 9, 5),
+            ('2024-04-01', 5, 4),
         ))
 
-        self._assert_get_allocation_data(allocation, (
+        self._assert_get_allocation_data_run_cron(allocation, (
                 # Assert data are the same after running the cron
                 ('2024-04-01', 9, date(2024, 7, 1), 9, 5),
             ), ('number_of_days', 'nextcall', 'allocated_duration', 'remaining_leaves'))
@@ -3206,15 +3206,15 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
         year_2024_half_days = self._get_period_days('2024-07-01', '2024-12-31')
         year_2024_added_duration_1 = self._get_period_days('2024-07-01', '2024-08-31') / year_2024_half_days * 10
         year_2024_added_duration_2 = self._get_period_days('2024-09-01', '2024-12-31') / year_2024_half_days * 15
-        self._assert_get_allocation_data_future(allocation, (
+        self._assert_get_allocation_data_remaining_and_leaves(allocation, (
             # TBFIR: 'left' should be set to '3 + year_2024_added_duration_1'
-            ('2024-07-01', days := 9 + year_2024_added_duration_1, left := 3 + year_2024_added_duration_1 + 1),
+            ('2024-07-01', left := 3 + year_2024_added_duration_1 + 1, 5),
             # Level transition accrual + days of the first level expires (- 5 + 2 because 2 days were taken in the meantime)
-            ('2024-11-01', days := days + year_2024_added_duration_2 - 3, left := 3 + year_2024_added_duration_1 + year_2024_added_duration_2 - 3),
+            ('2024-11-01', left := 3 + year_2024_added_duration_1 + year_2024_added_duration_2 - 3, 6),
             # Second accrual of the second level
-            ('2025-01-01', days := days + 15, left + 15),
+            ('2025-01-01', left + 15, 6),
             # Carryover date: only 10 days are carriedover
-            ('2025-04-01', min(days, 10) + 6, 10),
+            ('2025-04-01', 10, 6),
         ))
         self._assert_accrual_allocation_nbr_of_days_and_nextcall(allocation, (
             # Second accrual of the first level
@@ -3232,7 +3232,7 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
         ))
 
     def test_time_off_balance_computation(self):
-        """ Assert `get_allocation_data` computes properly the balance of a time off type
+        """ Assert `get_allocation_data` computes properly the balance of a time type
             which is linked to an accrual allocation with expiring days + limited amount
             of carriedover duration
         """
@@ -3245,24 +3245,21 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'work_entry_type_id': self.work_entry_type.id,
                 'number_of_days': 0,
             })
-            allocation.action_approve()
 
-        self._assert_get_allocation_data(allocation, (
+        take_leave = partial(self._take_leave, self.employee_emp, self.work_entry_type)
+        self._assert_get_allocation_data_run_cron(allocation, (
                 # Accrual for the first period
                 ('2024-01-01', 10, date(2024, 4, 1), 10, 10),
-                ('2024-01-01', lambda:
-                    self._create_leave(self.employee_emp, self.work_entry_type, '2024-03-25', '2024-03-26', validate=True)),
+                ('2024-01-01', take_leave('2024-03-25', '2024-03-26', nbr_of_days=2)),
                 # Carryover happens: only five days are kept
                 ('2024-04-01', 7, date(2024, 9, 1), 7, 5),
-                ('2024-04-01', lambda:
-                    self._create_leave(self.employee_emp, self.work_entry_type, '2024-04-02', '2024-04-02', validate=True)),
+                ('2024-04-01', take_leave('2024-04-02', '2024-04-02', nbr_of_days=1)),
                 # Expiring date: there are 4 left days, 5 are expiring
                 # Number of days is set to the number of leaves (3d) + the left days (0)
                 ('2024-09-01', 3, date(2025, 1, 1), 3, 0),
                 # Accrual for the year 2024
                 ('2025-01-01', 13, date(2025, 4, 1), 13, 10),
-                ('2025-01-01', lambda:
-                    self._create_leave(self.employee_emp, self.work_entry_type, '2025-01-08', '2025-01-10', validate=True)),
+                ('2025-01-01', take_leave('2025-01-08', '2025-01-10', nbr_of_days=3)),
                 # Carryover date: 5 days are carriedover
                 # Number of days = 6 days of leave + the left days (5)
                 ('2025-04-01', 11, date(2025, 9, 1), 11, 5),
@@ -3282,16 +3279,15 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
         })
 
         allocation = self._create_form_test_accrual_allocation(self.work_entry_type, '2024-09-02', self.employee_emp, accrual_plan)
-        allocation.action_approve()
 
-        create_leave_command = self._build_create_leave_command(self.employee_emp, self.work_entry_type)
+        take_leave = partial(self._take_leave, self.employee_emp, self.work_entry_type)
         first_period_days = self._get_period_days('2024-09-02', '2024-09-30')
         first_accrual_month_days = self._get_period_days('2024-09-01', '2024-09-30')
-        self._assert_get_allocation_data(allocation, (
+        self._assert_get_allocation_data_run_cron(allocation, (
                 # Accrual for the first period
                 ('2024-09-02', days := first_period_days / first_accrual_month_days * 1.25, date(2024, 10, 1), days, days),
                 # Taking a 1 day leave
-                ('2024-09-02', create_leave_command('2024-09-13 08:00:00', '2024-09-13 17:00:00')),
+                ('2024-09-02', take_leave('2024-09-13 08:00:00', '2024-09-13 17:00:00')),
                 # Assert nothing changed as the taken leave is in the future
                 ('2024-09-02', days, date(2024, 10, 1), days, days),
                 # Assert the remaining leaves are computed accordingly (1 day less)
@@ -3302,6 +3298,114 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
             ('number_of_days', 'nextcall', 'allocated_duration', 'remaining_leaves'),
         )
 
+    @freeze_time('2024-09-01')
+    def test_process_accrual_plans_leaves_taken_dispatch(self):
+        """ Assert `_process_accrual_plans` dispatches the taken leaves over every allocation covering
+            the leave, accrual ones first
+            Test it when the employee has multiple leaves on 2 different time types
+        """
+        accrual_plan_a = self.accrual_plan_monthly_start_carryover_year_start
+        accrual_plan_a.level_ids[0].write({
+            'added_value': 5,
+            'first_day': 1,
+        })
+        time_type_a = accrual_plan_a.work_entry_type_id = self.work_entry_type
+
+        accrual_plan_b = self.accrual_plan_monthly_end_carryover_year_start
+        accrual_plan_b.level_ids[0].write({
+            'added_value': 4,
+            'first_day': 1,
+        })
+        time_type_b = accrual_plan_b.work_entry_type_id = self.time_type_day_2
+
+        accrual_allocation_day = self._create_form_test_accrual_allocation(
+            time_type_a, '2024-09-01', self.employee_emp, accrual_plan_a, creator_user=self.user_hrmanager)
+        regular_allocation_day = self._create_form_test_regular_allocation(
+            time_type_a, '2024-09-01', self.employee_emp, 10, creator_user=self.user_hrmanager)
+
+        accrual_allocation_hour = self._create_form_test_accrual_allocation(
+            time_type_b, '2024-09-01', self.employee_emp, accrual_plan_b, creator_user=self.user_hrmanager)
+        regular_allocation_hour = self._create_form_test_regular_allocation(
+            time_type_b, '2024-09-01', self.employee_emp, 10, creator_user=self.user_hrmanager)
+
+        # The accrual allocation has 5 days -> will take it
+        self._create_leave(self.employee_emp, time_type_a, '2024-09-16', '2024-09-20', validate=True)
+        # 10 days leave: the accrual allocation has 15 available days -> will take it
+        self._create_leave(self.employee_emp, time_type_a, '2024-11-04', '2024-11-15', validate=True)
+        # 5 days leave: the regular allocation is used
+        self._create_leave(self.employee_emp, time_type_a, '2024-11-18', '2024-11-22', validate=True)
+
+        # 5 days leave: the accrual allocation still hasn't accrued anything, regular allocation takes 5 days
+        self._create_leave(self.employee_emp, time_type_b, '2024-09-23', '2024-09-27', validate=True)
+        # 5 days leave: the accrual allocation : 4 days accrued - regular allocation takes 1 day left
+        self._create_leave(self.employee_emp, time_type_b, '2024-10-14', '2024-10-18', validate=True)
+
+        accrual_allocations = accrual_allocation_day + accrual_allocation_hour
+        for test_date in (date(2024, 11, 30), date(2025, 12, 31)):
+            allocations_data = accrual_allocations._process_accrual_plans(test_date)
+            expected_leaves_taken = {
+                accrual_allocation_day: (15, 'accrual_allocation_day'),
+                regular_allocation_day: (5, 'regular_allocation_day'),
+                accrual_allocation_hour: (4, 'accrual_allocation_hour'),
+                regular_allocation_hour: (6, 'regular_allocation_hour'),
+            }
+            for allocation, (expected_value, allocation_name) in expected_leaves_taken.items():
+                self.assertAlmostEqual(allocations_data[allocation]['leaves_taken'], expected_value, places=4,
+                    msg=f'Wrong leaves taken for the allocation {allocation_name} of {allocation.work_entry_type_id.name}')
+            self.assertEqual(len(allocations_data), 4)
+
+    @freeze_time('2026-03-01')
+    def test_process_accrual_plans_leaves_taken_dispatch_carryover_lost(self):
+        """ Assert `_process_accrual_plans` dispatches the taken leaves over every allocation covering
+            the leave, accrual ones first
+            Also assert everything works as expected when the carryover of an accrual allocation happens
+            and that days are lost for this allocation
+        """
+        accrual_plan = self.accrual_plan_monthly_start_carryover_lost_hour
+        accrual_plan.level_ids[0].added_value = 8
+        time_type = accrual_plan.work_entry_type_id
+
+        accrual_allocation = self._create_form_test_accrual_allocation(
+            time_type, '2026-03-01', self.employee_emp, accrual_plan, creator_user=self.user_hrmanager)
+        regular_allocation = self._create_form_test_regular_allocation(
+            time_type, '2026-03-01', self.employee_emp, 6, creator_user=self.user_hrmanager)
+
+        self.assertEqual(accrual_allocation.number_of_hours, 8)
+        self.assertEqual(accrual_allocation.type_request_unit, 'hour')
+        self.assertEqual(regular_allocation.number_of_days, 6)
+        self.assertEqual(regular_allocation.type_request_unit, 'day')
+
+        # 3 days leave: 2 days taken by the accrual allocation, 1 by the regular one
+        self._create_leave(self.employee_emp, time_type, '2026-03-09', '2026-03-11', validate=True)
+
+        # 5 days leave: 1 days taken by the accrual allocation (days were reset on 2026-05-01 + 8h accrued), 4 by the regular one
+        self._create_leave(self.employee_emp, time_type, '2026-05-04', '2026-05-08', validate=True)
+
+        self.assertEqual(self.employee_emp.resource_id.calendar_id.hours_per_day, 8)
+        assertions = [
+            (date(2026, 4, 1), {
+                accrual_allocation: 8,
+                regular_allocation: 2,
+            }),
+            # No leaves in between last assertion and this assertion, nothing changes
+            # Carryover date of the accrual allocation, days are reset
+            (date(2026, 5, 1), {
+                accrual_allocation: 8,
+                regular_allocation: 2,
+            }),
+            # 5 days leaves added
+            (date(2026, 6, 1), {
+                accrual_allocation: 16,
+                regular_allocation: 6,
+            }),
+        ]
+        for test_date, expected_leaves_taken in assertions:
+            allocations_data = accrual_allocation._process_accrual_plans(test_date)
+            for allocation, expected_value in expected_leaves_taken.items():
+                self.assertAlmostEqual(allocations_data[allocation]['leaves_taken'], expected_value, places=4,
+                    msg=f'{test_date} - Wrong leaves taken for the {'accrual' if allocation.accrual_plan_id else 'regular'} allocation')
+            self.assertEqual(len(allocations_data), 2)
+
     @freeze_time('2024-11-25')
     def test_accrual_days_left_under_carryover_maximum(self):
         """ Assert `get_allocation_data` correctly computes the future balance of a `work.entry.type` linked
@@ -3311,17 +3415,16 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
         accrual_plan = self.accrual_plan_yearly_start_max_leave_carryover_limited
         allocation = self._create_form_test_accrual_allocation(self.work_entry_type, '2024-01-01', self.employee_emp,
             accrual_plan, creator_user=self.user_hrmanager)
-        allocation.action_approve()
 
-        self._assert_get_allocation_data_future(allocation, (
-            ('2025-01-01', 28, 28),
-            ('2026-01-01', 28, 28),
+        take_leave = partial(self._take_leave, self.employee_emp, self.work_entry_type)
+        self._assert_get_allocation_data_remaining_and_leaves(allocation, (
+            ('2025-01-01', 28),
+            ('2026-01-01', 28),
             # Take a 15 days leave
-            ('2024-11-25', lambda:
-                self._create_leave(self.employee_emp, self.work_entry_type, '2024-10-07', '2024-10-25', validate=True)),
+            ('2024-11-25', take_leave('2024-10-07', '2024-10-25', nbr_of_days=15)),
             # TBFIR: should be 28 + 15 and 28
-            ('2025-01-01', 27 + 15, 27),
-            ('2026-01-01', 28 + 15, 28),
+            ('2025-01-01', 27, 15),
+            ('2026-01-01', 28, 15),
         ))
 
     @freeze_time('2024-11-25')
@@ -3353,17 +3456,16 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
 
         allocation = self._create_form_test_accrual_allocation(self.work_entry_type, '2024-01-01', self.employee_emp,
             accrual_plan, creator_user=self.user_hrmanager)
-        allocation.action_approve()
 
-        self._assert_get_allocation_data_future(allocation, (
-            ('2025-01-01', 21, 21),
-            ('2026-01-01', 21, 21),
+        take_leave = partial(self._take_leave, self.employee_emp, self.work_entry_type)
+        self._assert_get_allocation_data_remaining_and_leaves(allocation, (
+            ('2025-01-01', 21),
+            ('2026-01-01', 21),
             # Take a 15 days leave
-            ('2024-11-25', lambda:
-                self._create_leave(self.employee_emp, self.work_entry_type, '2024-10-07', '2024-10-25', validate=True)),
+            ('2024-11-25', take_leave('2024-10-07', '2024-10-25', nbr_of_days=15)),
             # total_allocated_duration: remaining leaves + taken leaves
-            ('2025-01-01', 21 + 15, 21),
-            ('2026-01-01', 21 + 15, 21),
+            ('2025-01-01', 21, 15),
+            ('2026-01-01', 21, 15),
         ))
 
     @freeze_time("2017-12-05")
@@ -3373,7 +3475,7 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
         """
         employee_without_calendar = self.employee_without_calendar
         accrual_plan = self.accrual_plan_hourly_work_time
-        self.env['hr.leave.allocation'].with_user(self.user_hrmanager_id).create({
+        self.env['hr.leave.allocation'].with_user(self.user_hrmanager_id).with_context(allocation_skip_auto_approve=True).create({
             'name': 'accrual allocation for employee without calendar',
             'accrual_plan_id': accrual_plan.id,
             'employee_id': employee_without_calendar.id,
@@ -3400,7 +3502,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'date_from': '2024-12-01',
                 'number_of_days': 8,
             })
-            allocation.action_approve()
             # A virtual leave that is pending approval and will be taken after the carryover date
             leave = self._create_leave(self.employee_emp, work_entry_type, '2025-01-02', '2025-01-03', additionnal_ctx={'leave_fast_create': True})
             self.assertNotEqual(leave.state, 'validate', "The leave request should not be in the 'validate' state")
@@ -3444,19 +3545,18 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
             'accrual_plan_id': accrual_plan.id,
             'date_from': '2024-01-01',
         })
-        allocation.action_approve()
 
-        self._assert_get_allocation_data(allocation, (
+        self._assert_get_allocation_data_run_cron(allocation, (
                 # 1 hour per day, so 8 hours should've been accrued
                 ('2024-01-09', days := 8 / self.hours_per_day, date(2024, 1, 10), days, days),
                 # 9 days of accrual: 9x 1 hour
                 ('2024-01-10', days := 9 / self.hours_per_day, date(2024, 1, 11), days, days),
-                ('2024-01-10', lambda:
+                ('2024-01-10', lambda error_msg:
                     self._create_leave(self.employee_emp, work_entry_type_day, '2024-01-05', '2024-01-05', validate=True)),
                 # The leave should be deducted from the remaining leaves
                 ('2024-01-10', days, date(2024, 1, 11), days, days - 1),
             ),
-            ('number_of_days', 'nextcall', 'allocated_duration', 'remaining_leaves')
+            ('number_of_days', 'nextcall', 'allocated_duration', 'remaining_leaves'),
         )
 
     @freeze_time('2024-01-01')
@@ -3475,9 +3575,8 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
             'number_of_days': 0,
             'accrual_plan_id': accrual_plan.id,
         })
-        allocation.action_approve()
 
-        self._assert_get_allocation_data(allocation, (
+        self._assert_get_allocation_data_run_cron(allocation, (
                 # 1 hour per day, so 8 hours should've been accrued
                 ('2024-01-09', days := 8 / self.hours_per_day, date(2024, 1, 10), days, days),
             ), ('number_of_days', 'nextcall', 'allocated_duration', 'remaining_leaves'))
@@ -3497,9 +3596,8 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 'accrual_plan_id': accrual_plan.id,
                 'date_from': '2025-01-01',
             })
-            allocation.action_approve()
 
-        self._assert_get_allocation_data(allocation, (
+        self._assert_get_allocation_data_run_cron(allocation, (
                 # Accrual on 2025-01-01 -> 20 days
                 # On 2026-01-01:
                 # - carryover kicks in, the number of days goes from 25 to 5 (only 5 days are kept and will expire 6 months later)
@@ -3536,7 +3634,7 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
             a regular allocation from a form
         """
         accrual_plan = self.dummy_accrual_plan
-        allocation = self.env['hr.leave.allocation'].create({
+        allocation = self.env['hr.leave.allocation'].with_context(allocation_skip_auto_approve=True).create({
             'name': 'Accrual allocation for employee',
             'work_entry_type_id': self.work_entry_type.id,
             'accrual_plan_id': accrual_plan.id,
@@ -3560,9 +3658,8 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
         with freeze_time('2025-07-01'):
             allocation = self._create_form_test_accrual_allocation(
                 self.work_entry_type_day, '2025-07-01', self.employee_emp, self.accrual_plan_start1)
-            allocation.action_approve()
 
-        self._assert_get_allocation_data(allocation, (
+        self._assert_get_allocation_data_run_cron(allocation, (
                 # 11 months  =>  12 accruals as "accrued_gain_time" is "start"  =>  12 * 1 (first level) = 12
                 # previous_carryover_nbr_of_days should be 0
                 ('2026-06-01', expected_nbr_of_days := 12, 0),
@@ -3587,9 +3684,8 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
         with freeze_time('2025-07-01'):
             allocation = self._create_form_test_accrual_allocation(
                 self.work_entry_type_day, '2025-07-01', self.employee_emp, self.accrual_plan_end1)
-            allocation.action_approve()
 
-        self._assert_get_allocation_data(allocation, (
+        self._assert_get_allocation_data_run_cron(allocation, (
                 # 11 months  =>  11 accruals as "accrued_gain_time" is "end"  =>  11 * 1 (first level) = 11
                 ('2026-06-01', expected_nbr_of_days := 11, 0),
                 # Another monthly accrual
@@ -3605,49 +3701,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 ('2026-11-01', expected_nbr_of_days + 2, 11),
             ), ('allocated_duration', 'previous_carryover_number_of_days'),
         )
-
-    @freeze_time("2026-01-26")
-    def test_get_additionnal_future_leaves_on(self):
-        """ Assert accrual plan allocation `_get_additionnal_future_leaves_on` uses the
-            `unit_of_measure` and not the `request_unit` of the leave type
-        """
-        allocation_day = self.env['hr.leave.allocation'].create({
-            'name': 'Daily Accrual',
-            'work_entry_type_id': self.work_entry_type_day.id,
-            'employee_id': self.employee_emp.id,
-            'accrual_plan_id': self.accrual_plan_start1.id,
-            'number_of_days': 0,
-            'date_from': "2026-01-26",
-        })
-
-        allocation_day._action_validate()
-
-        # First period accrual: 2026-01-26 -> 2026-02-01
-        # Second period accrual: 2026-02-01 -> 2026-03-01: +1 day
-        # _get_additionnal_future_leaves_on round at 2 digits
-        res_day = allocation_day._get_additionnal_future_leaves_on(date(2026, 2, 15))
-        first_period_accrued_days = self._get_period_days('2026-01-26', '2026-01-31') / self._get_period_days('2026-01-01', '2026-01-31')
-        self.assertAlmostEqual(res_day, 1 + first_period_accrued_days, delta=0.01)
-
-        # Assuming an 8-hour workday, 2 days = 16.0 hours
-        accrual_plan = self.accrual_plan_monthly_start
-        self.employee_emp.resource_calendar_id = self.calendar_8h_per_day
-        work_entry_type_hour = self.work_entry_type_hour_day
-        allocation_hour = self.env['hr.leave.allocation'].create({
-            'name': 'Hourly Allocation with daily accrual',
-            'work_entry_type_id': work_entry_type_hour.id,
-            'employee_id': self.employee_emp.id,
-            'accrual_plan_id': accrual_plan.id,
-            'number_of_days': 0,
-            'date_from': '2026-01-01',
-        })
-        allocation_hour._action_validate()
-
-        # 2026-01-01 -> 2026-02-01: +2 days
-        # 2026-02-01 -> 2026-03-01: +2 days
-        # -> 4 days = 32 hours accordingly to the calendar of the employee
-        res_hour = allocation_hour._get_additionnal_future_leaves_on(date(2026, 2, 2))
-        self.assertEqual(res_hour, 32.0)
 
     def test_accrual_allocation_immediate_monthly_start_day(self):
         """ Assert modifying the `date_from` from the form of an accrual allocation updates the `number_of_days` accordingly
@@ -3684,7 +3737,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
 
             allocation = form.record
             self.assertEqual(allocation.number_of_days_display, 7)
-            allocation.action_approve()
 
         with freeze_time('2024-12-01'):
             self._run_update_accrual_cron()
@@ -3700,7 +3752,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
             accrual_plan = self.accrual_plan_monthly_end
             work_entry_type_day = self.work_entry_type_day
             allocation = self._create_form_test_accrual_allocation(work_entry_type_day, '2021-01-01', self.employee_emp, accrual_plan)
-            allocation.action_approve()
 
         with freeze_time('2022-01-01'):
             self._run_update_accrual_cron()
@@ -3727,7 +3778,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
             accrual_plan = self.accrual_plan_monthly_end
             work_entry_type_day = self.work_entry_type_day
             allocation = self._create_form_test_accrual_allocation(work_entry_type_day, '2020-01-01', self.employee_emp, accrual_plan)
-            allocation.action_approve()
 
         with freeze_time('2022-01-01'):
             self._run_update_accrual_cron()
@@ -3740,25 +3790,25 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
 
         with freeze_time('2022-03-01'):
             self._run_update_accrual_cron()
-            self._assert_get_allocation_data_future(allocation, (
+            self._assert_get_allocation_data_remaining_and_leaves(allocation, (
                 # number_of_days: 48 + 2 months accrual
                 # remaining duration after the first leave: 48 - 35 + 4
-                ('2022-03-01', 52, 17),
-                ('2022-03-01', lambda:
+                ('2022-03-01', 17, 35),
+                ('2022-03-01', lambda error_msg:
                     accrual_plan.level_ids.update({'maximum_leave': 21, 'cap_accrued_time': True})),
                 # Cap isn't reached, is changes nothing
-                ('2022-03-01', 52, 17),
+                ('2022-03-01', 17, 35),
                 # The second leave is taken into account (-10d), +2 days accrued for April
-                ('2022-04-01', 54, 9),
+                ('2022-04-01', 9, 45),
             ))
 
         with freeze_time('2022-04-01'):
             self._run_update_accrual_cron()
-            self._assert_get_allocation_data_future(allocation, (
-                ('2022-04-01', 54, 9),
+            self._assert_get_allocation_data_remaining_and_leaves(allocation, (
+                ('2022-04-01', 9, 45),
                 # The max number of leaves is reached one year later so the number_of_days is 45 (leaves) + 21 (max),
                 # and the remaining number of days is 21
-                ('2023-03-01', 66, 21),
+                ('2023-03-01', 21, 45),
             ))
 
         with freeze_time('2023-03-01'):
@@ -3775,17 +3825,14 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
             accrual_plan = self.accrual_plan_monthly_end_max_leaves
             work_entry_type_day = self.work_entry_type_day
             allocation = self._create_form_test_accrual_allocation(work_entry_type_day, '2019-01-01', self.employee_emp, accrual_plan)
-            allocation.action_approve()
 
-        create_leave_command = self._build_create_leave_command(self.employee_emp, work_entry_type_day)
-        self._assert_get_allocation_data(allocation, (
+        take_leave = partial(self._take_leave, self.employee_emp, work_entry_type_day)
+        self._assert_get_allocation_data_run_cron(allocation, (
                 ('2022-01-01', 10, 10, 10),
-                # 10 days leave
-                ('2022-01-01', create_leave_command('2022-01-03', '2022-01-14')),
-                # 10 days leave
-                ('2022-01-01', create_leave_command('2023-01-02', '2023-01-13')),
+                ('2022-01-01', take_leave('2022-01-03', '2022-01-14', nbr_of_days=10)),
+                ('2022-01-01', take_leave('2023-01-02', '2023-01-13', nbr_of_days=10)),
                 # 10 days leaves that shouldn't be taken into account in this test
-                ('2022-01-01', create_leave_command('2025-10-06', '2025-10-17')),
+                ('2022-01-01', take_leave('2025-10-06', '2025-10-17', nbr_of_days=10)),
                 # The first leave is taken into account + accrual for January
                 ('2022-02-01', 12, 12, 2),
                 # The cap is reache again
@@ -3804,25 +3851,22 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
             accrual_plan = self.accrual_plan_monthly_end_max_leaves
             work_entry_type_day = self.work_entry_type_day
             allocation = self._create_form_test_accrual_allocation(work_entry_type_day, '2019-01-01', self.employee_emp, accrual_plan)
-            allocation.action_approve()
 
-        create_leave_command = self._build_create_leave_command(self.employee_emp, work_entry_type_day)
+        take_leave = partial(self._take_leave, self.employee_emp, work_entry_type_day)
 
         with freeze_time('2022-01-01'):
             self._run_update_accrual_cron()
-            self._assert_get_allocation_data_future(allocation, (
+            self._assert_get_allocation_data_remaining_and_leaves(allocation, (
                 # Max number of leaves for the only level of the accrual plan is 10
-                ('2022-01-01', 10, 10),
-                ('2022-02-01', 10, 10),
-                # 10 days leave
-                ('2022-01-01', create_leave_command('2022-01-03', '2022-01-14')),
-                # 10 days leave
-                ('2022-01-01', create_leave_command('2023-01-02', '2023-01-13')),
+                ('2022-01-01', 10),
+                ('2022-02-01', 10),
+                ('2022-01-01', take_leave('2022-01-03', '2022-01-14', nbr_of_days=10)),
+                ('2022-01-01', take_leave('2023-01-02', '2023-01-13', nbr_of_days=10)),
                 # 10 days leaves that shouldn't be taken into account in this test
-                ('2022-01-01', create_leave_command('2025-10-06', '2025-10-17')),
+                ('2022-01-01', take_leave('2025-10-06', '2025-10-17', nbr_of_days=10)),
                 # Right after spending all the 10 leaves ('2023-01-02' -> '2023-01-13')
                 # 20 days - 2x10 days (leaves) + 2 days (1 month accrual)
-                ('2023-02-01', 22, 2),
+                ('2023-02-01', 2, 20),
             ))
 
     def _test_get_allocation_future_leaves_regular(self, regular_before):
@@ -3837,22 +3881,21 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
         with freeze_time('2019-01-01'):
             accrual_plan = self.accrual_plan_monthly_end_max_leaves
             accrual_allocation = self._create_form_test_accrual_allocation(work_entry_type_day, '2019-01-01', self.employee_emp, accrual_plan)
-            accrual_allocation.action_approve()
 
         if not regular_before:
             with freeze_time('2020-01-01'):
                 self._create_form_test_regular_allocation(work_entry_type_day, '2020-01-01', self.employee_emp, 10)
 
-        create_leave_command = self._build_create_leave_command(self.employee_emp, work_entry_type_day)
+        take_leave = partial(self._take_leave, self.employee_emp, work_entry_type_day)
         with freeze_time('2022-01-01'):
             self._run_update_accrual_cron()
-            self._assert_get_allocation_data(accrual_allocation, (
+            self._assert_get_allocation_data_run_cron(accrual_allocation, (
                 # Accrual allocatin maximum is reached (10d) + 10d for the regular allocation
                 ('2022-01-01', 20, 20),
                 ('2022-02-01', 20, 20),
                 # 2x10 days leave
-                ('2022-01-01', create_leave_command('2022-01-03', '2022-01-14')),
-                ('2022-01-01', create_leave_command('2023-01-02', '2023-01-13')),
+                ('2022-01-01', take_leave('2022-01-03', '2022-01-16', nbr_of_days=10)),
+                ('2022-01-01', take_leave('2023-01-02', '2023-01-13', nbr_of_days=10)),
                 # Assert nothing changed ('cause the leaves are in the future)
                 ('2022-01-01', 20, 20),
                 # The 2 leaves should be covered by the the accrual allocation => 10 days left (regular allocation) + 2 days accrual
@@ -3862,7 +3905,7 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
                 ('2023-01-01', 30, 20),
                 ('2023-02-01', 32, 12),
                 # 10 days leaves that shouldn't be taken into account in this test
-                ('2022-01-01', create_leave_command('2023-10-06', '2023-10-17')),
+                ('2022-01-01', take_leave('2023-10-06', '2023-10-19', nbr_of_days=10)),
                 ('2023-02-01', 32, 12),
             ),
             ('allocated_duration', 'remaining_leaves'),
@@ -3884,12 +3927,11 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
             allocation = self._create_form_test_accrual_allocation(
                 work_entry_type, '2025-01-01', self.employee_emp, self.accrual_plan_monthly_start_carryover_lost)
             self.assertEqual(allocation.number_of_days, 1)
-            allocation.action_approve()
             # 2x1 day leave
             self._create_leave(self.employee_emp, work_entry_type, '2025-01-03', '2025-01-03', validate=True)
             self._create_leave(self.employee_emp, work_entry_type, '2025-02-03', '2025-02-03', validate=True)
 
-        self._assert_get_allocation_data(allocation, (
+        self._assert_get_allocation_data_run_cron(allocation, (
                 # No more remaining leave once on the first leave first day
                 ('2025-01-03', 8, 0),
                 ('2025-02-01', 16, 8),
@@ -3915,13 +3957,12 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
         with freeze_time('2025-01-01'):
             allocation = self._create_form_test_accrual_allocation(
                 work_entry_type, '2025-01-01', self.employee_emp, self.accrual_plan_monthly_start_carryover_lost_hour)
-            allocation.action_approve()
             # 2x1 day leave
             self._create_leave(self.employee_emp, work_entry_type, '2025-01-03', '2025-01-03', validate=True)
             self._create_leave(self.employee_emp, work_entry_type, '2025-02-03', '2025-02-03', validate=True)
 
         # As 'unit_of_measure = day', get_allocation_data will return remaining and allocated duration in day
-        self._assert_get_allocation_data(allocation, (
+        self._assert_get_allocation_data_run_cron(allocation, (
                 # Accrual for the first month
                 ('2025-01-01', 1, 1),
                 # First leave is taken into account, remaining leave decreases of 1 day
@@ -3950,6 +3991,8 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
         allocation = self._create_form_test_accrual_allocation(
             self.work_entry_type_day, '2024-01-01', self.employee_emp, self.accrual_plan_yearly_max_carriedover_days_start)
         allocation.action_approve()
+        # The amount accrued by the onchange must be saved, otherwise the yearly cap is bypassed
+        self.assertEqual(allocation.yearly_accrued_days, 21)
 
         # take 10 days in the past
         self._create_leave(self.employee_emp, self.work_entry_type_day, '2024-12-09', '2024-12-20', validate=True)
@@ -3961,7 +4004,7 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
         # 09/12/2024 to 31/12/2024: 11 days, the first leave is deducted as its start date is past
         # 01/01/2025 to 05/01/2025: 26 days, carryover occurred, from the 11 days only 5 are left, then the yearly 21 days are added
         # from 06/01/2025: 16 days, the second leave is deducted as its start date is past
-        self._assert_get_allocation_data(allocation, (
+        self._assert_get_allocation_data_run_cron(allocation, (
                 # Accrual for the year 2024
                 ('2024-01-01', 21.0, 21.0),
                 ('2024-12-01', 21.0, 21.0),
@@ -3995,6 +4038,39 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
         allocation.action_refuse()
         self.env['hr.leave']._cancel_invalid_leaves()
         self.assertEqual(leave.state, 'cancel')
+
+    @freeze_time('2024-10-15')
+    def test_accrual_yearly_cap_onchange_rerun(self):
+        """ Assert the amount accrued by a previous run of the onchange is not kept when the start date
+            is edited several times in the form, otherwise it consumes the yearly cap of the final run
+        """
+        accrual_plan = self.env['hr.leave.accrual.plan'].create({
+            'name': 'Test Plan',
+            'work_entry_type_id': self.work_entry_type_day.id,
+            'accrued_gain_time': 'start',
+            'carryover_date': 'year_start',
+            'can_be_carryover': True,
+            'level_ids': [Command.create({
+                'milestone_date': 'creation',
+                'added_value': 2,
+                'frequency': 'monthly',
+                'cap_accrued_time_yearly': True,
+                'maximum_leave_yearly': 12,
+                'action_with_unused_accruals': 'lost',
+            })],
+        })
+        with Form(self.env['hr.leave.allocation'], 'hr_holidays.hr_leave_allocation_view_form_manager') as form:
+            form.name = 'Test accrual allocation'
+            form.accrual_plan_id = accrual_plan
+            # The onchange runs a first time with the default start date (today)
+            form.employee_id = self.employee_emp
+            form.work_entry_type_id = self.work_entry_type_day
+            form.date_from = '2024-05-01'
+            form.date_from = '2024-03-01'
+        allocation = form.record
+        # 2 days per month from March to October is 16 days, capped to 12
+        self.assertEqual(allocation.number_of_days, 12)
+        self.assertEqual(allocation.yearly_accrued_days, 12)
 
     @freeze_time('2026-01-01')
     def test_department_accrual_allocation(self):
@@ -4077,11 +4153,10 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
             accrual_plan = self.accrual_plan_monthly_start_carryover_year_start
             accrual_plan.update({'work_entry_type_id': self.work_entry_type_day.id})
             allocation = self._create_form_test_accrual_allocation(self.work_entry_type_day, '2025-12-01', self.employee_emp, accrual_plan)
-            allocation.action_approve()
 
         first_period_days = self._get_period_days('2025-12-01', '2025-12-14')
         first_period_total_days = self._get_period_days('2025-11-15', '2025-12-14')
-        self._assert_get_allocation_data(allocation, (
+        self._assert_get_allocation_data_run_cron(allocation, (
                 # Accrual for 2025-12-01 -> 2025-12-14 (partial period) and 2025-12-15 -> 2026-01-14
                 ('2025-12-15', days := first_period_days / first_period_total_days * 2 + 2),
                 # 2026-01-01: carryover date, nothing happens
@@ -4101,11 +4176,10 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
         with freeze_time('2025-12-01'):
             accrual_plan = self.accrual_plan_monthly_end_carryover_year_start
             allocation = self._create_form_test_accrual_allocation(self.work_entry_type_day, '2025-12-01', self.employee_emp, accrual_plan)
-            allocation.action_approve()
 
         first_period_days = self._get_period_days('2025-12-01', '2025-12-14')
         first_period_total_days = self._get_period_days('2025-11-15', '2025-12-14')
-        self._assert_get_allocation_data(allocation, (
+        self._assert_get_allocation_data_run_cron(allocation, (
                 ('2025-12-01', 0),
                 # 2025-12-01 -> 2025-12-14 : 14 days
                 ('2025-12-15', duration := first_period_days / first_period_total_days * 2),
@@ -4127,9 +4201,8 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
         with freeze_time('2025-12-16'):
             accrual_plan = self.accrual_plan_monthly_end_carryover_year_start_2_lvls
             allocation = self._create_form_test_accrual_allocation(self.work_entry_type_day, '2025-12-16', self.employee_emp, accrual_plan)
-            allocation.action_approve()
 
-        self._assert_get_allocation_data(allocation, (
+        self._assert_get_allocation_data_run_cron(allocation, (
                 # Beginning of the accrual: 0 days
                 ('2025-12-16', duration := 0),
                 # Carryover date, nothing happens
@@ -4158,9 +4231,8 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
         with freeze_time('2025-12-16'):
             accrual_plan = self.accrual_plan_monthly_start_carryover_year_start_2_lvls
             allocation = self._create_form_test_accrual_allocation(self.work_entry_type_day, '2025-12-16', self.employee_emp, accrual_plan)
-            allocation.action_approve()
 
-        self._assert_get_allocation_data(allocation, (
+        self._assert_get_allocation_data_run_cron(allocation, (
                 # Beginning of the accrual: 2025-12-16 -> 2026-01-15: 30 / 31
                 ('2025-12-16', duration := 30 / 31 * 2),
                 # Carryover date, nothing happens
@@ -4190,7 +4262,6 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
         with freeze_time('2026-01-15'):
             allocation = self._create_form_test_accrual_allocation(
                 self.work_entry_type_day, '2026-01-15', self.employee_emp, self.accrual_plan2)
-            allocation.action_approve()
 
         self._assert_accrual_allocation_nbr_of_days_and_nextcall(allocation, (
             # Accrual plan accrued time is 'end', so 0 days at the start
@@ -4247,3 +4318,240 @@ class TestAccrualAllocations(TestHrHolidaysCommon):
             ('employee_id', '=', test_employee.id),
         ])
         self.assertEqual(len(created_allocation), 2, "Another accrual allocation should be created for the employee based on their working schedule.")
+
+    def test_accrual_allocation_on_yearly_anniversary_date(self):
+        accrual_plan = self.dummy_accrual_plan
+        accrual_plan.update({'level_ids': [(0, 0, {
+            'added_value': 20,
+            'added_value_type': 'day',
+            'frequency': 'yearly',
+            'yearly_option': 'anniversary',
+            'milestone_date': 'creation',
+            'action_with_unused_accruals': 'all',
+            'carryover_options': 'unlimited',
+            'accrual_validity': False,
+        })]})
+
+        allocation = self.env['hr.leave.allocation'].with_user(self.user_hrmanager).create({
+            'name': 'Yearly Accrual',
+            'accrual_plan_id': accrual_plan.id,
+            'employee_id': self.employee_emp.id,
+            'work_entry_type_id': self.work_entry_type.id,
+            'date_from': date(2026, 9, 21),
+            'number_of_days': 0,
+        })
+
+        self._assert_get_allocation_data_run_cron(allocation, (
+            ('2026-09-21', 0),
+            ('2027-09-20', 0),
+            ('2027-09-21', 20),
+            ('2028-09-20', 20),
+            ('2028-09-21', 40),
+        ), ('allocated_duration',))
+
+    def test_accrual_allocation_on_monthly_anniversary_date(self):
+        accrual_plan = self.dummy_accrual_plan
+        accrual_plan.update({'level_ids': [(0, 0, {
+            'added_value': 2,
+            'added_value_type': 'day',
+            'frequency': 'monthly',
+            'monthly_option': 'anniversary',
+            'milestone_date': 'creation',
+            'action_with_unused_accruals': 'all',
+            'carryover_options': 'unlimited',
+            'accrual_validity': False,
+        })]})
+        allocation = self.env['hr.leave.allocation'].with_user(self.user_hrmanager).create({
+            'name': 'Monthly Accrual',
+            'accrual_plan_id': accrual_plan.id,
+            'employee_id': self.employee_emp.id,
+            'work_entry_type_id': self.work_entry_type.id,
+            'date_from': date(2026, 9, 21),
+            'number_of_days': 0,
+        })
+
+        self._assert_get_allocation_data_run_cron(allocation, (
+            ('2026-09-21', 0),
+            ('2026-10-20', 0),
+            ('2026-10-21', 2),
+            ('2027-09-21', 24),
+        ), ('allocated_duration',))
+
+    def test_accrual_allocation_on_weekly_anniversary_date(self):
+        accrual_plan = self.dummy_accrual_plan
+        accrual_plan.update({'level_ids': [(0, 0, {
+            'added_value': 1,
+            'added_value_type': 'day',
+            'frequency': 'weekly',
+            'weekly_option': 'anniversary',
+            'milestone_date': 'creation',
+            'action_with_unused_accruals': 'all',
+            'carryover_options': 'unlimited',
+            'accrual_validity': False,
+        })]})
+        allocation = self.env['hr.leave.allocation'].with_user(self.user_hrmanager).create({
+            'name': 'Weekly Accrual',
+            'accrual_plan_id': accrual_plan.id,
+            'employee_id': self.employee_emp.id,
+            'work_entry_type_id': self.work_entry_type.id,
+            'date_from': date(2026, 9, 21),
+            'number_of_days': 0,
+        })
+
+        self._assert_get_allocation_data_run_cron(allocation, (
+            ('2026-09-21', 0),
+            ('2026-09-27', 0),
+            ('2026-09-28', 1),
+            ('2026-10-04', 1),
+            ('2026-10-05', 2),
+            ('2027-01-01', 14),
+        ), ('allocated_duration',))
+
+    def test_accrual_allocation_from_working_schedule_contract_template(self):
+        """ A contract template (version without employee) never gets an allocation
+        from its working schedule. """
+        attendances = []
+        for index in range(5):
+            attendances.append((0, 0, {
+                'hour_from': 8,
+                'hour_to': 12,
+                'dayofweek': str(index),
+            }))
+            attendances.append((0, 0, {
+                'hour_from': 13,
+                'hour_to': 18,
+                'dayofweek': str(index),
+            }))
+        calendar_emp = self.env['resource.calendar'].create({
+            'name': '45 Hours',
+            'attendance_ids': attendances,
+            'leave_accrual_plan_id': self.accrual_plan_monthly_end.id,
+        })
+        contract_template = self.env['hr.version'].create({
+            'name': 'Contract Template',
+            'employee_id': False,
+        })
+        contract_template.resource_calendar_id = calendar_emp
+        self.assertFalse(contract_template.allocation_from_working_schedule_id)
+
+    def test_allocation_warning_uses_request_date_balance(self):
+        """
+        The allocation warning of a time off request must be based on the balance at the
+        request start date (including future accruals).
+        """
+        with freeze_time('2026-01-15'):
+            allocation = self._create_form_test_accrual_allocation(
+                self.work_entry_type_day,
+                '2026-01-01',
+                self.employee_emp,
+                self.accrual_plan_monthly_end,
+            )
+            allocation.action_approve()
+            self.assertEqual(allocation.number_of_days, 0)
+
+            # 2 days accrued on each of 2026-02-01, 2026-03-01 and 2026-04-01
+            with Form(self.env['hr.leave'].with_context(default_employee_id=self.employee_emp.id)) as leave_form:
+                leave_form.work_entry_type_id = self.work_entry_type_day
+                leave_form.request_date_from = date(2026, 4, 7)
+                leave_form.request_date_to = date(2026, 4, 10)
+                self.assertEqual(leave_form.number_of_days, 4)
+                self.assertFalse(leave_form.allocation_display_warning)
+            leave = leave_form.record
+            self.assertFalse(leave.allocation_display_warning)
+
+            leave_form = Form(leave)
+            leave_form.request_date_to = date(2026, 4, 15)
+            self.assertEqual(leave_form.number_of_days, 7)
+            self.assertEqual(leave_form.allocation_display_warning, "Only 6.0 day(s) available")
+
+    def test_accrual_future_balance_leave_excess(self):
+        """ When taking too many leaves in the future, assert the 'future_accrual_exceeding_duration' and 'total_virtual_excess'
+            are computed properly
+            Also assert the balance computation after the leave invalidation cron has been run
+        """
+        self.accrual_plan_monthly_end.level_ids[0].added_value = 1
+        with freeze_time('2026-01-01'):
+            allocation = self._create_form_test_accrual_allocation(
+                self.work_entry_type_day,
+                '2026-01-01',
+                self.employee_emp,
+                self.accrual_plan_monthly_end,
+                number_of_days=0,
+            )
+            allocation.action_approve()
+            self.assertEqual(allocation.number_of_days, 0)
+
+            tested_keys = ('remaining_leaves', 'accrual_diff', 'future_accrual_exceeding_duration', 'total_virtual_excess')
+            take_leave = partial(self._take_leave, self.employee_emp, self.work_entry_type_day)
+            leave1, leave2, leave3 = self._assert_get_allocation_data(allocation.work_entry_type_id, allocation.employee_id, [
+                take_leave('2026-11-02', '2026-11-06', nbr_of_days=5),
+                (date(2026, 1, 1), 0, 0, 0, 0),
+                # 11 accrual happened = 11 allocated days, 6 available (5 days of leave)
+                (date(2026, 12, 1), 6, 11, 0, 0),
+                take_leave('2026-10-05', '2026-10-08', nbr_of_days=4),
+                (date(2026, 1, 1), 0, 0, 0, 0),
+                # 11 accrual happened = 11 allocated days, 2 available (9 days of leave)
+                (date(2026, 12, 1), 2, 11, 0, 0),
+                take_leave('2026-09-07', '2026-09-11', nbr_of_days=5),
+                # On the 2026-11-02, 10 days have been allocated by the accrual plan, but 14d of leaves have been taken
+                # -> 4 days of 'future_accrual_exceeding_duration'
+                (date(2026, 1, 1), 0, 0, 4, 0),
+                # 'future_accrual_exceeding_duration' goes in 'total_virtual_excess' (because the leaves are now 'in the past')
+                (date(2026, 12, 1), 1, 11, 0, 4),
+            ], tested_keys)
+
+        with freeze_time('2026-10-05'):
+            self.env['hr.leave']._cancel_invalid_leaves()
+            self._run_update_accrual_cron()
+            self.assertEqual((leave1.state, leave2.state, leave3.state), ('cancel', 'validate', 'validate'))
+            self._assert_get_allocation_data(allocation.work_entry_type_id, allocation.employee_id, [
+                (date(2026, 12, 1), 0, 0),
+                (date(2027, 1, 1), 0, 0),
+                (date(2027, 5, 1), 0, 0),
+            ], ('future_accrual_exceeding_duration', 'total_virtual_excess'))
+
+    @freeze_time('2026-01-01')
+    def test_multiple_accrual_plan_same_work_entry(self):
+        """ Assert computation of the balance of a given work entry type in 6 months,
+            in 1 year or in 3 years takes the same amount of queries
+        """
+        self.accrual_plan_monthly_end.level_ids[0].added_value = 1
+        allocation1 = self._create_form_test_accrual_allocation(
+            self.work_entry_type_day,
+            '2026-01-01',
+            self.employee_emp,
+            self.accrual_plan_monthly_end,
+            number_of_days=0,
+        )
+        allocation1.action_approve()
+        allocation2 = self._create_form_test_accrual_allocation(
+            self.work_entry_type_day,
+            '2026-01-01',
+            self.employee_emp,
+            self.accrual_plan_monthly_end,
+            number_of_days=0,
+        )
+        allocation2.action_approve()
+
+        self._create_leave(self.employee_emp, self.work_entry_type_day, '2026-02-03', '2026-02-03', validate=True)
+
+        def count_queries(target_date):
+            self.env.flush_all()
+            count_before = self.env.cr.sql_log_count
+            self.work_entry_type_day.get_allocation_data(self.employee_emp, target_date)
+            self.env.flush_all()
+            return self.env.cr.sql_log_count - count_before
+
+        # Call the method once for warm up
+        count_queries(date(2026, 3, 1))
+
+        # The exact count depends on the installed modules: only compare the dates between them
+        expected_query_count = count_queries(date(2026, 7, 1))
+
+        for target_date in (date(2027, 1, 1), date(2029, 1, 1)):
+            with self.subTest(target_date=target_date):
+                self.assertEqual(
+                    count_queries(target_date),
+                    expected_query_count,
+                    "The number of queries should not depend on how far in the future the balance is computed",
+                )

@@ -362,6 +362,7 @@
                         <group>
                             <field name="scope" class="oe_inline" widget="badges_selection" invisible="available_scopes_count == 1"/>
                             <field name="duration" string="Expires" class="oe_inline" widget="badges_selection"/>
+                            <field name="readonly" string="Readonly"/>
                         </group>
                         <footer>
                             <button name="make_key" type="object" string="Create Key" class="btn-primary" data-hotkey="q"/>
@@ -400,9 +401,9 @@
                                     import requests<br/><br/>
                                     url = "<field name="base_url"/>"<br/>
                                     # Store the API key securely, not in the code.<br/>
-                                    mcp_key = os.environ["ODOO_MCP_KEY"]<br/><br/>
+                                    api_key = os.environ["ODOO_API_KEY"]<br/><br/>
                                     headers = {<br/>
-                                        "Authorization": f"bearer {mcp_key}",<br/>
+                                        "Authorization": f"bearer {api_key}",<br/>
                                         "Content-Type": "application/json",<br/>
                                     }
                                 </code>
@@ -550,6 +551,7 @@
                     <field name="user_id"/>
                     <field name="name"/>
                     <field name="scope"/>
+                    <field name="readonly"/>
                     <field name="create_date"/>
                     <button type="object" name="remove" title="Delete API key." icon="delete" icon_class="oi-filled"/>
                 </list>

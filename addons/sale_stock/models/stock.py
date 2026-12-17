@@ -150,6 +150,15 @@ class StockMove(models.Model):
         distinct_fields.append('sale_line_id')
         return distinct_fields
 
+    def _get_moves_by_invoice(self):
+        moves_by_invoice = defaultdict(lambda: self.env['stock.move'])
+        for move in self:
+            for invoice in move.sale_line_id.invoice_lines.move_id:
+                if invoice.state != 'posted':
+                    continue
+                moves_by_invoice[invoice] |= move
+        return moves_by_invoice
+
     def _get_origin_company_domains(self, operator, value):
         domains = super()._get_origin_company_domains(operator, value)
         domains.append(Domain.AND([
@@ -283,21 +292,20 @@ class StockPicking(models.Model):
                     picking.move_type = "one"
 
     def _set_sale_id(self):
-        if self.reference_ids:
-            if self.sale_id:
-                self.reference_ids.sale_ids = [Command.link(self.sale_id.id)]
-            else:
-                sale_order = self.move_ids.sale_line_id.order_id
-                if len(sale_order) == 1:
-                    self.reference_ids.sale_ids = [Command.unlink(sale_order.id)]
-        else:
-            if self.sale_id:
-                reference = self.env['stock.reference'].sudo().create({
-                    'sale_ids': [Command.link(self.sale_id.id)],
-                    'name': self.sale_id.sudo().name,
-                })
-                self._add_reference(reference)
-        self.move_ids._reassign_sale_lines(self.sale_id)
+        for picking in self:
+            sale_order = picking.sale_id
+            references = sale_order.stock_reference_ids
+            # Destination moves still link this picking to its original supply chain.
+            chain_references = picking.move_ids.move_dest_ids.reference_ids
+            picking._remove_reference(picking.reference_ids.filtered('sale_ids') - references - chain_references)
+            if sale_order:
+                if not references:
+                    references = self.env['stock.reference'].sudo().create({
+                        'sale_ids': [Command.link(sale_order.id)],
+                        'name': sale_order.sudo().name,
+                    })
+                picking._add_reference(references)
+            picking.move_ids._reassign_sale_lines(sale_order)
 
     def _action_done(self):
         res = super()._action_done()
@@ -358,6 +366,17 @@ class StockPicking(models.Model):
 
         return return_picking
 
+    def action_view_sale_order(self):
+        self.ensure_one()
+        if self.sale_id:
+            return {
+                'type': 'ir.actions.act_window',
+                'res_model': 'sale.order',
+                'res_id': self.sale_id.id,
+                'view_mode': 'form',
+            }
+        return False
+
     def _log_less_quantities_than_expected(self, moves):
         """ Log an activity on sale order that are linked to moves. The
         note summarize the real processed quantity and promote a
@@ -407,6 +426,9 @@ class StockPicking(models.Model):
         if self.sale_id:
             vals['sale_id'] = self.sale_id.id
         return vals
+
+    def _get_related_account_moves(self):
+        return self.move_ids.sale_line_id.invoice_lines.move_id or super()._get_related_account_moves()
 
 
 class StockLot(models.Model):

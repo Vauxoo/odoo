@@ -1,6 +1,6 @@
 import { CallContextMenu } from "@mail/discuss/call/common/call_context_menu";
 import { CallParticipantVideo } from "@mail/discuss/call/common/call_participant_video";
-import { CONNECTION_TYPES } from "@mail/discuss/call/common/rtc_service";
+import { CONNECTION_TYPES } from "@mail/discuss/call/common/connection_types";
 import { TalkingAudioBars } from "@mail/discuss/call/common/talking_audio_bars";
 import { useHover } from "@mail/utils/common/hooks";
 import { extractAccentColor } from "@mail/utils/common/misc";
@@ -17,12 +17,14 @@ import {
     usePlugin,
     useProps,
 } from "@odoo/owl";
+import { UIPlugin } from "@web/core/ui/ui_plugin";
 import { useService } from "@web/core/utils/hooks";
 import { rpc } from "@web/core/network/rpc";
 import { DebugModePlugin } from "@web/core/debug_mode_plugin";
 import { Dropdown } from "@web/core/dropdown/dropdown";
 import { useDropdownState } from "@web/core/dropdown/dropdown_hooks";
 import { attClassObjectToString } from "@mail/utils/common/format";
+import { useAncestors } from "@mail/core/common/ancestor_plugin";
 
 const HIDDEN_CONNECTION_STATES = new Set(["connected", "completed"]);
 
@@ -37,6 +39,7 @@ export class CallParticipantCard extends Component {
 
     setup() {
         super.setup();
+        this.ancestors = useAncestors();
         this.cardBgColor = signal();
         this.rtc = useService("discuss.rtc");
         this.store = useService("mail.store");
@@ -58,12 +61,13 @@ export class CallParticipantCard extends Component {
             isSidebarItem: types.boolean().optional(),
             minimized: types.boolean().optional(),
         });
-        this.ui = useService("ui");
+        this.ui = usePlugin(UIPlugin);
         this.rootHover = useHover(this.root);
         this.contextMenuDropdownState = useDropdownState();
         this.isMobileOS = isMobileOS();
         this.dragPos = undefined;
         this.isDrag = false;
+        this.stopDrag = undefined;
         onMounted(async () => {
             const avatarUrl = this.channelMember?.avatarUrl;
             if (avatarUrl) {
@@ -78,6 +82,7 @@ export class CallParticipantCard extends Component {
             });
         });
         onWillUnmount(() => {
+            this.stopDrag?.();
             if (!this.rtcSession) {
                 return;
             }
@@ -137,7 +142,10 @@ export class CallParticipantCard extends Component {
 
     get isSmall() {
         return Boolean(
-            this.props.isSidebarItem || this.ui.isSmall || this.props.minimized || this.props.inset
+            this.props.isSidebarItem ||
+                this.ui.isSmall() ||
+                this.props.minimized ||
+                this.props.inset
         );
     }
 
@@ -231,6 +239,17 @@ export class CallParticipantCard extends Component {
         return this.rtcSession?.isLocallyMuted;
     }
 
+    /** The user's own screen, paused against the infinite mirror effect. */
+    showsStreamPaused() {
+        return (
+            !this.props.isSidebarItem &&
+            this.props.cardData.type === "screen" &&
+            this.rtcSession?.eq(this.rtc.selfSession) &&
+            this.rtc.screenTrack &&
+            this.rtc.isScreenTrackPaused
+        );
+    }
+
     async onClick(ev) {
         if (isEventHandled(ev, "CallParticipantCard.clickVolumeAnchor")) {
             return;
@@ -265,9 +284,23 @@ export class CallParticipantCard extends Component {
         if (!this.props.inset) {
             return;
         }
-        const onMousemove = (ev) => this.drag(ev);
+        this.stopDrag?.();
+        const onMousemove = (ev) => {
+            if (!this.props.inset) {
+                this.stopDrag();
+                return;
+            }
+            this.drag(ev);
+        };
         const onMouseup = () => {
-            this.drop();
+            if (this.props.inset) {
+                this.drop();
+            }
+            this.stopDrag();
+        };
+        this.stopDrag = () => {
+            this.dragPos = undefined;
+            this.stopDrag = undefined;
             document.removeEventListener("mouseup", onMouseup);
             document.removeEventListener("mousemove", onMousemove);
         };
@@ -300,7 +333,7 @@ export class CallParticipantCard extends Component {
         const clientX = ev.clientX ?? ev.touches[0].clientX;
         const clientY = ev.clientY ?? ev.touches[0].clientY;
         if (this.dragPos) {
-            this.env.inDiscussCallView.dragInsetBy(
+            this.ancestors.inDiscussCallView.dragInsetBy(
                 this.props.cardData.key,
                 clientX - this.dragPos.posX,
                 clientY - this.dragPos.posY
@@ -314,6 +347,6 @@ export class CallParticipantCard extends Component {
             return;
         }
         this.dragPos = undefined;
-        this.env.inDiscussCallView.dropInset(this.props.cardData.key);
+        this.ancestors.inDiscussCallView.dropInset(this.props.cardData.key);
     }
 }

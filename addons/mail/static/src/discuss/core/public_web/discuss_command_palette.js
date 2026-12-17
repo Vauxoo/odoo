@@ -1,13 +1,14 @@
-import { Component, proxy, t, useProps } from "@odoo/owl";
+import { Component, proxy, t, usePlugin, useProps } from "@odoo/owl";
 
 import { DiscussAvatar } from "@mail/core/common/discuss_avatar";
+import { StorePlugin } from "@mail/core/common/store_plugin";
 import { Dialog } from "@web/core/dialog/dialog";
+import { DialogPlugin } from "@web/core/dialog/dialog_plugin";
 import { _t } from "@web/core/l10n/translation";
 import { normalize } from "@web/core/l10n/utils";
 import { registry } from "@web/core/registry";
-import { useService } from "@web/core/utils/hooks";
+import { UIPlugin } from "@web/core/ui/ui_plugin";
 import { highlightText } from "@web/core/utils/html";
-import { useEnv } from "@web/owl2/utils";
 
 const commandSetupRegistry = registry.category("command_setup");
 const commandProviderRegistry = registry.category("command_provider");
@@ -25,8 +26,7 @@ class CreateChannelDialog extends Component {
             close: t.function([t.instanceOf(MouseEvent)]),
             name: t.string().optional(),
         });
-        this.store = useService("mail.store");
-        this.orm = useService("orm");
+        this.store = usePlugin(StorePlugin);
         this.state = proxy({
             name: this.props.name || "",
             isInvalid: false,
@@ -62,8 +62,8 @@ export class DiscussCommand extends Component {
 
     setup() {
         super.setup();
-        this.store = useService("mail.store");
-        this.ui = useService("ui");
+        this.store = usePlugin(StorePlugin);
+        this.ui = usePlugin(UIPlugin);
         this.props = useProps({
             action: t
                 .object({
@@ -90,7 +90,11 @@ export class DiscussCommand extends Component {
     }
 
     get email() {
-        return this.props.persona?.email;
+        return this.props.persona?.displayEmail;
+    }
+
+    hasNameSideText() {
+        return Boolean(this.props.persona?.statusSubtitle?.());
     }
 }
 
@@ -118,21 +122,13 @@ async function makeNewChannel(name, store, is_readonly = false) {
 }
 
 export class DiscussCommandPalette {
-    /**
-     * @param {import("@web/env").OdooEnv} env
-     * @param {import("services").ServiceFactories} env.services
-     */
-    constructor(env, options) {
-        this.env = env;
+    constructor(options) {
         this.options = options;
-        this.dialog = env.services.dialog;
+        this.dialog = usePlugin(DialogPlugin);
         /** @type {import("models").Store} */
-        this.store = env.services["mail.store"];
-        this.orm = env.services.orm;
-        this.suggestion = env.services["mail.suggestion"];
-        this.ui = env.services.ui;
+        this.store = usePlugin(StorePlugin);
+        this.ui = this.store.ui;
         this.commands = [];
-        this.options = options;
         this.cleanedTerm = normalize(this.options.searchValue);
     }
 
@@ -143,7 +139,7 @@ export class DiscussCommandPalette {
 
     /** @param {Record[]} [filtered] persona or thread to filters, e.g. being build already in a category in a patch such as MENTIONS or RECENT */
     buildResults(filtered) {
-        const TOTAL_LIMIT = this.ui.isSmall ? 7 : 10;
+        const TOTAL_LIMIT = this.ui.isSmall() ? 7 : 10;
         const remaining = TOTAL_LIMIT - (filtered ? filtered.size : 0);
         let partners = [];
         if (this.store.self_user?.share === false) {
@@ -151,10 +147,10 @@ export class DiscussCommandPalette {
                 (partner) =>
                     partner.main_user_id?.share === false &&
                     (normalize(partner.displayName || "").includes(this.cleanedTerm) ||
-                        normalize(partner.email || "").includes(this.cleanedTerm)) &&
+                        normalize(partner.displayEmail || "").includes(this.cleanedTerm)) &&
                     (!filtered || !filtered.has(partner))
             );
-            partners = this.suggestion
+            partners = this.store
                 .sortPartnerSuggestions(partners, this.cleanedTerm)
                 .slice(0, TOTAL_LIMIT);
         }
@@ -271,7 +267,7 @@ export class DiscussCommandPalette {
                 name: _t("View hidden conversations"),
                 props: { action: {} },
                 action: () => {
-                    this.env.services.action.doAction("mail.discuss_my_conversations_action");
+                    this.store.action.doAction("mail.discuss_my_conversations_action");
                 },
             };
         }
@@ -282,11 +278,9 @@ export class DiscussCommandPalette {
 commandProviderRegistry.add("find_or_start_conversation", {
     namespace: "@",
     async provide(options) {
-        const env = useEnv();
-        const palette = new DiscussCommandPalette(env, options);
+        const palette = new DiscussCommandPalette(options);
         await palette.fetch();
         palette.buildResults();
-        palette.commands.slice(0, 8);
         if (!palette.store.inPublicPage) {
             if (palette.cleanedTerm) {
                 palette.commands.push(palette.makeDiscussCommand(NEW_CHANNEL));

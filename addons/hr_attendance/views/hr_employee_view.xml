@@ -13,14 +13,8 @@
         <field name="inherit_id" ref="hr.view_employee_form"/>
         <field name="priority">110</field>
         <field name="arch" type="xml">
-            <field name="resource_calendar_id" position="after">
-                <field name="attendance_based"/>
-            </field>
             <button name="action_open_versions" position="before">
-                <field name="attendance_state" invisible="1"/>
-                <field name="hours_last_month" groups="hr_attendance.group_hr_attendance_officer" invisible="1"/>
-                <field name="display_attendances" invisible="1"/>
-                <field name="hours_last_month_display" invisible="1"/>
+                <field name="display_attendances" invisible="1"/> <!-- drives invisible of the worked hours stat button -->
                 <button name="action_open_last_month_attendances"
                         class="oe_stat_button"
                         icon="schedule"
@@ -96,8 +90,6 @@
         </field>
     </record>
 
-    <menuitem id="menu_hr_attendance_employee" name="Employees" parent="hr_attendance.menu_hr_attendance_view_attendances_management" action="hr_employee_attendance_action_kanban" groups="hr_attendance.group_hr_attendance_officer" sequence="2"/>
-
     <record id="view_employee_tree_inherit_leave" model="ir.ui.view">
         <field name="name">hr.employee.list.leave</field>
         <field name="model">hr.employee</field>
@@ -120,24 +112,8 @@
                 show_unusual_days="True"
                 quick_create_view_id="%(hr_attendance.hr_attendance_create_view_form)d"
                 mode="month"
-                color="wet_color">
-                <field name="wet_color" invisible="1"/>
-                <field name="work_entry_type_id" filters="1" color="color"/>
-                <field name="worked_hours" widget="float_time"/>
-                <popover>
-                    <templates>
-                        <t t-name="popover-body" class="gap-3">
-                            <div class="d-flex align-items-baseline gap-2" invisible="not work_entry_type_id">
-                                <i class="oi oi-fw text-400" data-icon="label" aria-hidden="true" title="Time Type"/>
-                                <field name="work_entry_type_id"/>
-                            </div>
-                            <div class="d-flex align-items-baseline gap-2" invisible="not worked_hours">
-                                <i class="oi oi-fw text-400" data-icon="schedule" aria-hidden="true" title="Worked Hours"/>
-                                <field name="worked_hours" widget="float_time"/>
-                            </div>
-                        </t>
-                    </templates>
-                </popover>
+                color="color">
+                <field name="color" invisible="1"/>
             </calendar>
         </field>
     </record>

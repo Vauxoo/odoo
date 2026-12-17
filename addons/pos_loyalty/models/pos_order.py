@@ -55,12 +55,10 @@ class PosOrder(models.Model):
             report_by_card = {}
             for line in self.lines:
                 card = line.card_id
-                if (card and card.source_pos_order_id in self
-                        and card.program_id.program_type == 'gift_card'
-                        and not (line.gift_card_vals or {}).get('code')
+                if (card and card.program_id.program_type == 'gift_card'
+                        and card.points > 0
                         and card.program_id.pos_report_print_id):
                     report_by_card[card.id] = card.program_id.pos_report_print_id.id
-
             for card_data in result['loyalty.card']:
                 if card_data['id'] in barcode_by_card:
                     card_data['_barcode_base64'] = barcode_by_card[card_data['id']]
@@ -121,7 +119,7 @@ class PosOrder(models.Model):
         history_vals = []
         movements = []
 
-        topup_lines = self.lines.filtered(
+        topup_lines, earning_lines = self.lines.partitioned(
             lambda l: not l.is_reward_line and not l._is_tip_line() and (
                 l._get_loyalty_program() in programs
                 or l.refunded_orderline_id.card_id.program_id in programs
@@ -170,7 +168,6 @@ class PosOrder(models.Model):
             LoyaltyHistory.create(history_vals)
             history_vals = []
 
-        earning_lines = self.lines - topup_lines
         for program in programs:
             reward_lines = self.lines.filtered(
                 lambda l: l.is_reward_line and l.reward_id.program_id == program
@@ -255,9 +252,10 @@ class PosOrder(models.Model):
                 LoyaltyHistory.create(history_vals)
                 history_vals = []
 
-        new_cards = credited_cards.filtered(lambda c: c.source_pos_order_id == self)
-        if new_cards:
-            new_cards._send_creation_communication()
+        gift_cards = credited_cards.filtered(lambda c: c.program_id.program_type == 'gift_card' and c.points > 0)
+        if gift_cards:
+            gift_cards._send_creation_communication()
+
         return credited_cards
 
     def _get_mail_attachments(self, name, ticket, basic_ticket):
@@ -384,3 +382,13 @@ class PosOrder(models.Model):
             'expiration_date': program.date_to or False,
             'source_pos_order_id': self.id,
         })
+
+    def _is_program_pricelist_valid(self, program):
+        """
+        Whether `program` is available for this order's pricelist.
+        mirror of *static/src/app/models/pos_order.js* PosOrder.isProgramPricelistValid
+        """
+        return (
+            not program.pricelist_ids or
+            self.pricelist_id in program.pricelist_ids
+        )

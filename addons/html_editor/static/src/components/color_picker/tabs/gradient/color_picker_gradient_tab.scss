@@ -14,6 +14,13 @@
     }
 }
 
+.o_colorpicker_gradient_section:has(button) {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 0.25rem;
+    padding: 0.5rem;
+}
+
 .o_custom_gradient_button[style*="background-image"] {
     background: unset;
 }
@@ -74,9 +81,6 @@
             box-shadow: 0 0 0 1px var(--o-color-picker-bg, $white), 0 0 0 3px var(--o-color-picker-active-color, $o-enterprise-action-color);
         }
         &::-moz-range-thumb {
-            box-shadow: 0 0 0 1px var(--o-color-picker-bg, $white), 0 0 0 3px var(--o-color-picker-active-color, $o-enterprise-action-color);
-        }
-        &::-ms-thumb {
             box-shadow: 0 0 0 1px var(--o-color-picker-bg, $white), 0 0 0 3px var(--o-color-picker-active-color, $o-enterprise-action-color);
         }
     }

@@ -1,5 +1,5 @@
 import { OdooViewsDataSource } from "@spreadsheet/data_sources/odoo_views_data_source";
-import { EvaluationError } from "@odoo/o-spreadsheet";
+
 import { _t } from "@web/core/l10n/translation";
 import {
     formatDateTime,
@@ -9,12 +9,12 @@ import {
 } from "@web/core/l10n/dates";
 import { orderByToString } from "@web/search/utils/order_by";
 
-import * as spreadsheet from "@odoo/o-spreadsheet";
+import { EvaluationError, constants, helpers } from "@odoo/o-spreadsheet";
 import { LOADING_ERROR } from "@spreadsheet/data_sources/data_source";
 import { getFullFieldStringFromPath } from "../data_sources/data_source";
 
-const { toNumber, deepEquals } = spreadsheet.helpers;
-const { DEFAULT_LOCALE } = spreadsheet.constants;
+const { toNumber, deepEquals } = helpers;
+const { DEFAULT_LOCALE } = constants;
 
 /**
  * @typedef {import("@spreadsheet").OdooFields} OdooFields
@@ -176,6 +176,7 @@ export class ListDataSource extends OdooViewsDataSource {
             case "many2one":
             case "many2many":
             case "one2many":
+            case "reference":
                 spec[field.name] = {
                     fields: {
                         display_name: {},
@@ -365,6 +366,7 @@ export class ListDataSource extends OdooViewsDataSource {
     _parseServerValue(field, value) {
         switch (field.type) {
             case "many2one":
+            case "reference":
                 return value.display_name ?? "";
             case "one2many":
             case "many2many": {
@@ -517,7 +519,7 @@ export class ListDataSource extends OdooViewsDataSource {
         return {
             resModel: data.resModel,
             type: "list",
-            fields: data.columns,
+            fields: [...this.fieldPathsToFetch],
             groupby: undefined,
             domain: this._searchParams.domain,
         };

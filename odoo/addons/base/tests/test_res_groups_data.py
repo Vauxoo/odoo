@@ -12,6 +12,10 @@ class TestGroupsOdoo(common.TransactionCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
+        # remove group_multi_currency, auto-granted since 2+ currencies are active
+        group_user = cls.env.ref('base.group_user')
+        group_mc = cls.env.ref('base.group_multi_currency')
+        group_user.sudo()._remove_group(group_mc)
         cls.test_group = cls.env['res.groups'].create({
             'name': 'test with implied user',
             'implied_ids': [Command.link(cls.env.ref('base.group_user').id)]
@@ -386,6 +390,16 @@ class TestGroupsOdoo(common.TransactionCase):
         self.assertGreater(len(system._get_external_ids()[system.id]), 1, "Group with multiple xmlids")
         self.definitions = self.env['res.groups']._get_group_definitions()
         self.assertEqual(self.parse_repr('base.group_system'), self.parse_repr('base.test_group_system'))
+
+    def test_groups_8_keep_one_administrator(self):
+        """ Removing all the users from the administrator group, from the group
+        side, must be forbidden as it is from the user side. """
+        group_system = self.env.ref('base.group_system')
+        self.assertTrue(group_system.user_ids)
+        with self.assertRaises(ValidationError):
+            group_system.write({'user_ids': [Command.clear()]})
+        with self.assertRaises(ValidationError):
+            group_system.write({'user_ids': [Command.unlink(user.id) for user in group_system.user_ids]})
 
     def test_reduce_to_light_groups(self):
         job = self.env['res.groups.privilege'].create({'name': 'Monkey Job Positions'})

@@ -11,7 +11,7 @@ from odoo.tools.func import (
 )
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestFrozendict(BaseCase):
     def test_frozendict_immutable(self):
         """ Ensure that a frozendict is immutable. """
@@ -54,7 +54,7 @@ class TestFrozendict(BaseCase):
         }))
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestLazy(BaseCase):
     def test_lazy_compare(self):
         """ Ensure that a lazy can be compared with an other lazy. """
@@ -154,6 +154,19 @@ class TestClassproperty(BaseCase):
         self.assertEqual(Foo.value, 2)
         self.assertEqual(Foo().count, 2)
         self.assertEqual(Foo.value, 2)
+
+    def test_lazy_classproperty_lambdas(self):
+        class Foo:
+            first = lazy_classproperty(lambda cls: 'first')
+            second = lazy_classproperty(lambda cls: 'second')
+
+        self.assertEqual(Foo.first, 'first')
+        self.assertEqual(Foo.second, 'second')
+        self.assertEqual(Foo().second, 'second')
+
+        reset_lazy_classproperties(Foo)
+        self.assertEqual(Foo.second, 'second')
+        self.assertEqual(Foo.first, 'first')
 
     def test_lazy_classproperty_inheritance(self):
         count = 0

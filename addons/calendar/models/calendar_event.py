@@ -171,6 +171,7 @@ class CalendarEvent(models.Model):
         compute='_compute_calendar_id', store=True, readonly=False, ondelete='cascade',
         domain=lambda self: self._get_calendar_id_domain())
     calendar_color = fields.Integer(related='calendar_id.color')
+    calendar_is_displayed = fields.Boolean(string="Display Calendar", compute='_compute_calendar_is_displayed')
     description = fields.Html('Description',
         help="""When synchronization with an external calendar is active, this description is synchronized \
         with the one of the associated meeting in that external calendar. Any update will be propagated there \
@@ -196,7 +197,7 @@ class CalendarEvent(models.Model):
         [('public', 'Public'),
          ('private', 'Private'),
          ('confidential', 'Only internal users'),
-         ('members_only', 'Shared Calendar Members Only')], 'Privacy',
+         ('members_only', 'Calendar Members Only')], 'Privacy',
         help="People to whom this event will be visible.")
     privacy_placeholder = fields.Char(compute='_compute_privacy_placeholder')
     effective_privacy = fields.Selection(
@@ -242,7 +243,7 @@ class CalendarEvent(models.Model):
         compute='_compute_dates', inverse='_inverse_dates')
     duration = fields.Float('Duration', compute='_compute_duration', store=True, readonly=False)
     # linked document
-    res_id = fields.Many2oneReference('Document ID', model_field='res_model')
+    res_id = fields.Many2oneReference('Document ID', model_field='res_model', ondelete='ignore')
     res_model_id = fields.Many2one('ir.model', 'Document Model', ondelete='cascade', index=True)
     res_model = fields.Char(
         'Document Model Name', related='res_model_id.model', readonly=True, store=True)
@@ -351,6 +352,13 @@ class CalendarEvent(models.Model):
             ("access_role", "in", ["writer", "owner"]),
         ])
 
+    @api.depends_context('uid')
+    @api.depends('user_id')
+    def _compute_calendar_is_displayed(self):
+        # If the user only has one calendar, there is no need to show the calendar field in the form on their events
+        for event in self:
+            event.calendar_is_displayed = event.user_id != self.env.user or len(self.env.user.writable_calendar_ids) > 1
+
     @api.depends("attendee_ids")
     def _compute_should_show_status(self):
         for event in self:
@@ -402,7 +410,8 @@ class CalendarEvent(models.Model):
     @api.depends_context('uid')
     def _compute_user_can_edit(self):
         for event in self:
-            if event.calendar_id and event.calendar_id.id in self.env.user.writable_calendar_ids.ids:
+            if (event.calendar_id and event.calendar_id.owner_id == self.env.user or
+                    (event.calendar_id.id in self.env.user.writable_calendar_ids.ids and event.privacy != 'private')):
                 event.user_can_edit = True
                 continue
             # By default, only current attendees, the organizer and the creator can edit the event.
@@ -427,7 +436,7 @@ class CalendarEvent(models.Model):
         for event in self:
             event.effective_privacy = (event.privacy
                                        or event.sudo().calendar_id.calendar_default_privacy
-                                       or event.user_id._find_or_create_primary_calendar().calendar_default_privacy if event.user_id else 'public')
+                                       or (event.user_id._find_or_create_primary_calendar().calendar_default_privacy if event.user_id else 'public'))
 
     def _search_effective_privacy(self, operator, value):
         if operator not in ('in', 'not in'):
@@ -557,7 +566,7 @@ class CalendarEvent(models.Model):
         """
         for event in self:
             if event.stop_date and event.start_date:
-                event.with_context(is_calendar_event_new=True).write({
+                event.with_context(is_calendar_event_new=True).update({
                     'start': fields.Datetime.from_string(event.start_date).replace(hour=8),
                     'stop': fields.Datetime.from_string(event.stop_date).replace(hour=18),
                 })
@@ -997,6 +1006,9 @@ class CalendarEvent(models.Model):
         return events
 
     def write(self, vals):
+        if not self:
+            return super().write(vals)
+
         values = vals
         detached_events = self.env['calendar.event']
         recurrence_update_setting = values.pop('recurrence_update', None)
@@ -1071,12 +1083,12 @@ class CalendarEvent(models.Model):
             detached_events |= self._apply_recurrence_values(recurrence_values, future=recurrence_update_setting == 'future_events')
 
         (detached_events & self).active = False
-        (detached_events - self).with_context(archive_on_error=True).unlink()
+        (detached_events - self).unlink()
 
         # Notify attendees if there is an alarm on the modified event, or if there was an alarm
         # that has just been removed, as it might have changed their next event notification
         if not self.env.context.get('dont_notify') and update_alarms:
-            self.recurrence_id._setup_alarms(recurrence_update=True)
+            self.recurrence_id._setup_alarms()
             if not self.recurrence_id:
                 self._setup_alarms()
         attendee_update_events = self.filtered(lambda ev: ev.user_id and ev.user_id != self.env.user)
@@ -1633,11 +1645,11 @@ class CalendarEvent(models.Model):
     def _get_trigger_alarm_types(self):
         return ['email']
 
-    def _setup_event_recurrent_alarms(self, events_by_alarm):
+    def _setup_event_recurrent_alarms(self):
         """ Setup alarms for recurrent events """
         for event in self:
             if event.recurrence_id:
-                next_date = event.get_next_alarm_date(events_by_alarm)
+                next_date = event.get_next_alarm_date()
                 # In cron, setup alarm only when there is a next date on the target. Otherwise the 'now()'
                 # check in the call below can generate undeterministic behavior and setup random alarms.
                 if next_date:
@@ -1648,38 +1660,36 @@ class CalendarEvent(models.Model):
         cron = self.env.ref('calendar.ir_cron_scheduler_alarm').sudo()
         alarm_types = self._get_trigger_alarm_types()
         events_to_notify = self.env['calendar.event']
-        triggers_by_events = {}
         for event in self:
-            existing_trigger = event.recurrence_id.sudo().trigger_id
             for alarm in (alarm for alarm in event.alarm_ids if alarm.alarm_type in alarm_types):
                 at = event.start - timedelta(minutes=alarm.duration_minutes)
-                create_trigger = not existing_trigger or existing_trigger and existing_trigger.call_at != at
-                if create_trigger and (not cron.lastcall or at > cron.lastcall):
+                if not cron.lastcall or at > cron.lastcall:
                     # Don't trigger for past alarms, they would be skipped by design
-                    trigger = cron._trigger(at=at)
-                    triggers_by_events[event.id] = trigger.id
+                    self._get_alarm_triggers(cron).add(at)
             if any(alarm.alarm_type == 'notification' for alarm in event.alarm_ids):
                 # filter events before notifying attendees through calendar_alarm_manager
                 events_to_notify |= event.filtered(lambda ev: ev.alarm_ids and ev.stop >= fields.Datetime.now())
         if events_to_notify:
             self.env['calendar.alarm_manager']._notify_next_alarm(events_to_notify.partner_ids.ids)
-        return triggers_by_events
 
-    def get_next_alarm_date(self, events_by_alarm):
+    def _get_alarm_triggers(self, cron):
+        """ Return the set of alarm trigger dates, created once at commit as the
+        same alarms can be set up several times in the same transaction """
+        if 'calendar.alarm_triggers' not in self.env.cr.precommit.data:
+            self.env.cr.precommit.data['calendar.alarm_triggers'] = set()
+
+            @self.env.cr.precommit.add
+            def create_triggers():
+                cron._trigger(at=sorted(self.env.cr.precommit.data.pop('calendar.alarm_triggers')))
+        return self.env.cr.precommit.data['calendar.alarm_triggers']
+
+    def get_next_alarm_date(self):
         self.ensure_one()
-        now = fields.Datetime.now()
         sorted_alarms = self.alarm_ids.sorted("duration_minutes")
-        triggered_alarms = sorted_alarms.filtered(lambda alarm: alarm.id in events_by_alarm)[0]
-        event_has_future_alarms = sorted_alarms[0] != triggered_alarms
         next_date = None
-        if self.recurrence_id.trigger_id and self.recurrence_id.trigger_id.call_at <= now:
-            next_date = self.start - timedelta(minutes=sorted_alarms[0].duration_minutes) \
-                if event_has_future_alarms \
-                else self.start
-        # For recurrent events, when there is no next_date and no trigger in the recurence, set the next
-        # date as the date of the next event. This keeps the single alarm alive in the recurrence.
-        recurrence_has_no_trigger = self.recurrence_id and not self.recurrence_id.trigger_id
-        if recurrence_has_no_trigger and not next_date and len(sorted_alarms) > 0:
+        # For recurrent events, set the next date as the date of the next event. This keeps the
+        # single alarm alive in the recurrence.
+        if self.recurrence_id and len(sorted_alarms) > 0:
             future_recurrent_events = self.recurrence_id.calendar_event_ids.filtered(lambda ev: ev.start > self.start)
             if future_recurrent_events:
                 # The next event (minus the alarm duration) will be the next date.
@@ -1755,7 +1765,7 @@ class CalendarEvent(models.Model):
                 detached_events |= recurrence.calendar_event_ids
                 recurrence.calendar_event_ids.recurrence_id = False
                 recurrences_to_unlink |= recurrence
-        recurrences_to_unlink.with_context(archive_on_error=True).unlink()
+        recurrences_to_unlink.unlink()
         return detached_events - self
 
     def _get_time_update_dict(self, base_event, time_values):

@@ -168,8 +168,8 @@ test("Many2ManyTagsField with and without color on desktop", async () => {
 
 test.tags("desktop");
 test("[Offline] Many2ManyTagsField", async () => {
-    const setOffline = mockOffline();
-    onRpc("web_save", () => expect.step(`web_save`));
+    const setOffline = mockOffline((route) => expect.step(`offline: ${route}`));
+    onRpc("web_save_offline", () => expect.step(`web_save_offline`));
 
     Partner._fields.partner_ids = fields.Many2many({
         string: "Partner",
@@ -247,12 +247,18 @@ test("[Offline] Many2ManyTagsField", async () => {
     await setOffline(false);
 
     expect(getService(OfflinePlugin).isOffline()).toBe(false);
-    await expect.waitForSteps(["web_save"]); // We sync when the connection returns
+    await expect.waitForSteps([
+        "offline: /web/dataset/call_kw/partner/web_name_search",
+        "offline: /web/dataset/call_kw/partner/web_name_search",
+        "offline: /web/dataset/call_kw/partner/web_read",
+        "offline: /web/dataset/call_kw/partner/web_save",
+        "web_save_offline", // We sync when the connection returns
+    ]);
 });
 
 test.tags("desktop");
 test("[Offline] Many2ManyTagsField autopopulated", async () => {
-    const setOffline = mockOffline();
+    const setOffline = mockOffline((route) => expect.step(`offline: ${route}`));
 
     Partner._fields.partner_ids = fields.Many2many({
         string: "Partner",
@@ -284,6 +290,7 @@ test("[Offline] Many2ManyTagsField autopopulated", async () => {
 
     await contains(".o_field_many2many_selection input").click();
     expect(queryAllTexts(`.o-autocomplete.dropdown li`)).toEqual(["first record", "aaa"]);
+    expect.verifySteps(["offline: /web/dataset/call_kw/partner/web_name_search"]);
 });
 
 test.tags("mobile");
@@ -708,45 +715,16 @@ test("Many2ManyTagsField: update color", async () => {
 
     // Update the color in readonly => write automatically
     await contains(badgeNode).click();
-    await contains('.o_colorlist button[data-color="1"]').click();
+    await contains(".o_colorlist button.o_colorlist_color_1").click();
     expect(badgeNode).toHaveAttribute("data-color", "1");
 
-    // Update the color in edit => write on save with rest of the record
+    // Update the color in edit => write automatically too
     await contains(badgeNode).click();
-    await contains('.o_colorlist button[data-color="6"]').click();
+    await contains(".o_colorlist button.o_colorlist_color_6").click();
     await animationFrame();
     expect(badgeNode).toHaveAttribute("data-color", "6");
 
-    // TODO POST WOWL GES: commented code below is to make the m2mtags more.
-    // consistent. No color change if edit => discard.
-    // await clickSave();
-
-    expect.verifySteps([
-        { color: 1 },
-        { color: 6 },
-        // { timmy: [[1, 12, { color: 6 }]] },
-    ]);
-
-    /*
-    badgeNode = queryOne(".o_tag.badge"); // need to refresh the reference
-
-    // Update the color in edit without save => we don't go through RPC
-    // so it's not saved and it is lost on discard.
-    await clickEdit();
-    await contains(badgeNode).click();
-    await contains('.o_colorlist button[data-color="8"]').click();
-    await animationFrame();
-    expect(badgeNode).toHaveAttribute("data-color",
-        "8"
-    );
-
-    await clickDiscard();
-
-    expect(badgeNode).toHaveAttribute("data-color",
-        "6"
-    );
-
-    */
+    expect.verifySteps([{ color: 1 }, { color: 6 }]);
 });
 
 test("Many2ManyTagsField without on_tag_click option", async () => {
@@ -973,7 +951,7 @@ test("Many2ManyTagsField: toggle colorpicker multiple times", async () => {
     expect(".o_field_many2many_tags .badge").toHaveAttribute("data-color", "0");
     expect(".o_colorlist").toHaveCount(1);
 
-    await contains('.o_colorlist button[data-color="2"]').click();
+    await contains(".o_colorlist button.o_colorlist_color_2").click();
 
     expect(".o_field_many2many_tags .badge").toHaveAttribute("data-color", "2");
     expect(".o_colorlist").toHaveCount(0);
@@ -2344,4 +2322,58 @@ test("many2many_tags limit and edit color on click", async () => {
     await contains("[name=timmy] .o_tag").click();
     expect(".o_colorlist").toHaveCount(1);
     expect(".o_field_many2many_tags .o_tag").toHaveCount(3); // Clicking on a tag should also expand all tags
+});
+
+test("Opening many2many_tags in x2many safely retains pending changes", async () => {
+    Partner._views = {
+        form: `<form><field name="name"/></form>`,
+    };
+
+    onRpc("get_formview_id", () => false);
+    onRpc("web_read", ({ model }) => {
+        expect.step(`web_read ${model}`);
+    });
+    onRpc("web_save", ({ model }) => {
+        expect.step(`web_save ${model}`);
+    });
+
+    await mountView({
+        type: "form",
+        resModel: "partner",
+        resId: 1,
+        arch: `
+            <form>
+                <field name="turtles">
+                    <list editable="bottom">
+                        <field name="partner_ids" widget="many2many_tags" options="{'on_tag_click': 'open_form'}"/>
+                        <field name="name"/>
+                    </list>
+                </field>
+            </form>`,
+    });
+
+    expect.verifySteps(["web_read partner"]);
+    expect(queryAllTexts(".o_data_row:eq(0) .o_field_widget[name=partner_ids] .o_tag")).toEqual([
+        "second record",
+        "aaa",
+    ]);
+
+    await contains(".o_data_row:eq(0) .o_data_cell[name=name]").click();
+    await contains(".o_data_row:eq(0) .o_field_widget[name=name] input").edit("dirty turtle");
+
+    await contains(".o_data_row:eq(0) .o_data_cell[name=partner_ids]").click();
+    await contains(".o_tag").click();
+    expect(".o_dialog").toHaveCount(1);
+    expect.verifySteps(["web_read partner"]);
+
+    await contains(".o_dialog .o_field_widget[name=name] input").edit("new tag name");
+    await contains(".o_dialog footer .o_form_button_save").click();
+    expect(".o_dialog").toHaveCount(0);
+    expect.verifySteps(["web_save partner", "web_read turtle"]);
+
+    expect(".o_data_row:eq(0) .o_field_widget[name=name] input").toHaveValue("dirty turtle");
+    expect(queryAllTexts(".o_data_row:eq(0) .o_field_widget[name=partner_ids] .o_tag")).toEqual([
+        "new tag name",
+        "aaa",
+    ]);
 });

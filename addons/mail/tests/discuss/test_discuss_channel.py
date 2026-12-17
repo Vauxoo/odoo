@@ -1,6 +1,5 @@
 # Part of Odoo. See LICENSE file for full copyright and licensing details.
 
-import json
 from datetime import datetime, timedelta
 from freezegun import freeze_time
 from io import BytesIO
@@ -10,14 +9,13 @@ from psycopg2 import errors
 
 from odoo import Command, fields
 from odoo.addons.base.models.avatar_mixin import get_random_ui_color_from_seed
-from odoo.addons.bus.models.bus import channel_with_db, json_dump
-from odoo.addons.bus.tests.common import BusResult
+from odoo.addons.bus.tests.common import BusResult, pop_store_version
 from odoo.addons.mail.models.discuss.discuss_channel import group_avatar
 from odoo.addons.mail.tests.common import MailCommon, mail_new_test_user
 from odoo.addons.mail.tools.discuss import Store
-from odoo.exceptions import AccessError, UserError, ValidationError
+from odoo.exceptions import AccessError, ConcurrencyError, UserError, ValidationError
 from odoo.tests import HttpCase, users
-from odoo.tools import BinaryBytes, html_escape, mute_logger
+from odoo.tools import BinaryBytes, convert_file, html_escape, mute_logger
 
 
 class TestChannelInternals(MailCommon, HttpCase):
@@ -75,13 +73,6 @@ class TestChannelInternals(MailCommon, HttpCase):
         archived_user.active = False
         return partner, active_user
 
-    def test_channel_member_cannot_be_public_user(self):
-        """Public users can only join channels as guest."""
-        user_public = mail_new_test_user(self.env, login='user_public', groups='base.group_public', name='Bert Tartignole')
-        public_channel = self.env['discuss.channel']._create_channel(name='Public Channel', group_id=None)
-        with self.assertRaises(ValidationError):
-            public_channel._add_members(users=user_public)
-
     @users("employee")
     def test_channel_creator_is_owner(self):
         create_vals = [
@@ -100,11 +91,18 @@ class TestChannelInternals(MailCommon, HttpCase):
         channel.write({"active": False})
         self.assertFalse(channel.active)
 
+    def test_builtin_channel_recreated_on_upgrade(self):
+        """A deleted built-in channel recreated on upgrade should get its default name."""
+        self.env.ref("mail.channel_admin").unlink()
+        convert_file(self.env, "mail", "data/discuss_channel_data.xml", idref={}, mode="update")
+        channel_admin = self.env.ref("mail.channel_admin")
+        self.assertEqual(channel_admin.name, "Administrators")
+        self.assertEqual(channel_admin.description, "General channel for administrators.")
+
     @users('employee')
     @freeze_time("2020-03-22 10:42:06")
     def test_channel_members(self):
         test_group = self.env["discuss.channel"].create({"name": "Group", "channel_type": "group"})
-        self.assertEqual(test_group.message_partner_ids, self.env["res.partner"])
         self.assertEqual(test_group.channel_partner_ids, self.partner_employee)
 
         emp_partner_write_date = fields.Datetime.to_string(self.env.user.partner_id.write_date)
@@ -130,7 +128,7 @@ class TestChannelInternals(MailCommon, HttpCase):
                                     "author_guest_id": False,
                                     "body": [
                                         "markup",
-                                        f'<div class="o_mail_notification" data-oe-type="channel-joined">invited <a href="#" data-oe-model="res.partner" data-oe-id="{self.test_partner.id}" class="o_mail_redirect">@Test Partner</a> to the channel</div>',
+                                        f'<div class="o_mail_notification" data-oe-type="channel-joined">invited <a href="/mail/view?model=res.partner&amp;res_id={self.test_partner.id}" data-oe-model="res.partner" data-oe-id="{self.test_partner.id}" class="o_mail_redirect">@Test Partner</a> to the channel</div>',
                                     ],
                                     "create_date": fields.Datetime.to_string(
                                         message.create_date,
@@ -140,6 +138,7 @@ class TestChannelInternals(MailCommon, HttpCase):
                                     "id": message.id,
                                     "incoming_email_cc": False,
                                     "incoming_email_to": False,
+                                    "linkedSubChannel": False,
                                     "message_link_preview_ids": [],
                                     "message_type": "notification",
                                     "model": "discuss.channel",
@@ -166,7 +165,7 @@ class TestChannelInternals(MailCommon, HttpCase):
                             "mail.thread": self._filter_threads_fields(
                                 {
                                     "display_name": "Group",
-                                    "has_mail_thread": True,
+                                    "has_mail_thread": False,
                                     "id": test_group.id,
                                     "model": "discuss.channel",
                                     "rating_avg": 0.0,
@@ -241,7 +240,7 @@ class TestChannelInternals(MailCommon, HttpCase):
                         "res.partner": self._filter_partners_fields(
                             {
                                 "agent_ids": [],
-                                "email": "test_customer@example.com",
+                                "email_normalized": "test_customer@example.com",
                                 "id": self.test_partner.id,
                                 "tz": False,
                                 "user_ids": self.test_user.ids,
@@ -255,6 +254,7 @@ class TestChannelInternals(MailCommon, HttpCase):
                                 "im_status": "offline",
                                 "im_status_access_token": self.test_user._get_im_status_access_token(),
                                 "partner_id": self.test_partner.id,
+                                "status_message": False,
                             },
                         ),
                     },
@@ -289,7 +289,7 @@ class TestChannelInternals(MailCommon, HttpCase):
                                 "active": True,
                                 "agent_ids": [],
                                 "avatar_128_access_token": self.test_partner._get_avatar_128_access_token(),
-                                "email": "test_customer@example.com",
+                                "email_normalized": "test_customer@example.com",
                                 "id": self.test_partner.id,
                                 "is_company": False,
                                 "main_user_id": self.test_user.id,
@@ -311,6 +311,7 @@ class TestChannelInternals(MailCommon, HttpCase):
                                 "im_status_access_token": self.test_user._get_im_status_access_token(),
                                 "partner_id": self.test_partner.id,
                                 "share": False,
+                                "status_message": False,
                             },
                         ),
                     },
@@ -318,15 +319,12 @@ class TestChannelInternals(MailCommon, HttpCase):
             ]
         with self.assertBus(notifications_again):
             test_group._add_members(partners=self.test_partner)
-        self.assertEqual(test_group.message_partner_ids, self.env["res.partner"])
         self.assertEqual(test_group.channel_partner_ids, self.test_partner + self.partner_employee)
 
         self.env["discuss.channel.member"].sudo().search([("partner_id", "in", self.test_partner.ids), ("channel_id", "in", test_group.ids)]).unlink()
-        self.assertEqual(test_group.message_partner_ids, self.env["res.partner"])
         self.assertEqual(test_group.channel_partner_ids, self.partner_employee)
 
         test_group.message_post(body="Test", message_type="comment", subtype_xmlid="mail.mt_comment")
-        self.assertEqual(test_group.message_partner_ids, self.env["res.partner"])
         self.assertEqual(test_group.channel_partner_ids, self.partner_employee)
 
     @users('employee')
@@ -339,6 +337,16 @@ class TestChannelInternals(MailCommon, HttpCase):
         with self.mock_datetime_and_now(post_time):
             chat.message_post(body="Test", message_type='comment', subtype_xmlid='mail.mt_comment')
         self.assertEqual(chat.last_interest_dt, post_time)
+
+    @users("employee")
+    def test_channel_message_count(self):
+        channel_1 = self.env["discuss.channel"]._create_channel(name="Channel 1", group_id=None)
+        channel_2 = self.env["discuss.channel"]._create_channel(name="Channel 2", group_id=None)
+        channel_1.message_post(body="Hello", message_type="comment")
+        channel_1.message_post(body="Some notification", message_type="notification")
+        channel_2.message_post(body="Hello", message_type="comment")
+        channel_2.message_post(body="Hello again", message_type="comment")
+        self.assertEqual((channel_1 + channel_2).mapped("message_count"), [1, 2])
 
     @users('employee')
     @mute_logger('odoo.addons.mail.models.mail_mail', 'odoo.models.unlink')
@@ -371,23 +379,26 @@ class TestChannelInternals(MailCommon, HttpCase):
 
     @mute_logger('odoo.addons.mail.models.mail_mail', 'odoo.models.unlink')
     def test_channel_recipients_mention(self):
-        """Posting a message on a channel should not send emails to internal users with notification type email"""
+        """Posting a message on a channel notifies a mentioned internal user in their inbox,
+        whatever their notification type, and sends no email, not even to a mentioned partner
+        without user."""
         no_user_partner = self.env["res.partner"].create({"name": "No User", "email": "nouser@example.com"})
         message = None
         with self.mock_mail_gateway():
             message = self.test_channel.message_post(
                 body="Test", partner_ids=[self.test_partner.id, no_user_partner.id],
                 message_type='comment', subtype_xmlid='mail.mt_comment')
-        self.assertSentEmail(self.test_channel.env.user.partner_id, [no_user_partner])
         mentions_notif = self.env["mail.notification"].search([
             ("mail_message_id", "=", message.id),
             ("res_partner_id", "=", self.test_partner.id),
         ])
         self.assertEqual(len(mentions_notif), 1, "Shoule have Inbox notification for the mentioned internal user")
+        self.assertNoMail(no_user_partner)
 
     @mute_logger('odoo.addons.mail.models.mail_mail', 'odoo.models.unlink')
     def test_channel_recipients_user_of_partner_with_archived_user(self):
-        """The user picked for a recipient partner is one of its active users."""
+        """The user picked for a recipient partner is one of its active users, and a
+        partner without any is a share partner, not a recipient."""
         archived_only, two_logins = self.env["res.partner"].with_context(self._test_context).create([
             {"email": "archived.only@example.com", "name": "Archived Only"},
             {"email": "two.logins@example.com", "name": "Two Logins"},
@@ -409,8 +420,8 @@ class TestChannelInternals(MailCommon, HttpCase):
             }),
         )
         self.assertEqual(
-            {r["id"]: r["uid"] for r in recipients if r["notif"] != "web_push"},
-            {archived_only.id: None, two_logins.id: new_login.id},
+            {r["id"]: (r["uid"], r["uids"]) for r in recipients if r["notif"] != "web_push"},
+            {two_logins.id: (new_login.id, [new_login.id])},
         )
 
     @mute_logger("odoo.models.unlink")
@@ -428,24 +439,6 @@ class TestChannelInternals(MailCommon, HttpCase):
                 body="Test", special_mentions=["here"],
                 message_type="comment", subtype_xmlid="mail.mt_comment")
         self.assertEqual(new_msg.partner_ids, self.user_employee.partner_id)
-
-    @mute_logger('odoo.models.unlink')
-    def test_channel_user_synchronize(self):
-        """Archiving / deleting a user should automatically unsubscribe related partner from group restricted channels"""
-        group_restricted_channel = self.env['discuss.channel']._create_channel(name='Sic Mundus', group_id=self.env.ref('base.group_user').id)
-
-        self.test_channel._add_members(users=self.user_employee | self.user_employee_nomail)
-        group_restricted_channel._add_members(users=self.user_employee | self.user_employee_nomail)
-
-        # Unsubscribe archived user from the private channels, but not from public channels
-        self.user_employee.active = False
-        self.assertEqual(group_restricted_channel.channel_partner_ids, self.partner_employee_nomail)
-        self.assertEqual(self.test_channel.channel_partner_ids, self.user_employee.partner_id | self.partner_employee_nomail)
-
-        # Unsubscribe deleted user from the private channels, but not from public channels
-        self.user_employee_nomail.unlink()
-        self.assertEqual(group_restricted_channel.channel_partner_ids, self.env['res.partner'])
-        self.assertEqual(self.test_channel.channel_partner_ids, self.user_employee.partner_id | self.partner_employee_nomail)
 
     @mute_logger("odoo.models.unlink")
     def test_channel_user_synchronize_partner_with_several_users(self):
@@ -794,6 +787,42 @@ class TestChannelInternals(MailCommon, HttpCase):
         self.assertEqual(self.test_channel.channel_partner_ids, self.user_employee.partner_id | test_partner)
         self.assertEqual(private_group.channel_partner_ids, self.user_employee.partner_id | test_partner)
 
+    def test_channel_subscribe_auto_sends_member_create_date(self):
+        group = self.env["res.groups"].create({"name": "Group", "user_ids": self.test_user.ids})
+
+        def notifications():
+            member = self.test_channel.channel_member_ids.filtered(
+                lambda m: m.partner_id == self.test_partner,
+            )
+            self.assertTrue(member)
+            return [
+                BusResult(
+                    self.test_channel,
+                    "mail.record/insert",
+                    {"discuss.channel": [{"group_ids": group.ids, "id": self.test_channel.id}]},
+                ),
+                BusResult(
+                    self.test_user,
+                    "mail.record/insert",
+                    Store(bus_channel=self.test_user)
+                    .add(self.test_channel, "_store_channel_fields")
+                    .add(member, "_store_member_fields")
+                    .add(member, ["unpin_dt"])
+                    .add(
+                        member,
+                        lambda res: res.attr(
+                            "create_date",
+                            fields.Datetime.to_string(member.create_date),
+                            version=False,
+                        ),
+                    )
+                    ._build_result(),
+                ),
+            ]
+
+        with self.assertBus(notifications):
+            self.test_channel.group_ids = group
+
     @users('employee')
     @mute_logger('odoo.models.unlink')
     def test_channel_private_unfollow(self):
@@ -951,9 +980,24 @@ class TestChannelInternals(MailCommon, HttpCase):
                     "mail.record/insert",
                     {"discuss.channel": [{"id": channel.id, "name": "test test"}]},
                 ),
+                BusResult(channel, "discuss.channel/new_message"),
             ],
         ):
             channel.name = "test test"
+        self.assertEqual(
+            channel._get_last_messages().body,
+            '<div data-oe-type="channel_rename" class="o_mail_notification">test test</div>',
+        )
+
+    def test_group_chat_name_reset_posts_rename_message_with_display_name(self):
+        group_chat = self.env["discuss.channel"]._create_group(
+            users_to=self.user_employee, name="Test Group"
+        )
+        group_chat.name = ""
+        self.assertEqual(
+            group_chat._get_last_messages().body,
+            '<div data-oe-type="channel_rename" class="o_mail_notification">Ernest Employee and OdooBot</div>',
+        )
 
     def test_channel_write_should_send_notification_if_image_128_changed(self):
         channel = self.env['discuss.channel'].create({'name': '', 'uuid': 'test-uuid'})
@@ -971,6 +1015,14 @@ class TestChannelInternals(MailCommon, HttpCase):
             ),
         ):
             channel.image_128 = BinaryBytes(b"<svg/>")
+
+    def test_group_write_empty_name(self):
+        group = self.env["discuss.channel"]._create_group(
+            users_to=self.user_employee,
+            name="Group",
+        )
+        group.write({"name": False})
+        self.assertEqual(group.name, "")
 
     @freeze_time("2025-04-08 10:00:00")
     def test_channel_notification(self):
@@ -1216,7 +1268,7 @@ class TestChannelInternals(MailCommon, HttpCase):
         test_group = self.env['discuss.channel'].create({
             'name': 'Private Channel',
             'channel_type': 'group',
-            'channel_partner_ids': [(6, 0, test_user.partner_id.id)]
+            'channel_partner_ids': [Command.set(test_user.partner_id.ids)],
         })
         test_group._add_members(users=self.user_employee_nomail)
 
@@ -1236,8 +1288,8 @@ class TestChannelInternals(MailCommon, HttpCase):
                                     (
                                         "<span class='o_mail_notification'>"
                                         "You are in a private conversation with "
-                                        f"<a href=# data-oe-model='res.partner' data-oe-id='{test_user.partner_id.id}' class=o_mail_redirect>@Mario</a> "
-                                        f"and <a href=# data-oe-model='res.partner' data-oe-id='{self.partner_employee_nomail.id}' class=o_mail_redirect>@&lt;strong&gt;Evita Employee NoEmail&lt;/strong&gt;</a>."
+                                        f"<a href='/mail/view?model=res.partner&amp;res_id={test_user.partner_id.id}' data-oe-model='res.partner' data-oe-id='{test_user.partner_id.id}' class='o_mail_redirect'>@Mario</a> "
+                                        f"and <a href='/mail/view?model=res.partner&amp;res_id={self.partner_employee_nomail.id}' data-oe-model='res.partner' data-oe-id='{self.partner_employee_nomail.id}' class='o_mail_redirect'>@&lt;strong&gt;Evita Employee NoEmail&lt;/strong&gt;</a>."
                                         "<br><br><b>@username</b> to mention someone"
                                         "<br><b>@role</b> to notify multiple people"
                                         "<br><b>/command</b> to run a command"
@@ -1314,9 +1366,55 @@ class TestChannelInternals(MailCommon, HttpCase):
         group = self.env["discuss.channel"].create({"name": "", "channel_type": "group"})
         channel = self.env["discuss.channel"].create({"name": "General"})
 
+        def name_update(channel, users):
+            members = channel.channel_member_ids.filtered(
+                lambda m: m.partner_id.main_user_id in users,
+            )
+            return (
+                Store(bus_channel=channel)
+                .add(members, "_store_member_fields")
+                .add(
+                    channel,
+                    lambda res: res.attr("channel_name_member_ids", members.ids, version=False),
+                )
+            )
+
+        def join(channel, user):
+            member = channel.channel_member_ids.filtered(lambda m: m.partner_id == user.partner_id)
+            return (
+                Store(bus_channel=channel)
+                .add(channel, lambda res: res.attr("member_count", version=False))
+                .add(member, "_store_member_fields")
+            )
+
+        def leave(channel, member):
+            return Store(bus_channel=channel).add(channel, lambda res: res.attr("member_count", version=False)).delete(member)
+
+        def close_window(user, channel):
+            return BusResult(
+                user,
+                "mail.record/insert",
+                Store().add(
+                    channel,
+                    lambda res: (
+                        res.attr("close_chat_window", True, version=False),
+                        res.attr("isLocallyPinned", False, version=False),
+                    ),
+                ),
+            )
+
+        def store_notifications(channel, store):
+            notifications = [BusResult(channel, "mail.record/insert", store._build_result())]
+            if internal_data := store._internal_store._build_result():
+                notifications.append(
+                    BusResult((channel, "internal_users"), "mail.record/insert", internal_data),
+                )
+            return notifications
+
         # Each test case represents a flow of member changes on a given channel.
         # The format is: (channel, flow) where `flow` is a list of tuples
-        # (user, operation, expected_users).
+        # (user, operation, notifications), `notifications` being given the
+        # member of the user before the operation.
         #
         # Those cases ensure that we only send `channel_name_member_ids` updates
         # for channels listed in `_member_based_naming_channel_types`, and only
@@ -1325,22 +1423,93 @@ class TestChannelInternals(MailCommon, HttpCase):
             # Channel does not use member-based naming (not in `_member_based_naming_channel_types`).
             (
                 channel,
-                [(john, "add", False), (john, "remove", False)],
+                [
+                    (
+                        john,
+                        "add",
+                        lambda member: [
+                            BusResult(john, "discuss.channel/joined"),
+                            *store_notifications(channel, join(channel, john)),
+                        ],
+                    ),
+                    (
+                        john,
+                        "remove",
+                        lambda member: [
+                            close_window(john, channel),
+                            *store_notifications(channel, leave(channel, member)),
+                        ],
+                    ),
+                ],
             ),
             # Group uses member-based naming (in `_member_based_naming_channel_types`).
             # Name is computed from the first 3 members. Updates are only sent when those change.
             (
                 group,
                 [
-                    (john, "add", [self.env.user, john]),
-                    (bob, "add", [self.env.user, john, bob]),
+                    (
+                        john,
+                        "add",
+                        lambda member: [
+                            *store_notifications(group, name_update(group, [self.env.user, john])),
+                            BusResult(john, "discuss.channel/joined"),
+                            *store_notifications(group, join(group, john)),
+                        ],
+                    ),
+                    (
+                        bob,
+                        "add",
+                        lambda member: [
+                            *store_notifications(
+                                group,
+                                name_update(group, [self.env.user, john, bob]),
+                            ),
+                            BusResult(bob, "discuss.channel/joined"),
+                            *store_notifications(group, join(group, bob)),
+                        ],
+                    ),
                     # Alice is added: we already have 3 members to compute the name, no update.
-                    (alice, "add", False),
-                    (eve, "add", False),
+                    (
+                        alice,
+                        "add",
+                        lambda member: [
+                            BusResult(alice, "discuss.channel/joined"),
+                            *store_notifications(group, join(group, alice)),
+                        ],
+                    ),
+                    (
+                        eve,
+                        "add",
+                        lambda member: [
+                            BusResult(eve, "discuss.channel/joined"),
+                            *store_notifications(group, join(group, eve)),
+                        ],
+                    ),
                     # Eve is removed: not taken into account for name computation, no update.
-                    (eve, "remove", False),
+                    (
+                        eve,
+                        "remove",
+                        lambda member: [
+                            close_window(eve, group),
+                            BusResult(group, "discuss.channel/new_message"),
+                            *store_notifications(group, leave(group, member)),
+                        ],
+                    ),
                     # John is removed: was used in naming, update.
-                    (john, "remove", [self.env.user, bob, alice]),
+                    (
+                        john,
+                        "remove",
+                        lambda member: [
+                            close_window(john, group),
+                            BusResult(group, "discuss.channel/new_message"),
+                            *store_notifications(
+                                group,
+                                name_update(group, [self.env.user, bob, alice])
+                                .add(group, lambda res: res.attr("member_count", version=False))
+                                .delete(member),
+                            ),
+                        ],
+                    ),
                 ],
             ),
         ]
@@ -1349,49 +1518,15 @@ class TestChannelInternals(MailCommon, HttpCase):
             with self.subTest(
                 f"Test member-based channel name: channel_type={channel.channel_type}, channel_name={channel.name}"
             ):
-                for user, operation, expected_users in flow:
-                    self._reset_bus()
-                    if operation == "add":
-                        channel._add_members(users=user, post_joined_message=False)
-                    else:
-                        channel.with_user(user).action_unfollow()
-                    self.cr.precommit.run()
-                    matching_data = None
-                    for notification in self.env["bus.bus"].search(
-                        [("channel", "=", json_dump(channel_with_db(self.cr.dbname, channel)))],
-                    ):
-                        message = json.loads(notification.message)
-                        if message["type"] != "mail.record/insert":
-                            continue
-                        if "discuss.channel" not in message["payload"]:
-                            continue
-                        matching_data = next(
-                            (
-                                data
-                                for data in message["payload"]["discuss.channel"]
-                                if data["id"] == channel.id and "channel_name_member_ids" in data
-                            ),
-                            None,
-                        )
-                        if matching_data:
-                            break
-
-                    if expected_users is False:
-                        self.assertIsNone(
-                            matching_data, "Unexpected channel_name_member_ids update"
-                        )
-                    else:
-                        self.assertIsNotNone(
-                            matching_data, "Missing channel_name_member_ids update"
-                        )
-                        expected_member_ids = [
-                            member.id
-                            for member in channel.channel_member_ids
-                            if member.partner_id.main_user_id in expected_users
-                        ]
-                        self.assertEqual(
-                            matching_data["channel_name_member_ids"], expected_member_ids
-                        )
+                for user, operation, notifications in flow:
+                    member = channel.channel_member_ids.filtered(
+                        lambda m: m.partner_id == user.partner_id,
+                    )
+                    with self.assertBus(lambda: notifications(member)):
+                        if operation == "add":
+                            channel._add_members(users=user, post_joined_message=False)
+                        else:
+                            channel.with_user(user).action_unfollow()
 
     def test_create_channel_with_partners_and_guests(self):
         channel = self.env['discuss.channel'].create({
@@ -1404,6 +1539,15 @@ class TestChannelInternals(MailCommon, HttpCase):
         actual_member_ids = [m.partner_id.id if m.partner_id else m.guest_id.id for m in channel.channel_member_ids]
         expected_member_ids = [self.partner_employee.id, self.guest.id, self.env.user.partner_id.id]
         self.assertCountEqual(actual_member_ids, expected_member_ids)
+
+    @users("employee")
+    def test_create_channel_with_partner_ids_set_command(self):
+        partners = self.partner_employee | self.test_partner
+        channel = self.env["discuss.channel"].create({
+            "name": "test channel",
+            "channel_partner_ids": [Command.set(partners.ids)],
+        })
+        self.assertEqual(channel.channel_partner_ids, partners)
 
     def test_channel_add_members_push_notification(self):
         invited_user = mail_new_test_user(self.env, login="invitee_push_lang", groups="base.group_user")
@@ -1509,6 +1653,73 @@ class TestChannelInternals(MailCommon, HttpCase):
         meeting.with_user(self.user_employee).write({"default_display_mode": False})
         self.assertFalse(meeting.default_display_mode)
 
+    def test_channel_message_failure_is_loaded_with_its_channel(self):
+        message = self.test_channel.message_post(
+            author_id=self.partner_employee.id,
+            body="Test",
+            message_type="comment",
+            subtype_xmlid="mail.mt_comment",
+        )
+        # Simulate a failed email notification.
+        self.env["mail.notification"].create(
+            {
+                "author_id": self.partner_employee.id,
+                "failure_type": "mail_email_invalid",
+                "mail_message_id": message.id,
+                "notification_status": "exception",
+                "notification_type": "email",
+                "res_partner_id": self.test_partner.id,
+            },
+        )
+        self.authenticate(self.user_employee.login, self.user_employee.password)
+        data = pop_store_version(
+            self.make_jsonrpc_request("/mail/store", {"fetch_params": ["failures"]}),
+        )
+        self.assertEqual(
+            data["mail.thread"],
+            [
+                {
+                    "display_name": "Channel",
+                    "id": self.test_channel.id,
+                    "model": "discuss.channel",
+                    "modelName": "Discussion Channel",
+                },
+            ],
+        )
+
+    def test_channel_unlink_deletes_its_messages(self):
+        other_channel = self.env["discuss.channel"]._create_channel(name="Other", group_id=None)
+        other_message = other_channel.message_post(body="Kept", message_type="comment", subtype_xmlid="mail.mt_comment")
+        message = self.test_channel.message_post(body="Deleted", message_type="comment", subtype_xmlid="mail.mt_comment")
+        self.test_channel.unlink()
+        self.assertTrue(other_message.exists())
+        self.assertFalse(message.exists())
+
+    @users("employee")
+    def test_convert_meeting_to_group_chat(self):
+        meeting = self.env["discuss.channel"]._create_group(
+            users_to=self.user_employee,
+            default_display_mode="video_full_screen",
+        )
+        self.authenticate(self.env.user.login, self.env.user.login)
+        with self.assertNoLogs("odoo.http", "WARNING"):  # no read-only retry
+            self.make_jsonrpc_request(
+                "/mail/store",
+                {
+                    "fetch_params": [
+                        [
+                            "/discuss/channel/meeting_to_group_chat",
+                            {"channel_id": meeting.id},
+                        ],
+                    ],
+                },
+            )
+        self.assertFalse(meeting.default_display_mode)
+        self.assertIn(
+            'data-oe-type="meeting_to_group_chat"',
+            meeting.message_ids[0].body,
+        )
+
     @users("employee")
     def test_chat_is_kept_when_its_correspondent_is_deleted(self):
         partner = self.env["res.partner"].sudo().create({"name": "Gone Correspondent"})
@@ -1557,12 +1768,24 @@ class TestChannelInternals(MailCommon, HttpCase):
             return search_fetch(records, *args, **kwargs)
 
         self.patch(Channel, "search_fetch", search_fetch_missing_the_chat)
+        with self.assertRaises(ConcurrencyError), self.env.cr.savepoint():
+            self.env["discuss.channel"]._get_or_create_chat(self.test_partner.ids)
+        # the request is retried: the chat is now found and joined
         same_chat = self.env["discuss.channel"]._get_or_create_chat(self.test_partner.ids)
         self.assertEqual(same_chat, chat)
         self.assertEqual(
             same_chat.channel_member_ids.partner_id,
             self.partner_employee | self.test_partner,
         )
+
+    @users("employee")
+    def test_join_archived_chat(self):
+        chat = self.env["discuss.channel"]._get_or_create_chat(self.test_partner.ids)
+        chat.sudo().action_archive()
+        self.assertFalse(chat.active)
+        chat_bis = self.env["discuss.channel"]._get_or_create_chat(self.test_partner.ids)
+        self.assertTrue(chat_bis.active)
+        self.assertEqual(chat_bis, chat)
 
     @mute_logger("odoo.sql_db")
     def test_chat_cannot_be_duplicated_with_same_partners(self):

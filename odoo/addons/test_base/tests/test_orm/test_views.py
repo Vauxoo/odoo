@@ -5,13 +5,13 @@ from odoo.tests import common, tagged
 from odoo.addons.base.tests.test_ir_ui_view import ViewCase
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestDefaultView(common.TransactionCase):
 
     def test_default_form_view(self):
         self.assertEqual(
             etree.tostring(self.env['test_orm.message']._get_default_form_view()),
-            b'<form><sheet string="Test ORM Message"><group><group><field name="discussion"/></group></group><group><field name="body"/></group><group><group><field name="author"/><field name="size"/><field name="discussion_name"/><field name="important"/><field name="priority"/><field name="has_important_sibling"/><field name="attributes"/></group><group><field name="name"/><field name="double_size"/><field name="author_partner"/><field name="label"/><field name="active"/><field name="body_search"/></group></group><group><separator/></group></sheet></form>',
+            b'<form><sheet string="Test ORM Message"><group><group><field name="discussion"/></group></group><group><field name="body"/></group><group><group><field name="subject"/><field name="score"/></group><group><field name="code"/><field name="reference_id"/></group></group><group><field name="content"/></group><group><group><field name="state"/><field name="name"/><field name="author_message_count"/><field name="discussion_name"/><field name="important"/><field name="priority"/><field name="has_important_sibling"/><field name="attributes"/></group><group><field name="author"/><field name="size"/><field name="double_size"/><field name="author_partner"/><field name="label"/><field name="active"/><field name="body_search"/></group></group><group><separator/></group></sheet></form>',
         )
         self.assertEqual(
             etree.tostring(self.env['test_orm.creativework.edition']._get_default_form_view()),
@@ -124,3 +124,29 @@ class TestViewGroups(ViewCase):
         self.assertEqual(dict(filename2.attrib), {'name': 'binary_x_filename2', 'invisible': 'True', 'readonly': 'False', 'data-used-by': "filename='binary_x_filename2' (field,binary)"})
 
         self.assertEqual(form.xpath("//field[@name='i_dont_exist']"), [])
+
+    def test_get_views_fields_exportable(self):
+        """The ``exportable`` field attribute must be sent to the web client,
+        so that non-exportable fields loaded by a view (e.g. the definition
+        record of a properties field, added automatically) are excluded from
+        the export of that view."""
+        view = self.env['ir.ui.view'].create({
+            'name': 'stuff',
+            'model': 'test_orm.emailmessage',
+            'arch': """
+                <kanban>
+                    <templates>
+                        <t t-name="card">
+                            <field name="email_to"/>
+                            <field name="properties"/>
+                        </t>
+                    </templates>
+                </kanban>
+            """,
+        })
+        views = self.env['test_orm.emailmessage'].get_views([(view.id, 'kanban')])
+        fields_info = views['models']['test_orm.emailmessage']['fields']
+        self.assertIn('properties_base_definition_id', fields_info,
+            "the definition record of the properties field should be loaded in the view")
+        self.assertIs(fields_info['properties_base_definition_id']['exportable'], False)
+        self.assertIs(fields_info['email_to']['exportable'], True)

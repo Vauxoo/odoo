@@ -1,4 +1,5 @@
 import { defineMailModels } from "@mail/../tests/mail_test_helpers";
+import { EmailImageFormatPlugin } from "@mail/editor/plugins/email_image_format_plugin";
 import { IrUiView, ResCompany } from "@mass_mailing/../tests/mass_mailing_test_helpers";
 import { animationFrame, beforeEach, click, describe, expect, test, waitFor } from "@odoo/hoot";
 import {
@@ -18,6 +19,7 @@ import { FormController } from "@web/views/form/form_controller";
 import { MassMailingHtmlField } from "../src/fields/html_field/mass_mailing_html_field";
 import { MassMailingIframe } from "../src/iframe/mass_mailing_iframe";
 import { ThemeSelectorIframe } from "../src/themes/theme_selector/theme_selector_iframe";
+import { ThemeSelector } from "@mass_mailing/themes/theme_selector/theme_selector";
 
 class Mailing extends models.Model {
     _name = "mailing.mailing";
@@ -176,7 +178,8 @@ const mailViewArch = `
         options="{
             'inline_field': 'body_html',
             'dynamic_placeholder': true,
-            'dynamic_placeholder_model_reference_field': 'mailing_model_real'
+            'dynamic_placeholder_model_reference_field': 'mailing_model_real',
+            'allowScrollableTables': false,
             }" readonly="state in ('sending', 'done')"/>
 </form>
 `;
@@ -214,27 +217,26 @@ describe("field HTML", () => {
         // Css assets are not needed for these tests.
         patch(MassMailingIframe.prototype, {
             loadIframeAssets() {
-                return {
-                    "mass_mailing.assets_iframe_style": {
-                        toggle: () => {},
-                    },
-                    "mass_mailing.assets_inside_basic_editor_iframe": {
-                        toggle: () => {},
-                    },
-                    "mass_mailing.assets_inside_builder_iframe": {
-                        toggle: () => {},
-                    },
-                };
+                return [];
             },
         });
         patch(ThemeSelectorIframe.prototype, {
-            async loadIframeAssets() {},
+            loadIframeAssets() {},
+        });
+        patch(ThemeSelector.prototype, {
+            loadStyleSheets() {
+                return [];
+            },
+        });
+        // Don't process images in non-image-specific tests
+        patch(EmailImageFormatPlugin.prototype, {
+            sanitizeImage: () => Promise.resolve(),
         });
     });
     test("save arch and html", async () => {
         onRpc("web_save", ({ args }) => {
             expect(args[1].body_arch).toMatch(/^<div/);
-            expect(args[1].body_html).toMatch(/^<table/);
+            expect(args[1].body_html).toMatch(/^<p/);
             expect.step("web_save mail body");
         });
         await mountView({
@@ -408,7 +410,7 @@ describe("field HTML", () => {
         });
         await contains(".o_dialog :iframe .s_call_to_action", { timeout: 3000 }).click();
         await waitFor(
-            ".o_dialog .o_mass_mailing-builder_sidebar .options-container-header:contains(Call to Action)",
+            ".o_dialog .o_mass_mailing-builder_sidebar .o_hb_options_container_header:contains(Call to Action)",
             { timeout: 3000 }
         );
         const overlayOptionsSelect =
@@ -435,17 +437,19 @@ describe("field HTML", () => {
         });
         await click(section);
         await waitFor(
-            ".o-snippets-menu:has([data-action-id='dataAttributeChangeAction'].active:contains(Visible))",
+            ".o_hb_snippets_menu:has([data-action-id='dataAttributeChangeAction'].active:contains(Visible))",
             { timeout: 3000 }
         );
         section.dataset.filterDomain = JSON.stringify([["id", "=", 1]]);
         htmlField.editor.config.onChange({ isPreviewing: false });
-        await waitFor(".o-snippets-menu [data-label='Domain']", { timeout: 3000 });
+        await waitFor(".o_hb_snippets_menu [data-label='Domain']", { timeout: 3000 });
         expect(
-            ".o-snippets-menu [data-label='Domain'] span[data-icon='filter_alt'] + span"
-        ).toHaveText("Id = 1");
+            ".o_hb_snippets_menu [data-label='Domain'] span[data-icon='filter_alt'] + span"
+        ).toHaveText("Id = BE Event");
         await clickSave();
-        const table = await waitFor(".o_mail_body_inline table[t-if]", { timeout: 3000 });
+        const table = await waitFor(".o_mail_body_inline [t-if*='object.filtered_domain']", {
+            timeout: 3000,
+        });
         expect(table).toHaveAttribute("t-if", 'object.filtered_domain([("id", "=", 1)])');
     });
     test(`Switching mailing records in the Form view properly switches between basic Editor, HtmlBuilder and readonly`, async () => {

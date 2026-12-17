@@ -12,7 +12,7 @@ from odoo.tests.common import BaseCase, tagged
 import odoo.addons
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestModuleManifest(BaseCase):
     @classmethod
     def setUpClass(cls):
@@ -69,6 +69,7 @@ class TestModuleManifest(BaseCase):
             'static_path': None,
             'summary': '',
             'test': [],
+            'test_data': [],
             'theme_customizations': {},
             'uninstall_hook': '',
             'version': f'{major_version}.1.0',

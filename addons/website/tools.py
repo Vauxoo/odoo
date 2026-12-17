@@ -1,11 +1,10 @@
 # Part of Odoo. See LICENSE file for full copyright and licensing details.
 import colorsys
 import re
+from urllib.parse import urlsplit
 
-import werkzeug.urls
 from lxml import etree, html
 
-from odoo.tools.misc import hmac
 from odoo.tools.urls import urljoin
 
 
@@ -162,31 +161,13 @@ def images_from_html(html_fragment, base_url):
     if not html_fragment or not html_fragment.strip():
         return []
     tree = html.fromstring(html_fragment)
+    # urljoin only accepts URLs of base_url, but images may be hosted elsewhere
     seen = dict.fromkeys(
-        urljoin(base_url, src)
+        src if urlsplit(src).netloc else urljoin(base_url, src)
         for img in tree.xpath('//img[@src]')
         if (src := img.get('src')) and not src.startswith('data:')
     )
     return list(seen)
-
-
-def get_base_domain(url, strip_www=False):
-    """
-    Returns the domain of a given url without the scheme and the www. and the
-    final '/' if any.
-
-    :param url: url from which the domain must be extracted
-    :param strip_www: if True, strip the www. from the domain
-
-    :return: domain of the url
-    """
-    if not url:
-        return ''
-
-    url = werkzeug.urls.url_parse(url).netloc
-    if strip_www and url.startswith('www.'):
-        url = url[4:]
-    return url
 
 
 def add_form_signature(html_fragment, env_sudo):
@@ -197,24 +178,19 @@ def add_form_signature(html_fragment, env_sudo):
         existing_hash_node = form.find('.//input[@type="hidden"][@name="website_form_signature"]')
         if existing_hash_node is not None:
             existing_hash_node.getparent().remove(existing_hash_node)
-        input_nodes = form.xpath('.//input[contains(@name, "email_")]')
-        form_values = {input_node.attrib['name']: input_node for input_node in input_nodes}
-        # if this form does not send an email, ignore. But at this stage,
-        # the value of email_to can still be None in case of default value
-        if 'email_to' not in form_values:
+        form_values = {
+            node.attrib['name']: node.attrib.get('value') or '' for node in form.iter('input')
+            if node.attrib.get('name')
+        }
+        # At this stage, the value of email_to can still be empty in case of a default value.
+        if 'email_to' in form_values and not form_values['email_to']:
+            form_values['email_to'] = env_sudo.company.email or ''
+        model_name = form.attrib.get('data-model_name')
+        hash_value = env_sudo['website']._get_website_form_signature(model_name, form_values)
+        if hash_value is None:
             continue
-
-        email_to_value = form_values['email_to'].attrib.get('value')
-        if not email_to_value:
-            email_to_value = env_sudo.company.email or ''
-
-        has_cc = {'email_cc', 'email_bcc'} & form_values.keys()
-        value = email_to_value + (':email_cc' if has_cc else '')
-        hash_value = hmac(env_sudo, 'website_form_signature', value)
-        if has_cc:
-            hash_value += ':email_cc'
-        hash_node = etree.Element('input', attrib={'type': "hidden", 'value': hash_value, 'class': "form-control s_website_form_input s_website_form_custom", 'name': "website_form_signature"})
-        form_values['email_to'].addnext(hash_node)
+        hash_node = etree.Element('input', type='hidden', value=hash_value, name='website_form_signature')
+        form.append(hash_node)
 
 
 def create_image_attachment(env, image_path, image_name):
@@ -234,3 +210,48 @@ def create_image_attachment(env, image_path, image_name):
         'url': Attachments.get_base_url() + image_path,
     })
     return img
+
+
+def add_seo_rels_to_links(html_template, base_url=None):
+    """
+    Add 'nofollow', 'noopener', 'noreferrer', and 'ugc' to anchor tags
+    pointing to another website.
+    This is useful to prevent users from harming SEO.
+
+    :param html_template: the html code to edit
+    :param base_url: the url of the website the content belongs to, links to
+        its domain are considered internal and left untouched
+    :return: the updated html template
+    """
+    try:
+        tree = html.fragment_fromstring(str(html_template), create_parent="template")
+    except etree.ParserError:
+        return html_template
+    website_domain = base_url and (urlsplit(base_url).hostname or '').removeprefix('www.')
+    links = []
+    for link in tree.iter('a'):
+        # Mimic browsers, which trim whitespaces and control characters, drop
+        # tabs and newlines and read backslashes as slashes (e.g. "/\evil.com"
+        # leads to evil.com).
+        url = re.sub(r'^[\x00-\x20]+|[\x00-\x20]+$|[\t\n\r]', '', link.get('href', ''))
+        url = url.replace('\\', '/')
+        try:
+            split_url = urlsplit(url)
+        except ValueError:
+            links.append(link)
+            continue
+        # "///evil.com" has no netloc but browsers also read it as evil.com.
+        if not split_url.scheme and not url.startswith('//'):
+            continue
+        if website_domain and (split_url.hostname or '').removeprefix('www.') == website_domain:
+            continue
+        links.append(link)
+    if not links:
+        return html_template
+    for link in links:
+        old_values = set(link.get("rel", "").split())
+        old_values.update(('nofollow', 'noopener', 'noreferrer', 'ugc'))
+        link.set("rel", " ".join(sorted(old_values)))
+    result = html.tostring(tree, encoding="unicode")
+    result = result[10:-11]
+    return type(html_template)(result)

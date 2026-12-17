@@ -16,7 +16,7 @@ import {
     serverState,
 } from "@web/../tests/web_test_helpers";
 import { encodeTranslation } from "../src/translation.patch";
-import { urlParams } from "../src/translation_mode_service";
+import { urlParams } from "../src/translation_mode_plugin";
 
 class IrConfigParameter extends models.ServerModel {
     _name = "ir.config_parameter";
@@ -142,4 +142,22 @@ test("side panel with translations", async () => {
     await animationFrame();
 
     expect(".o-translate-side-panel .o-translate-card").toHaveCount(1);
+});
+
+test("side panel links missing translations to the default language", async () => {
+    serverState.lang = "fr_FR";
+    serverState.serverVersion = [3, 0, 0, "final", 0, ""];
+    serverState.debug = "translate";
+
+    await mountWithCleanup(/* xml */ `
+        <div class="sample-element">
+            ${mockEncodedTranslation("Component")}
+        </div>
+    `);
+
+    expect(".sample-element:only").toHaveText("Component");
+    expect(".o-translate-side-panel .o-translate-card:only a[href]").toHaveAttribute(
+        "href",
+        "www.example.com/translate/odoo-3/web/en/?checksum=25c3e74edddbe2ff"
+    );
 });

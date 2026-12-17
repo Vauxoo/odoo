@@ -2,6 +2,7 @@
 
 import re
 import logging
+from zoneinfo import ZoneInfo
 
 from odoo import api, models
 from odoo.fields import Command, Domain
@@ -85,21 +86,25 @@ class CalendarRecurrence(models.Model):
 
     def _write_from_google(self, gevent, vals, calendar):
         current_rrule = self.rrule
-        current_parsed_rrule = self._rrule_parse(current_rrule, self.dtstart)
+        current_tz = ZoneInfo(self.event_tz) if self.event_tz else None
+        current_parsed_rrule = self._rrule_parse(current_rrule, self.dtstart, until_tz=current_tz)
         # event_tz is written on event in Google but on recurrence in Odoo
         vals['event_tz'] = gevent.start.get('timeZone')
         super()._write_from_google(gevent, vals, calendar)
 
         base_event_time_fields = ['start', 'stop', 'allday']
         new_event_values = self.env["calendar.event"]._odoo_values(gevent, calendar)
-        new_parsed_rrule = self._rrule_parse(self.rrule, self.dtstart)
+        new_tz = ZoneInfo(self.event_tz) if self.event_tz else None
+        new_parsed_rrule = self._rrule_parse(self.rrule, self.dtstart, until_tz=new_tz)
         # We update the attendee status for all events in the recurrence
         google_attendees = gevent.attendees or []
-        emails = [a.get('email') for a in google_attendees]
+        emails = [a.get('email') for a in google_attendees if not a.get('resource', False)]
         partners = self._get_sync_partner(emails)
         existing_attendees = self.calendar_event_ids.attendee_ids
         partners_by_email = {(p.email_normalized or p.email): p for p in partners}
         for google_attendee in google_attendees:
+            if google_attendee.get('resource'):
+                continue
             attendee_email = google_attendee.get('email')
             attendee_email_normalized = email_normalize(attendee_email)
             if attendee_email in existing_attendees.mapped('email'):
@@ -210,11 +215,14 @@ class CalendarRecurrence(models.Model):
 
     @api.model
     def _odoo_values(self, google_recurrence, calendar, default_reminders=()):
-        return {
+        values = {
             'rrule': google_recurrence.rrule,
             'google_id': google_recurrence.id,
-            'calendar_id': calendar.id,
         }
+        # Same as for events, see calendar.event._odoo_values
+        if not calendar.is_primary or self.env.user.id == google_recurrence.owner(self.env).id:
+            values['calendar_id'] = calendar.id
+        return values
 
     def _google_values(self):
         event = self._get_first_event()

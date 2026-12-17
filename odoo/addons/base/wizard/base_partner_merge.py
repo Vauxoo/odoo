@@ -23,7 +23,7 @@ class BasePartnerMergeLine(models.TransientModel):
     _order = 'min_id asc'
 
     wizard_id = fields.Many2one('base.partner.merge.automatic.wizard', 'Wizard')
-    min_id = fields.Integer('MinID')
+    min_id = fields.Integer('MinID', bigint=True)
     aggr_ids = fields.Char('Ids', required=True)
 
 
@@ -126,6 +126,13 @@ class BasePartnerMergeAutomaticWizard(models.TransientModel):
 
         relations = self._get_fk_on(self.env[model]._table)
 
+        tables = {table for table, _column in relations}
+        cached_models = {
+            model_cls._table: self.env[model_name]
+            for model_name, model_cls in self.env.registry.items()
+            if model_cls._table in tables and model_cls._clear_cache_name
+        }
+
         # this guarantees cache consistency
         self.env.invalidate_all()
 
@@ -193,6 +200,9 @@ class BasePartnerMergeAutomaticWizard(models.TransientModel):
                         column=column_sql,
                         src_record_ids=src_records.ids,
                     ))
+
+            if (cached_model := cached_models.get(table)) is not None and column in cached_model._clear_cache_on_fields:
+                self.env.transaction.invalidate_ormcache(cached_model._clear_cache_name)
 
     @api.model
     def _update_reference_fields_generic(self, referenced_model, src_records, dst_record, additional_update_records=None):
@@ -448,7 +458,7 @@ class BasePartnerMergeAutomaticWizard(models.TransientModel):
             :param extra_checks: pass False to bypass extra sanity check (e.g. email address)
         """
         # super-admin can be used to bypass extra checks
-        if self.env.is_admin():
+        if self.env.su or self.env.user._is_admin():
             extra_checks = False
 
         Partner = self.env['res.partner']

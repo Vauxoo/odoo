@@ -218,6 +218,16 @@ class CustomerPortal(payment_portal.PaymentPortal):
 
         # Payment values
         if order_sudo._has_to_be_paid() or (payment_amount and not order_sudo.is_expired):
+            if payment_amount and (
+                order_sudo.currency_id.compare_amounts(prepayment_amount, payment_amount)
+                or order_sudo.currency_id.compare_amounts(order_sudo.amount_to_pay, payment_amount)
+            ):
+                # If requested amount is different from total/down payment %, force the payment of
+                # the requested amount, without displaying the choice of down payment/full amount.
+                prepayment_available = False
+                values["from_payment_link"] = True
+                values["prepayment_available"] = False
+
             values.update(
                 self._get_payment_values(
                     order_sudo,
@@ -259,7 +269,7 @@ class CustomerPortal(payment_portal.PaymentPortal):
             is_down_payment = (
                 order_sudo.prepayment_percent < 1.0
                 if payment_amount is None
-                else payment_amount < order_sudo.amount_total
+                else payment_amount < order_sudo.amount_to_pay
             )
         return is_down_payment
 
@@ -287,14 +297,16 @@ class CustomerPortal(payment_portal.PaymentPortal):
         currency = order_sudo.currency_id
 
         if is_down_payment:
-            if payment_amount and payment_amount < order_sudo.amount_total:
+            if payment_amount and payment_amount < order_sudo.amount_to_pay:
                 amount = payment_amount
             else:
                 amount = order_sudo._get_prepayment_required_amount()
+        elif payment_amount:
+            amount = payment_amount
         elif order_sudo.state == "sale":
-            amount = payment_amount or order_sudo.amount_total
+            amount = order_sudo.amount_total
         else:
-            amount = currency.round(order_sudo.amount_total - order_sudo.amount_paid)
+            amount = currency.round(order_sudo.amount_to_pay - order_sudo.amount_paid)
 
         # Prepare the portal page values
         company_mismatch = not payment_portal.PaymentPortal._can_partner_pay_in_company(
@@ -436,7 +448,7 @@ class CustomerPortal(payment_portal.PaymentPortal):
         "/my/orders/<int:order_id>/document/<int:document_id>",
         type="http",
         auth="public",
-        readonly=True,
+        replica=True,
     )
     def portal_quote_document(self, order_id, document_id, access_token):
         try:

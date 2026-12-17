@@ -14,13 +14,13 @@ import {
     queryAllAttributes,
     queryAllTexts,
     queryFirst,
+    resize,
     runAllTimers,
     setInputFiles,
     test,
     tick,
     waitFor,
 } from "@odoo/hoot";
-import { OfflinePlugin } from "@web/core/offline/offline_plugin";
 import {
     Component,
     EventBus,
@@ -62,15 +62,15 @@ import {
     toggleMenuItem,
     toggleSearchBarMenu,
 } from "@web/../tests/web_test_helpers";
-import { render } from "@web/owl2/utils";
-
 import { browser } from "@web/core/browser/browser";
 import { makeErrorFromResponse } from "@web/core/network/rpc";
+import { OfflinePlugin } from "@web/core/offline/offline_plugin";
 import { registry } from "@web/core/registry";
 import { config as transitionConfig } from "@web/core/transition";
 import { SIZES } from "@web/core/ui/ui_utils";
 import { useBus, useService } from "@web/core/utils/hooks";
 import { redirect } from "@web/core/utils/urls";
+import { render, useEnv } from "@web/owl2/utils";
 import { CharField } from "@web/views/fields/char/char_field";
 import { DateTimeField } from "@web/views/fields/datetime/datetime_field";
 import { Field } from "@web/views/fields/field";
@@ -86,6 +86,7 @@ import { WebClient } from "@web/webclient/webclient";
 
 const fieldsRegistry = registry.category("fields");
 const widgetsRegistry = registry.category("view_widgets");
+const oldXXL = 1534;
 
 class Partner extends models.Model {
     name = fields.Char({ translate: true });
@@ -263,7 +264,7 @@ test(`simple form rendering`, async () => {
 });
 
 test(`[Offline] form switches to readonly in offline mode`, async () => {
-    const setOffline = mockOffline();
+    const setOffline = mockOffline((route) => expect.step(`offline: ${route}`));
     await mountView({
         resModel: "partner",
         type: "form",
@@ -310,6 +311,9 @@ test(`[Offline] save a form view offline (click save icon)`, async () => {
         const route = new URL(request.url).pathname;
         if (route === "/web/dataset/call_kw/partner/web_save") {
             expect.step("web_save");
+        }
+        if (route === "/web/dataset/call_kw/partner/web_save_offline") {
+            expect.step("web_save_offline");
         }
         if (offline) {
             return new Response("", { status: 502 });
@@ -364,10 +368,115 @@ test(`[Offline] save a form view offline (click save icon)`, async () => {
     await runAllTimers(); // execute checkConnection
 
     expect(getService(OfflinePlugin).isOffline()).toBe(false);
-    await expect.waitForSteps(["web_save"]); // We sync when the connection returns
+    await expect.waitForSteps(["web_save_offline"]); // We sync when the connection returns
 
     await contains(".o_breadcrumb .o_back_button").click();
     expect(".o_data_cell:first").toHaveText("new foo");
+});
+
+test(`[Offline] reopen a new record saved offline with all field types`, async () => {
+    expect.errors(1); // 1x ConnectionLostError (onchange of the reopened new record)
+    let offline = false;
+    onRpc("/*", (request) => {
+        const route = new URL(request.url).pathname;
+        if (offline && route !== "/web/dataset/call_kw/partner/web_read") {
+            return new Response("", { status: 502 });
+        }
+    });
+
+    Partner._fields.txt = fields.Text();
+    Partner._fields.html_f = fields.Html();
+    Partner._fields.bin = fields.Binary();
+    Partner._fields.res_model = fields.Char();
+    Partner._fields.m2o_ref = fields.Many2oneReference({
+        model_field: "res_model",
+        relation: "partner",
+    });
+    Partner._onChanges = {
+        foo(record) {
+            if (record.foo !== "new foo") {
+                return;
+            }
+            record.txt = "some text";
+            record.html_f = "<p>some html</p>";
+            record.res_model = "partner";
+            record.float_field = 3.5;
+            record.int_field = 7;
+            record.bar = true;
+            record.state = "cd";
+            record.date = "2017-02-03";
+            record.datetime = "2017-02-03 10:00:00";
+            record.parent_id = 2;
+            record.reference = "partner,2";
+            record.type_ids = [[4, 12]];
+            record.child_ids = [[0, 0, { name: "kid" }]];
+        },
+    };
+    Partner._views = {
+        form: `
+            <form>
+                <field name="foo"/>
+                <field name="txt"/>
+                <field name="html_f"/>
+                <field name="bin"/>
+                <field name="res_model"/>
+                <field name="float_field"/>
+                <field name="int_field"/>
+                <field name="bar"/>
+                <field name="state"/>
+                <field name="date"/>
+                <field name="datetime"/>
+                <field name="parent_id"/>
+                <field name="reference"/>
+                <field name="type_ids" widget="many2many_tags"/>
+                <field name="child_ids"><list><field name="name"/></list></field>
+            </form>`,
+        list: `<list><field name="foo"/></list>`,
+        search: `<search/>`,
+    };
+    defineActions([
+        {
+            id: 1,
+            name: "Partner",
+            res_model: "partner",
+            views: [
+                [false, "list"],
+                [false, "form"],
+            ],
+        },
+    ]);
+
+    await mountWithCleanup(WebClient);
+    await getService("action").doAction(1);
+
+    await contains(".o_control_panel .o_list_button_add").click();
+    await contains(".o_field_widget[name=foo] input").edit("new foo");
+    await runAllTimers(); // execute first _syncORM triggered after a delay in the service startup
+
+    offline = true;
+    await contains(".o_form_button_save").click();
+    expect(getService(OfflinePlugin).isOffline()).toBe(true);
+
+    await contains(`.o_menu_systray .o_nav_entry [data-icon='link_off']`).click();
+    await contains(".o_offline_systray_content .dropdown-item").click();
+    await waitFor(".o_field_widget[name=txt]");
+    expect(".o_field_widget[name=foo] input").toHaveValue("new foo");
+    expect(".o_field_widget[name=txt] textarea").toHaveValue("some text");
+    expect(".o_field_widget[name=res_model] input").toHaveValue("partner");
+    expect(".o_field_widget[name=float_field] input").toHaveValue("3.50");
+    expect(".o_field_widget[name=int_field] input").toHaveValue("7");
+    expect(".o_field_widget[name=bar] input").toBeChecked();
+    expect(".o_field_widget[name=state] input").toHaveValue("CD");
+    expect(".o_field_widget[name=date] button").toHaveText("Feb 3, 2017");
+    expect(".o_field_widget[name=datetime] button").toHaveText("Feb 3, 2017, 11:00 AM");
+    expect(".o_field_widget[name=parent_id] input").toHaveValue("second record");
+    expect(".o_field_widget[name=reference]").toHaveText("second record");
+    expect(".o_field_widget[name=type_ids] .o_tag").toHaveCount(1);
+    expect(".o_field_widget[name=child_ids] .o_data_row").toHaveCount(1);
+    expect(".o_field_widget[name=child_ids] .o_data_cell").toHaveText("kid");
+    await expect.waitForErrors([
+        `Connection to "/web/dataset/call_kw/partner/onchange" couldn't be established or was interrupted`,
+    ]);
 });
 
 test(`[Offline] save a form view offline (autosave when leaving)`, async () => {
@@ -379,6 +488,9 @@ test(`[Offline] save a form view offline (autosave when leaving)`, async () => {
         const route = new URL(request.url).pathname;
         if (route === "/web/dataset/call_kw/partner/web_save") {
             expect.step("web_save");
+        }
+        if (route === "/web/dataset/call_kw/partner/web_save_offline") {
+            expect.step("web_save_offline");
         }
         if (offline) {
             return new Response("", { status: 502 });
@@ -437,7 +549,499 @@ test(`[Offline] save a form view offline (autosave when leaving)`, async () => {
     expect(getService(OfflinePlugin).isOffline()).toBe(false);
     // TODO: It should be nice to reload the current view after sync ?? For me it should be "new foo"
     expect(".o_data_cell:first").toHaveText("yop");
-    await expect.waitForSteps(["web_save"]);
+    await expect.waitForSteps(["web_save_offline"]);
+});
+
+test.tags("desktop");
+test(`[Offline] new record: onchange skipped offline is rerun when the connection is back`, async () => {
+    const setOffline = mockOffline((route) => expect.step(`offline: ${route}`));
+    Partner._onChanges = {
+        parent_id(record) {
+            record.int_field = 5;
+        },
+    };
+    onRpc("onchange", ({ args }) => {
+        if (args[2].length) {
+            expect.step(`onchange ${args[2]}`);
+        }
+    });
+    onRpc("web_save", ({ args }) => {
+        expect.step(`web_save foo=${args[1].foo} int_field=${args[1].int_field}`);
+    });
+    Partner._views = {
+        form: `
+            <form>
+                <field name="parent_id" on_change="1"/>
+                <field name="foo"/>
+                <field name="bar"/>
+                <field name="int_field"/>
+            </form>`,
+    };
+
+    await mountWithCleanup(WebClient);
+    await getService("action").doAction({
+        name: "Partner",
+        res_model: "partner",
+        type: "ir.actions.act_window",
+        views: [[false, "form"]],
+    });
+    // fill the offline search cache, then close the dropdown
+    await contains(".o_field_many2one input").click();
+    await contains(".o_form_renderer").click();
+
+    await setOffline(true);
+    await contains(".o_field_many2one input").click();
+    await contains(`.dropdown .dropdown-item:contains(second record)`).click();
+    expect.verifySteps(["offline: /web/dataset/call_kw/partner/onchange"]);
+
+    await setOffline(false);
+    await animationFrame();
+    expect.verifySteps(["onchange parent_id"]);
+    expect(".o_field_widget[name=int_field] input").toHaveValue("5");
+
+    await clickSave();
+    expect.verifySteps(["web_save foo=My little Foo Value int_field=5"]);
+});
+
+test.tags("desktop");
+test(`[Offline] onchange skipped offline is not rerun when the record is discarded`, async () => {
+    const setOffline = mockOffline((route) => expect.step(`offline: ${route}`));
+    onRpc("onchange", ({ args }) => {
+        if (args[2].length) {
+            expect.step(`onchange ${args[2]}`);
+        }
+    });
+    Partner._views = {
+        form: `
+            <form>
+                <field name="parent_id" on_change="1"/>
+                <field name="foo"/>
+                <field name="bar"/>
+                <field name="int_field"/>
+            </form>`,
+    };
+
+    await mountWithCleanup(WebClient);
+    await getService("action").doAction({
+        name: "Partner",
+        res_model: "partner",
+        res_id: 1,
+        type: "ir.actions.act_window",
+        views: [[false, "form"]],
+    });
+    // fill the offline search cache, then close the dropdown
+    await contains(".o_field_many2one input").click();
+    await contains(".o_form_renderer").click();
+
+    await setOffline(true);
+    await contains(".o_field_many2one input").click();
+    await contains(`.dropdown .dropdown-item:contains(second record)`).click();
+    await contains(".o_form_button_cancel").click();
+    await setOffline(false);
+    await animationFrame();
+    expect.verifySteps(["offline: /web/dataset/call_kw/partner/onchange"]);
+});
+
+test.tags("desktop");
+test(`[Offline] the values set by the user are kept when the skipped onchange is rerun`, async () => {
+    const setOffline = mockOffline((route) => expect.step(`offline: ${route}`));
+    Partner._onChanges = {
+        parent_id(record) {
+            record.foo = "from onchange";
+            record.int_field = 5;
+        },
+    };
+    onRpc("onchange", ({ args }) => {
+        if (args[2].length) {
+            expect.step(`onchange ${args[2]}`);
+        }
+    });
+    Partner._views = {
+        form: `
+            <form>
+                <field name="parent_id" on_change="1"/>
+                <field name="foo"/>
+                <field name="bar"/>
+                <field name="int_field"/>
+            </form>`,
+    };
+
+    await mountWithCleanup(WebClient);
+    await getService("action").doAction({
+        name: "Partner",
+        res_model: "partner",
+        type: "ir.actions.act_window",
+        views: [[false, "form"]],
+    });
+    // fill the offline search cache, then close the dropdown
+    await contains(".o_field_many2one input").click();
+    await contains(".o_form_renderer").click();
+
+    await setOffline(true);
+    await contains(".o_field_many2one input").click();
+    await contains(`.dropdown .dropdown-item:contains(second record)`).click();
+    await contains(".o_field_widget[name=foo] input").edit("mine");
+    await setOffline(false);
+    await animationFrame();
+    expect.verifySteps([
+        "offline: /web/dataset/call_kw/partner/onchange",
+        "onchange parent_id",
+    ]);
+    expect(".o_field_widget[name=foo] input").toHaveValue("mine");
+    expect(".o_field_widget[name=int_field] input").toHaveValue("5");
+});
+
+test.tags("desktop");
+test(`[Offline] new record saved offline: skipped onchange is made before replaying the save`, async () => {
+    const setOffline = mockOffline((route) => expect.step(`offline: ${route}`));
+    Partner._onChanges = {
+        parent_id(record) {
+            record.int_field = 5;
+        },
+    };
+    onRpc("web_save_offline", ({ args, kwargs }) => {
+        expect.step(`web_save_offline ${kwargs.onchange_fields} foo=${args[1].foo}`);
+    });
+    Partner._views = {
+        form: `
+            <form>
+                <field name="parent_id" on_change="1"/>
+                <field name="foo"/>
+                <field name="bar"/>
+                <field name="int_field"/>
+            </form>`,
+    };
+
+    await mountWithCleanup(WebClient);
+    await getService("action").doAction({
+        name: "Partner",
+        res_model: "partner",
+        type: "ir.actions.act_window",
+        views: [[false, "form"]],
+    });
+    // fill the offline search cache, then close the dropdown
+    await contains(".o_field_many2one input").click();
+    await contains(".o_form_renderer").click();
+
+    await setOffline(true);
+    await contains(".o_field_many2one input").click();
+    await contains(`.dropdown .dropdown-item:contains(second record)`).click();
+    await clickSave();
+    expect.verifySteps([
+        "offline: /web/dataset/call_kw/partner/onchange",
+        "offline: /web/dataset/call_kw/partner/web_save",
+    ]);
+
+    await setOffline(false);
+    await expect.waitForSteps(["web_save_offline parent_id foo=My little Foo Value"]);
+    await animationFrame();
+    expect(MockServer.env["partner"].at(-1).int_field).toBe(5);
+});
+
+test.tags("desktop");
+test(`[Offline] new record saved offline: the values set by the user are kept when replaying the save`, async () => {
+    const setOffline = mockOffline((route) => expect.step(`offline: ${route}`));
+    Partner._onChanges = {
+        parent_id(record) {
+            record.foo = "from onchange";
+            record.int_field = 5;
+        },
+    };
+    onRpc("web_save_offline", ({ args, kwargs }) => {
+        expect.step(`web_save_offline ${kwargs.onchange_fields} foo=${args[1].foo}`);
+    });
+    Partner._views = {
+        form: `
+            <form>
+                <field name="parent_id" on_change="1"/>
+                <field name="foo"/>
+                <field name="bar"/>
+                <field name="int_field"/>
+            </form>`,
+    };
+
+    await mountWithCleanup(WebClient);
+    await getService("action").doAction({
+        name: "Partner",
+        res_model: "partner",
+        type: "ir.actions.act_window",
+        views: [[false, "form"]],
+    });
+    // fill the offline search cache, then close the dropdown
+    await contains(".o_field_many2one input").click();
+    await contains(".o_form_renderer").click();
+
+    await setOffline(true);
+    await contains(".o_field_many2one input").click();
+    await contains(`.dropdown .dropdown-item:contains(second record)`).click();
+    await contains(".o_field_widget[name=foo] input").edit("mine");
+    await clickSave();
+
+    await setOffline(false);
+    await expect.waitForSteps([
+        "offline: /web/dataset/call_kw/partner/onchange",
+        "offline: /web/dataset/call_kw/partner/web_save",
+        "web_save_offline parent_id foo=mine",
+    ]);
+    await animationFrame();
+    expect(MockServer.env["partner"].at(-1).foo).toBe("mine");
+    expect(MockServer.env["partner"].at(-1).int_field).toBe(5);
+});
+
+test.tags("desktop");
+test(`[Offline] new record saved offline: the readonly fields are not set by the replayed onchange`, async () => {
+    const setOffline = mockOffline((route) => expect.step(`offline: ${route}`));
+    Partner._onChanges = {
+        parent_id(record) {
+            record.foo = "from onchange";
+            record.int_field = 5;
+        },
+    };
+    onRpc("web_save_offline", ({ kwargs }) => {
+        expect.step(`web_save_offline ${kwargs.onchange_fields}`);
+    });
+    Partner._views = {
+        form: `
+            <form>
+                <field name="parent_id" on_change="1"/>
+                <field name="foo" readonly="1"/>
+                <field name="int_field"/>
+            </form>`,
+    };
+
+    await mountWithCleanup(WebClient);
+    await getService("action").doAction({
+        name: "Partner",
+        res_model: "partner",
+        type: "ir.actions.act_window",
+        views: [[false, "form"]],
+    });
+    // fill the offline search cache, then close the dropdown
+    await contains(".o_field_many2one input").click();
+    await contains(".o_form_renderer").click();
+
+    await setOffline(true);
+    await contains(".o_field_many2one input").click();
+    await contains(`.dropdown .dropdown-item:contains(second record)`).click();
+    await clickSave();
+
+    await setOffline(false);
+    await expect.waitForSteps([
+        "offline: /web/dataset/call_kw/partner/onchange",
+        "offline: /web/dataset/call_kw/partner/web_save",
+        "web_save_offline parent_id",
+    ]);
+    await animationFrame();
+    expect(MockServer.env["partner"].at(-1).int_field).toBe(5);
+    expect(MockServer.env["partner"].at(-1).foo).not.toBe("from onchange");
+});
+
+test.tags("desktop");
+test(`[Offline] reopen a record saved offline and save it again: the skipped onchange is still made when replaying`, async () => {
+    expect.errors(1); // 1x ConnectionLostError (onchange of the reopened new record)
+    let offline = false;
+    onRpc("/*", (request) => {
+        const route = new URL(request.url).pathname;
+        if (offline && route !== "/web/dataset/call_kw/partner/web_read") {
+            return new Response("", { status: 502 });
+        }
+    });
+    Partner._onChanges = {
+        foo(record) {
+            if (record.foo === "new foo") {
+                record.int_field = 7;
+                record.float_field = 3.5;
+            }
+        },
+    };
+    onRpc("web_save_offline", ({ args, kwargs }) => {
+        expect.step(`web_save_offline ${kwargs.onchange_fields} int_field=${args[1].int_field}`);
+    });
+    Partner._views = {
+        form: `
+            <form>
+                <field name="foo" on_change="1"/>
+                <field name="int_field"/>
+                <field name="float_field"/>
+            </form>`,
+        list: `<list><field name="foo"/></list>`,
+        search: `<search/>`,
+    };
+    defineActions([
+        {
+            id: 1,
+            name: "Partner",
+            res_model: "partner",
+            views: [
+                [false, "list"],
+                [false, "form"],
+            ],
+        },
+    ]);
+
+    await mountWithCleanup(WebClient);
+    await getService("action").doAction(1);
+
+    await contains(".o_control_panel .o_list_button_add").click();
+    await contains(".o_field_widget[name=foo] input").edit("new foo");
+    await runAllTimers(); // execute first _syncORM triggered after a delay in the service startup
+
+    offline = true;
+    await contains(".o_form_button_save").click();
+    expect(getService(OfflinePlugin).isOffline()).toBe(true);
+
+    await contains(`.o_menu_systray .o_nav_entry [data-icon='link_off']`).click();
+    await contains(".o_offline_systray_content .dropdown-item").click();
+    await contains(".o_field_widget[name=int_field] input").edit("9");
+    await contains(".o_form_button_save").click();
+    await expect.waitForErrors([
+        `Connection to "/web/dataset/call_kw/partner/onchange" couldn't be established or was interrupted`,
+    ]);
+
+    offline = false;
+    getService(OfflinePlugin).setOffline(false);
+    await expect.waitForSteps(["web_save_offline foo int_field=9"]);
+    await animationFrame();
+    expect(MockServer.env["partner"].at(-1).int_field).toBe(9);
+    expect(MockServer.env["partner"].at(-1).float_field).toBe(3.5);
+});
+
+test.tags("desktop");
+test(`[Offline] record saved offline twice: the skipped onchange is made once when replaying`, async () => {
+    const setOffline = mockOffline((route) => expect.step(`offline: ${route}`));
+    Partner._onChanges = {
+        parent_id(record) {
+            record.int_field = record.parent_id * 10;
+        },
+    };
+    onRpc("web_save_offline", ({ args, kwargs }) => {
+        expect.step(`web_save_offline ${kwargs.onchange_fields} foo=${args[1].foo}`);
+    });
+    Partner._views = {
+        form: `
+            <form>
+                <field name="parent_id" on_change="1"/>
+                <field name="foo"/>
+                <field name="bar"/>
+                <field name="int_field"/>
+            </form>`,
+    };
+
+    await mountWithCleanup(WebClient);
+    await getService("action").doAction({
+        name: "Partner",
+        res_model: "partner",
+        type: "ir.actions.act_window",
+        views: [[false, "form"]],
+    });
+    // fill the offline search cache, then close the dropdown
+    await contains(".o_field_many2one input").click();
+    await contains(".o_form_renderer").click();
+
+    await setOffline(true);
+    await contains(".o_field_many2one input").click();
+    await contains(`.dropdown .dropdown-item:contains(second record)`).click();
+    await clickSave();
+    await contains(".o_field_many2one input").click();
+    await contains(`.dropdown .dropdown-item:contains(first record)`).click();
+    await clickSave();
+    expect.verifySteps([
+        "offline: /web/dataset/call_kw/partner/onchange",
+        "offline: /web/dataset/call_kw/partner/web_save",
+        "offline: /web/dataset/call_kw/partner/onchange",
+        "offline: /web/dataset/call_kw/partner/web_save",
+    ]);
+
+    await setOffline(false);
+    await expect.waitForSteps(["web_save_offline parent_id foo=My little Foo Value"]);
+    await animationFrame();
+    expect(MockServer.env["partner"].at(-1).int_field).toBe(10);
+});
+
+test.tags("desktop");
+test(`[Offline] the skipped onchange replaces the values of an onchange made before going offline`, async () => {
+    const setOffline = mockOffline((route) => expect.step(`offline: ${route}`));
+    Partner._onChanges = {
+        parent_id(record) {
+            record.int_field = record.parent_id * 10;
+        },
+    };
+    Partner._views = {
+        form: `
+            <form>
+                <field name="parent_id" on_change="1"/>
+                <field name="foo"/>
+                <field name="int_field"/>
+            </form>`,
+    };
+
+    await mountWithCleanup(WebClient);
+    await getService("action").doAction({
+        name: "Partner",
+        res_model: "partner",
+        type: "ir.actions.act_window",
+        views: [[false, "form"]],
+    });
+    await contains(".o_field_many2one input").click();
+    await contains(`.dropdown .dropdown-item:contains(first record)`).click();
+    expect(".o_field_widget[name=int_field] input").toHaveValue("10");
+
+    await setOffline(true);
+    await contains(".o_field_many2one input").click();
+    await contains(`.dropdown .dropdown-item:contains(second record)`).click();
+    await clickSave();
+
+    await setOffline(false);
+    await animationFrame();
+    expect(MockServer.env["partner"].at(-1).parent_id).toBe(2);
+    expect(MockServer.env["partner"].at(-1).int_field).toBe(20);
+    expect.verifySteps([
+        "offline: /web/dataset/call_kw/partner/onchange",
+        "offline: /web/dataset/call_kw/partner/web_save",
+    ]);
+});
+
+test.tags("desktop");
+test(`[Offline] the error of a skipped onchange that fails is shown when the connection is back`, async () => {
+    const setOffline = mockOffline((route) => expect.step(`offline: ${route}`));
+    let failOnchange = false;
+    onRpc("onchange", () => {
+        if (failOnchange) {
+            throw makeServerError({ message: "onchange failed" });
+        }
+    });
+    onRpc("web_save", () => expect.step("web_save"));
+    Partner._views = {
+        form: `
+            <form>
+                <field name="parent_id" on_change="1"/>
+                <field name="foo"/>
+                <field name="bar"/>
+                <field name="int_field"/>
+            </form>`,
+    };
+
+    await mountWithCleanup(WebClient);
+    await getService("action").doAction({
+        name: "Partner",
+        res_model: "partner",
+        type: "ir.actions.act_window",
+        views: [[false, "form"]],
+    });
+    // fill the offline search cache, then close the dropdown
+    await contains(".o_field_many2one input").click();
+    await contains(".o_form_renderer").click();
+
+    await setOffline(true);
+    await contains(".o_field_many2one input").click();
+    await contains(`.dropdown .dropdown-item:contains(second record)`).click();
+    failOnchange = true;
+    expect.errors(1);
+    await setOffline(false);
+    await animationFrame();
+    await animationFrame(); // wait for the error service
+    expect.verifyErrors(["RPC_ERROR"]);
+    expect.verifySteps(["offline: /web/dataset/call_kw/partner/onchange"]);
 });
 
 test(`form rendering with class and style attributes`, async () => {
@@ -521,6 +1125,7 @@ test(`button box rendering on big screen`, async () => {
         btnString += `<button class="oe_stat_button" id="btn${i}">My Button ${i}</button>`;
     }
 
+    await resize({ width: oldXXL });
     await mountView({
         resModel: "partner",
         type: "form",
@@ -536,6 +1141,24 @@ test(`button box rendering on big screen`, async () => {
     for (const btn of buttonBox.children) {
         expect(btn).toHaveRect({ top: buttonBoxRect.top });
     }
+
+    await resize({ width: oldXXL - 2 });
+    await animationFrame();
+    expect(`.o-form-buttonbox > button`).toHaveCount(6);
+});
+
+test.tags("desktop");
+test(`button box is not pushed out by a long record name`, async () => {
+    Partner._records[0].name = "A very long record name ".repeat(20);
+    await mountView({
+        resModel: "partner",
+        type: "form",
+        arch: `<form><sheet><div name="button_box"><button class="oe_stat_button" id="btn1">My Button</button></div></sheet></form>`,
+        resId: 1,
+    });
+    const buttonBoxRect = queryFirst(`.o-form-buttonbox`).getBoundingClientRect();
+    const controlPanelRect = queryFirst(`.o_control_panel_main`).getBoundingClientRect();
+    expect(buttonBoxRect.right).toBeLessThan(controlPanelRect.right);
 });
 
 test(`button box rendering invisible`, async () => {
@@ -1789,6 +2412,49 @@ test(`autofocus on second notebook page`, async () => {
     });
     expect(`.o_notebook .nav .nav-item:eq(0) .nav-link`).not.toHaveClass("active");
     expect(`.o_notebook .nav .nav-item:eq(1) .nav-link`).toHaveClass("active");
+});
+
+test(`autofocus on several notebook pages focuses the visible one`, async () => {
+    await mountView({
+        resModel: "partner",
+        type: "form",
+        arch: `
+            <form>
+                <sheet>
+                    <field name="int_field"/>
+                    <notebook>
+                        <page string="Always visible">
+                            <field name="name"/>
+                        </page>
+                        <page string="Page A" invisible="int_field != 10" autofocus="autofocus">
+                            <field name="foo"/>
+                        </page>
+                        <page string="Page B" invisible="int_field != 20" autofocus="autofocus">
+                            <field name="bar"/>
+                        </page>
+                    </notebook>
+                </sheet>
+            </form>
+        `,
+        resId: 1,
+    });
+    expect(`.o_notebook .nav .nav-link`).toHaveCount(2);
+    expect(`.o_notebook .nav .nav-link.active`).toHaveText("Page A");
+
+    await contains(`.o_notebook .nav .nav-link:contains(Always visible)`).click();
+    expect(`.o_notebook .nav .nav-link.active`).toHaveText("Always visible");
+
+    await contains(`.o_field_widget[name=int_field] input`).edit("20");
+    expect(`.o_notebook .nav .nav-link`).toHaveCount(2);
+    expect(`.o_notebook .nav .nav-link.active`).toHaveText("Page B");
+
+    await contains(`.o_notebook .nav .nav-link:contains(Always visible)`).click();
+    await contains(`.o_field_widget[name=int_field] input`).edit("10");
+    expect(`.o_notebook .nav .nav-link.active`).toHaveText("Page A");
+
+    await contains(`.o_field_widget[name=int_field] input`).edit("30");
+    expect(`.o_notebook .nav .nav-link`).toHaveCount(1);
+    expect(`.o_notebook .nav .nav-link.active`).toHaveText("Always visible");
 });
 
 test(`invisible attrs on group are re-evaluated on field change`, async () => {
@@ -4264,7 +4930,7 @@ test(`[Offline] archiving a record`, async () => {
         },
     ]);
 
-    const setOffline = mockOffline();
+    const setOffline = mockOffline((route) => expect.step(`offline: ${route}`));
     await mountWithCleanup(WebClient);
     await getService("action").doAction(1);
 
@@ -4288,7 +4954,7 @@ test(`[Offline] archiving a record`, async () => {
         "",
     ]);
 
-    expect.verifySteps([]);
+    expect.verifySteps(["offline: /web/dataset/call_kw/partner/action_archive"]);
 
     await setOffline(false);
 
@@ -4316,7 +4982,7 @@ test(`[Offline] Unarchiving a record`, async () => {
         },
     ]);
 
-    const setOffline = mockOffline();
+    const setOffline = mockOffline((route) => expect.step(`offline: ${route}`));
     await mountWithCleanup(WebClient);
     await getService("action").doAction(1);
 
@@ -4337,7 +5003,7 @@ test(`[Offline] Unarchiving a record`, async () => {
         "",
     ]);
 
-    expect.verifySteps([]);
+    expect.verifySteps(["offline: /web/dataset/call_kw/partner/action_unarchive"]);
 
     await setOffline(false);
 
@@ -6355,7 +7021,7 @@ test(`[Offline] deleting a record`, async () => {
         },
     ]);
 
-    const setOffline = mockOffline();
+    const setOffline = mockOffline((route) => expect.step(`offline: ${route}`));
     await mountWithCleanup(WebClient);
     await getService("action").doAction(1);
 
@@ -6379,7 +7045,7 @@ test(`[Offline] deleting a record`, async () => {
         "",
     ]);
 
-    expect.verifySteps([]);
+    expect.verifySteps(["offline: /web/dataset/call_kw/partner/web_unlink"]);
 
     await setOffline(false);
 
@@ -6456,6 +7122,42 @@ test("delete the last record (without previous action)", async () => {
     expect.verifySteps(["__DEFAULT_ACTION__ called"]);
 });
 
+test("delete the last record (with previous action, dirty form)", async () => {
+    Partner._views = {
+        list: `<list><field name="foo"/></list>`,
+        form: `
+            <form>
+                <field name="foo"/>
+            </form>`,
+        search: `<search/>`,
+    };
+
+    onRpc("partner", "web_unlink", () => expect.step("web_unlink"));
+    onRpc("partner", "web_save", () => expect.step("web_save"));
+
+    await mountWithCleanup(WebClient);
+    await getService("action").doAction({
+        type: "ir.actions.act_window",
+        res_model: "partner",
+        views: [[false, "list"]],
+    });
+    await getService("action").doAction({
+        type: "ir.actions.act_window",
+        res_model: "partner",
+        res_id: 1,
+        views: [[false, "form"]],
+    });
+    await contains(`.o_field_widget[name=foo] input`).edit("making it dirty", {
+        confirm: false,
+    });
+    await toggleActionMenu();
+    await toggleMenuItem("Delete");
+    await contains(`.modal-footer button.btn-danger`).click();
+
+    expect.verifySteps(["web_unlink"]);
+    expect(`.o_list_view`).toHaveCount(1);
+});
+
 test(`empty required fields cannot be saved`, async () => {
     Partner._fields.foo = fields.Char({ required: true });
 
@@ -6522,6 +7224,40 @@ test("empty required fields in an existing record are highlighted", async () => 
     expect(".o_field_widget[name=foo]").not.toHaveClass("o_field_invalid");
     expect(".o_form_status_indicator_buttons").not.toHaveClass("invisible");
     expect(queryAllTexts`.o_column_sortable div span`).toEqual(["Name"]);
+});
+
+test("empty required field is cleared when switching to another record", async () => {
+    Partner._fields.foo = fields.Char({ required: true });
+    Partner._records[0].name = "info@example.com";
+    Partner._records[2].foo = false;
+    Partner._records[2].name = false;
+
+    await mountView({
+        resModel: "partner",
+        type: "form",
+        arch: `
+            <form>
+                <field name="foo"/>
+                <field name="name" widget="email" required="1"/>
+            </form>
+        `,
+        resIds: [1, 4],
+        resId: 1,
+    });
+    expect(".o_field_widget[name=foo] input").toHaveValue("yop");
+    expect(".o_field_widget[name=name] input").toHaveValue("info@example.com");
+    expect(".o_field_invalid").toHaveCount(0);
+
+    await contains(".o_pager_next").click();
+    expect(".o_field_widget[name=foo] input").toHaveValue("");
+    expect(".o_field_widget[name=foo]").toHaveClass("o_field_invalid");
+    expect(".o_field_widget[name=name] input").toHaveValue("");
+    expect(".o_field_widget[name=name]").toHaveClass("o_field_invalid");
+
+    await contains(".o_pager_previous").click();
+    expect(".o_field_widget[name=foo] input").toHaveValue("yop");
+    expect(".o_field_widget[name=name] input").toHaveValue("info@example.com");
+    expect(".o_field_invalid").toHaveCount(0);
 });
 
 test(`display a dialog if onchange result is a warning`, async () => {
@@ -8309,6 +9045,7 @@ test(`correct amount of buttons`, async () => {
         </button>
     `);
 
+    await resize({ width: oldXXL - 2 });
     const formView = await mountView({
         resModel: "partner",
         type: "form",
@@ -11834,7 +12571,7 @@ test(`setting : boolean field`, async () => {
     expect(`.o_doc_link`).toHaveCount(1);
     expect(`.o_doc_link`).toHaveAttribute(
         "href",
-        "https://www.odoo.com/documentation/1.0/applications/technical/web/settings/this_is_a_test.html"
+        "/web/documentation/applications/technical/web/settings/this_is_a_test.html"
     );
     expect(`.btn-link[name='buttonName']`).toHaveCount(1);
 });
@@ -13200,7 +13937,8 @@ test("CogMenu receives the model in env", async () => {
     }
     registry.category("cogMenu").add("test-cog", {
         Component: CogItem,
-        isDisplayed: (env) => {
+        isDisplayed() {
+            const env = useEnv();
             expect.step([`cog displayed`, env.model.root.resModel, env.model.root.resId]);
             return true;
         },

@@ -38,9 +38,7 @@ class PaymentTransaction(models.Model):
             self._set_error(str(error))
             return {}
 
-        api_url = response_content[
-            "init_point" if self.provider_id.is_live else "sandbox_init_point"
-        ]
+        api_url = response_content["init_point"]
         return {
             "api_url": api_url,
             "http_method": "get",
@@ -101,7 +99,32 @@ class PaymentTransaction(models.Model):
                 "email": self.partner_email,
             },
         })
+        if self.tokenize:
+            payload["point_of_interaction"] = self._mercado_pago_prepare_cof_payload()
         return payload
+
+    def _mercado_pago_prepare_cof_payload(self):
+        """Return the Credential on File data, or None when the token's first payment is unknown.
+
+        :return: The `point_of_interaction` payload.
+        :rtype: dict | None
+        """
+        # See https://www.mercadopago.com.mx/developers/en/docs/automatic-payments/recurring-charges
+        transaction_data = {
+            "first_transaction": self.tokenize,
+            "storage": "store" if self.tokenize else "stored",
+            "transaction_initiator": "merchant" if self.operation == "offline" else "customer",
+        }
+        if not self.tokenize:
+            first_tx = (self.token_id.transaction_ids - self).filtered("provider_reference")
+            if not first_tx:
+                return None
+            transaction_data["reference"] = {"id": first_tx.sorted("id")[0].provider_reference}
+        return {
+            "type": "CREDENTIAL_ON_FILE",
+            "sub_type": "unscheduled",
+            "transaction_data": transaction_data,
+        }
 
     def _mercado_pago_prepare_base_request_payload(self):
         """Create the base payload for requests based on the transaction values.
@@ -132,7 +155,7 @@ class PaymentTransaction(models.Model):
 
         # A new token has to be generated based on 'card_id' for every payment.
         response_content = self._send_api_request(
-            "POST", "/v1/card_tokens", data={"card_id": self.token_id.provider_ref}
+            "POST", "/v1/card_tokens", json={"card_id": self.token_id.provider_ref}
         )
         data = self._mercado_pago_prepare_base_request_payload()
         # Send the payment request to Mercado Pago.
@@ -151,6 +174,8 @@ class PaymentTransaction(models.Model):
             "installments": 1,
             "payer": {"type": "customer", "id": self.token_id.mercado_pago_customer_id},
         })
+        if cof_payload := self._mercado_pago_prepare_cof_payload():
+            data["point_of_interaction"] = cof_payload
         response_content = self._send_api_request(
             "POST",
             endpoint="/v1/payments",
@@ -247,9 +272,9 @@ class PaymentTransaction(models.Model):
         if self.provider_code != "mercado_pago":
             return super()._extract_amount_data(payment_data)
 
-        if self.operation in ("online_redirect", "online_direct"):
+        if self.operation == "online_redirect":
             amount = payment_data.get("additional_info", {}).get("items", [{}])[0].get("unit_price")
-        else:  # 'online_token', 'offline'
+        else:  # 'online_direct', 'online_token', 'offline'
             amount = payment_data.get("transaction_amount")
         currency_code = payment_data.get("currency_id")
         return {

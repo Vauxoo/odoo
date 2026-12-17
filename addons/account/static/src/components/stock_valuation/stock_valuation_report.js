@@ -30,9 +30,6 @@ export class StockValuationReport extends Component {
 
     setup() {
         this.controller = proxy(new StockValuationReportController(this.props.action));
-        this.state = proxy({
-            displayInventoryValuationLine: false,
-        })
         this.orm = useService("orm");
         this.actionService = useService("action");
 
@@ -57,22 +54,8 @@ export class StockValuationReport extends Component {
         return this.controller.data || {};
     }
 
-    get accountingStockValuation() {
-        return this.formatMonetary(this.data.accounting_stock_valuation);
-    }
-
-    get inventoryValuation() {
-        return formatMonetary(this.data.inventory_valuation.value, {
-            currencyId: this.data.currency_id,
-        });
-    }
-
-    get stockInitial() {
-        return this.formatMonetary(this.data.stock_initial);
-    }
-
-    get stockVariation() {
-        return this.formatMonetary(this.data.stock_variation);
+    get stockVariationLabel() {
+        return this.data.company_inventory_valuation === "real_time" ? _t("Other Stock Variation") : _t("Stock Variation");
     }
 
     // On Click Methods --------------------------------------------------------
@@ -103,10 +86,6 @@ export class StockValuationReport extends Component {
             views: [[false, 'list'], [false, 'form']],
             target: 'current',
         });
-    }
-
-    toggleInventoryValuationFold() {
-        this.state.displayInventoryValuationLine = !this.state.displayInventoryValuationLine;
     }
 }
 

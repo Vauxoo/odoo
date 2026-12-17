@@ -9,9 +9,10 @@ from odoo.addons.base.tests.files import JPG_B64, JPG_RAW, PDF_RAW, PPTX_RAW
 class TestExport(common.TransactionCase):
     _model = 'test_ir_qweb_fields'
 
-    def setUp(self):
-        super().setUp()
-        self.Model = self.env[self._model]
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.Model = cls.env[cls._model]
 
     def get_converter(self, name, type=None, escape_white_space=True):
         field = self.Model._fields[name]
@@ -68,8 +69,8 @@ class TestFloatExport(TestExport):
     def test_float(self):
         converter = self.get_converter('float')
 
-        self.assertEqual(converter(42.0), '42.0')
-        self.assertEqual(converter(-42.0), '-\N{ZERO WIDTH NO-BREAK SPACE}42.0')
+        self.assertEqual(converter(42.0), '42')
+        self.assertEqual(converter(-42.0), '-\N{ZERO WIDTH NO-BREAK SPACE}42')
         self.assertEqual(converter(42.0100), '42.01')
         self.assertEqual(converter(42.01234), '42.01234')
         self.assertEqual(converter(42.12345), '42.12345')
@@ -78,7 +79,7 @@ class TestFloatExport(TestExport):
     def test_float_precision(self):
         converter = self.get_converter('float')
 
-        self.assertEqual(converter(42.0, {'precision': 4}), '42.0000')
+        self.assertEqual(converter(42.0, {'precision': 4}), '42')
         self.assertEqual(converter(42.12345, {'precision': 4}), '42.1235')
 
     def test_float_decimal_precision(self):
@@ -93,16 +94,16 @@ class TestFloatExport(TestExport):
 
         converter = self.get_converter('float')
 
-        self.assertEqual(converter(42.0, {'decimal_precision': '2 digits'}), '42.00')
+        self.assertEqual(converter(42.0, {'decimal_precision': '2 digits'}), '42')
         self.assertEqual(converter(42.12345, {'decimal_precision': '2 digits'}), '42.12')
 
-        self.assertEqual(converter(42.0, {'decimal_precision': '6 digits'}), '42.000000')
-        self.assertEqual(converter(42.12345, {'decimal_precision': '6 digits'}), '42.123450')
+        self.assertEqual(converter(42.0, {'decimal_precision': '6 digits'}), '42')
+        self.assertEqual(converter(42.12345, {'decimal_precision': '6 digits'}), '42.12345')
 
     def test_numeric(self):
         converter = self.get_converter('numeric')
 
-        self.assertEqual(converter(42.0), '42.00')
+        self.assertEqual(converter(42.0), '42')
         self.assertEqual(converter(42.01234), '42.01')
         self.assertEqual(converter(42.12345), "42.12")
 

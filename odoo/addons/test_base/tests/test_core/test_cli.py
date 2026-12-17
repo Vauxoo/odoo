@@ -1,4 +1,6 @@
 import argparse
+import difflib
+import logging
 import os
 import re
 import subprocess as sp
@@ -14,8 +16,10 @@ from odoo.tests import BaseCase, TransactionCase, tagged
 from odoo.tests.common import Like
 from odoo.tools import config, file_path
 
+_logger = logging.getLogger(__name__)
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+
+@tagged('at_install', '-post_install')
 class TestCommand(BaseCase):
 
     @classmethod
@@ -113,6 +117,42 @@ class TestCommand(BaseCase):
         self.assertIn("Rewrite the entire source code", proc.stdout)
         self.assertFalse(proc.stderr)
 
+    def test_upgrade_code_migrations(self):
+        from odoo import addons  # noqa: PLC0415
+        from odoo.cli.upgrade_code import FileManager, UPGRADE, migrate  # noqa: PLC0415
+        file_manager = FileManager(list(addons.__path__))
+        file_manager.print_progress = file_manager.print_summary = lambda *a, **kw: None  # disable output
+        for script in sorted(UPGRADE.iterdir()):
+            if not re.fullmatch(r'\d.*\.py', script.name):
+                continue
+            script_name = script.name
+            script_content = script.read_text()
+            # Check for tag to skip testing
+            if '# test: skip' in script_content:
+                # skip testing the upgrade_code script entirely
+                _logger.info("  skip upgrade_code %s", script_name)
+                continue
+            # the test may change files because of false-positive changes
+            accept_changes = '# test: false' in script_content
+            # Reset changed files by the previous test
+            file_manager.reset()
+            with self.subTest(script_name, accept_changes=accept_changes):
+                _logger.info("  upgrade_code %s", script_name)
+                result = migrate(file_manager, glob=None, script=script_name, dry_run=True)
+                if not accept_changes and result:
+                    diff = ''.join(
+                        line
+                        for file in file_manager
+                        if file.dirty
+                        for line in difflib.unified_diff(
+                            file.path.read_text().splitlines(keepends=True) if file.path.exists() else [],
+                            (file.content or '').splitlines(keepends=True),
+                            fromfile=f'a/{file.path}',
+                            tofile=f'b/{file.path}',
+                        )
+                    )
+                    self.fail(f"files should not be changed\n{diff}")
+
     @unittest.skipIf(os.name != 'posix', '`os.openpty` only available on POSIX systems')
     def test_shell(self):
 
@@ -138,7 +178,7 @@ class TestCommand(BaseCase):
         self.assertEqual(lines, [">>> Hello from Python!", '>>> '])
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestCommandUsingDb(TestCommand, TransactionCase):
 
     def test_i18n_export(self):

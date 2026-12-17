@@ -19,8 +19,9 @@ import {
     waitFor,
     waitForNone,
 } from "@odoo/hoot";
-import { contains, onRpc, patchWithCleanup, serverState } from "@web/../tests/web_test_helpers";
-import { browser, location } from "@web/core/browser/browser";
+import { contains, onRpc, serverState } from "@web/../tests/web_test_helpers";
+import { location } from "@web/core/browser/browser";
+import { patch } from "@web/core/utils/patch";
 import {
     defineWebsiteModels,
     setupWebsiteBuilder,
@@ -162,7 +163,7 @@ test("LinkPopover opens in full composer", async () => {
             <field name="body" type="html" widget="html_composer_message"/>
         </form>`,
     };
-    patchWithCleanup(HtmlField.prototype, {
+    patch(HtmlField.prototype, {
         onEditorLoad(editor) {
             htmlEditor = editor;
             return super.onEditorLoad(...arguments);
@@ -172,10 +173,10 @@ test("LinkPopover opens in full composer", async () => {
     await openFormView("res.partner", serverState.partnerId);
     await mailClick("button", { text: "Log note" });
     await mailClick("button[title='Open Full Composer']");
-    await waitFor(".odoo-editor-editable");
+    await waitFor(".modal .odoo-editor-editable");
     htmlEditor.editable.focus();
     await insertText(htmlEditor, "test");
-    const node = queryOne(".odoo-editor-editable div");
+    const node = queryOne(".modal .odoo-editor-editable div");
     setSelection({ anchorNode: node, anchorOffset: 0, focusNode: node, focusOffset: 1 });
     await mailClick(".o-we-toolbar [data-icon='link']");
     await waitFor(".o-we-linkpopover");
@@ -184,7 +185,7 @@ test("LinkPopover opens in full composer", async () => {
 });
 
 test("link redirection should be prefixed for url of website pages only", async () => {
-    patchWithCleanup(browser, {
+    patch(window, {
         open(url) {
             expect.step("website page url prefixed");
             expect(url.pathname.startsWith("/@")).toBe(true);
@@ -225,13 +226,13 @@ test("link redirection should be prefixed for url of website pages only", async 
 });
 
 test("link redirection should not be prefixed when the current page is not a website page", async () => {
-    patchWithCleanup(browser, {
+    patch(window, {
         open(url) {
             expect.step("website page url prefixed");
             expect(url.pathname.startsWith("/@")).toBe(true);
         },
     });
-    patchWithCleanup(location, {
+    patch(location, {
         // simulating being on a non-website page (eg. backend) by using /odoo/ URL
         href: location.origin + "/odoo/contactus",
         hostname: location.hostname,

@@ -111,6 +111,12 @@
             <t t-snippet="website.s_hero_maintenance" string="Hero Maintenance" group="intro">
                 <keywords>heroes, headline, headers, centered, maintenance, under maintenance, coming soon, fullscreen, social media, status page, offline, temporary</keywords>
             </t>
+            <t t-snippet="website.s_hero_404_box" string="Hero 404 Error Box" group="intro">
+                <keywords>heroes, headline, headers, centered, 404, error, page not found, not found, fullscreen, missing page, dead link, lost, oops,  back to home</keywords>
+            </t>
+            <t t-snippet="website.s_hero_404_ghost" string="Hero 404 Error Ghost" group="intro">
+                <keywords>heroes, headline, headers, centered, 404, error, page not found, not found, fullscreen, missing page, dead link, lost, oops,  back to home</keywords>
+            </t>
             <t t-snippet="website.s_hero_minimalist" string="Hero Minimalist" group="intro">
                 <keywords>heroes, minimalist, headline, headers, introduction, home, pictures, photos, split layout, two column, large image, tagline, landing page</keywords>
             </t>
@@ -353,6 +359,12 @@
             <t t-snippet="website.s_masonry_block_quad_template" string="Masonry" group="images">
                 <keywords>masonry, grids, columns, pictures, photos, albums, showcase, visuals, portfolios, mosaic, collages, arrangement, collections, visual-grid</keywords>
             </t>
+            <t t-snippet="website.s_masonry_block_featured_template" string="Masonry" group="images">
+                <keywords>masonry, grids, columns, pictures, photos, albums, showcase, visuals, portfolios, mosaic, collages, arrangement, collections, visual-grid</keywords>
+            </t>
+            <t t-snippet="website.s_masonry_block_collage_template" string="Masonry" group="images">
+                <keywords>masonry, grids, columns, pictures, photos, albums, showcase, visuals, portfolios, mosaic, collages, arrangement, collections, visual-grid</keywords>
+            </t>
             <t t-snippet="website.s_quadrant" string="Quadrant" group="images">
                 <keywords>four sections, columns, grids, divisions, split, segments, pictures, illustration, media, photos, tiles, arrangement, gallery, galleries, images-grid, mixed, collections, stacking, visual-grid, showcase, visuals, portfolios, thumbnails, engage, call to action, cta, showcase</keywords>
             </t>
@@ -426,6 +438,9 @@
             </t>
             <t t-snippet="website.s_references_tiles" string="References Tiles" group="people">
                 <keywords>customers, clients, sponsors, partners, logos, brands, supporters, collaborators, associations, trusted, references, tiles</keywords>
+            </t>
+            <t t-snippet="website.s_references_carousel" string="References Carousel" group="people" label="Scroll">
+                <keywords>customers, clients, sponsors, partners, logos, brands, supporters, collaborators, associations, trusted, references, carousel, marquee, scroll, animated</keywords>
             </t>
             <t t-snippet="website.s_quotes_carousel" string="Quotes" group="people" label="Carousel">
                 <keywords>cite, testimonials, endorsements, reviews, feedback, statements, references, sayings, comments, appreciations, citations, carousels</keywords>
@@ -587,9 +602,13 @@
                 t-image-preview="/website/static/src/img/snippets_previews/s_facebook_preview.webp">
                 <keywords>social media, fb, feed</keywords>
             </t>
-            <t t-snippet="website.s_whatsapp" string="Whatsapp" group="social" label="Whatsapp"
+            <t t-snippet="website.s_whatsapp" string="WhatsApp" group="social" label="WhatsApp"
                     t-image-preview="/website/static/src/img/snippets_previews/s_whatsapp.webp">
                     <keywords>cta, whatsapp, social, e-commerce, selling-points, prompt, forms, chatbots, call-to-action, assistants, assistance, customers, 24, 7, support, talk</keywords>
+            </t>
+            <t t-snippet="website.s_store_locator" string="Store Locator" group="social" label="Map"
+                t-image-preview="/website/static/src/img/snippets_previews/s_store_locator_preview.webp">
+                <keywords>store locator, partner, locations, find us, map, stores</keywords>
             </t>
             <t t-set="google_maps_api_key" t-value="env.website.google_maps_api_key"/>
             <t t-if="debug or not google_maps_api_key" t-snippet="website.s_map" string="Map" group="social" label="Map"

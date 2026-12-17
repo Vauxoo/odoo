@@ -38,9 +38,11 @@ class PaymentProvider(models.Model):
     paypal_payments_receivable = fields.Boolean(copy=False)
     paypal_email_confirmed = fields.Boolean(copy=False)
 
+    paypal_is_3ds_required = fields.Boolean(string="Enforce 3DS", copy=False)
+
     paypal_access_token = fields.Char(
         string="PayPal Access Token",
-        help="The short-lived token used to access Paypal APIs",
+        help="The short-lived token used to access PayPal APIs",
         copy=False,
         groups="base.group_system",
     )
@@ -144,6 +146,7 @@ class PaymentProvider(models.Model):
             "paypal_email_confirmed": False,
             "paypal_access_token": None,
             "paypal_access_token_expiry": None,
+            "paypal_is_3ds_required": False,
         }
 
     def action_paypal_update_onboarding_status(self):
@@ -216,6 +219,25 @@ class PaymentProvider(models.Model):
 
         return response_content
 
+    def _is_apple_pay_enabled(self):
+        """Override of `payment` to enable Apple Pay through its payment method."""
+        if self.code != "paypal":
+            return super()._is_apple_pay_enabled()
+        return bool(
+            self.paypal_client_id
+            and self.paypal_account_id
+            and any(pm.active and pm.code == "apple_pay" for pm in self.payment_method_ids)
+        )
+
+    def _get_apple_pay_domain_association_file_path(self):
+        """Override of `payment` to return PayPal's Apple Pay domain association file path."""
+        if self.code != "paypal":
+            return super()._get_apple_pay_domain_association_file_path()
+        live_mode = "live" if self.is_live else "sandbox"
+        return (
+            f"payment_paypal/static/files/{live_mode}-apple-developer-merchantid-domain-association"
+        )
+
     def _paypal_get_inline_form_values(self, currency=None, partner_id=None, payment_method=None):
         """Return a serialized JSON of the required values to render the inline form.
 
@@ -234,8 +256,10 @@ class PaymentProvider(models.Model):
         inline_form_values = {
             "provider_id": self.id,
             "client_id": self.paypal_client_id,
+            "merchant_id": self.paypal_account_id,
             "currency_code": currency and currency.name,
             "country_code": partner and partner.country_code,
+            "merchant_name": self.company_id.name,
         }
         return json.dumps(inline_form_values)
 

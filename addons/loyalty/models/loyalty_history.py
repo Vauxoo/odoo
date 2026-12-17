@@ -55,7 +55,8 @@ class LoyaltyHistory(models.Model):
     expiration_date = fields.Date(readonly=True, index=True)
 
     order_model = fields.Char(readonly=True)
-    order_id = fields.Many2oneReference(model_field="order_model", readonly=True)
+    order_id = fields.Many2oneReference(model_field="order_model", readonly=True, ondelete=lambda self, model: self._order_id_ondelete(model))
+    # TODO replace order_id with sale_order_id and pos_order_id
 
     _issued_or_used = models.Constraint(
         "CHECK (issued = 0 OR used = 0)",
@@ -65,6 +66,10 @@ class LoyaltyHistory(models.Model):
         "CHECK (issued >= 0 AND used >= 0)",
         "A history line cannot award or consume a negative amount of points.",
     )
+
+    def _order_id_ondelete(self, model):
+        # to be overwritten in sub-modules
+        return 'ignore'
 
     # === CRUD METHODS === #
 
@@ -102,14 +107,14 @@ class LoyaltyHistory(models.Model):
             self._settle_outstanding_debt(awarded_cards)
         return result
 
-    def unlink(self):
-        affected_cards = self.card_id
-        result = super().unlink()
+    @api.ondelete(at_uninstall=False)
+    def _unlink_settle_outstanding_debt(self):
         # Consumptions that drew from a deleted award are now debts, try to draw those points from
         # the awards that are left.
-        if affected_cards:
-            self._settle_outstanding_debt(affected_cards)
-        return result
+        if affected_cards := self.card_id:
+            # the cards themselves may be deleted along with their history
+            return lambda: self._settle_outstanding_debt(affected_cards.exists())
+        return None
 
     # === BUSINESS METHODS === #
 

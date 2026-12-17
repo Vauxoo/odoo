@@ -1,23 +1,24 @@
 import { Component, proxy, signal, t, useProps } from "@odoo/owl";
 import { Dropdown } from "@web/core/dropdown/dropdown";
-import { DropdownItem } from "@web/core/dropdown/dropdown_item";
+import { PreviewableDropdownItem } from "@html_editor/main/toolbar/previewable_dropdown_item";
 import { toolbarButtonProps } from "@html_editor/main/toolbar/toolbar";
 import {
     useDropdownAutoVisibility,
     useToolbarDropdownFocus,
+    useToolbarDropdownPreview,
 } from "@html_editor/toolbar_dropdown_hook";
 import { useDropdownState } from "@web/core/dropdown/dropdown_hooks";
 
 export class ImageToolbarDropdown extends Component {
-    static components = { Dropdown, DropdownItem };
+    static components = { Dropdown, PreviewableDropdownItem };
     props = useProps({
         ...toolbarButtonProps,
         name: t.string(),
         icon: t.string().optional(),
         focusEditable: t.function(),
-        onSelected: t.function(),
+        previewableOperation: t.object(),
         items: t.array(),
-        getDisplay: t.function().optional(),
+        getDisplay: t.function(),
     });
     static template = "html_editor.ImageToolbarDropdown";
 
@@ -25,17 +26,20 @@ export class ImageToolbarDropdown extends Component {
 
     setup() {
         this.items = this.props.items;
-        if (this.props.getDisplay) {
-            this.state = proxy(this.props.getDisplay());
-        }
+        this.state = proxy(this.props.getDisplay());
         this.menuRef = signal.ref();
         this.dropdown = useDropdownState();
         useToolbarDropdownFocus(this.dropdown, this.imageToolbarBtn);
         useDropdownAutoVisibility(this.env.overlayState, this.menuRef);
+        this.preview = useToolbarDropdownPreview({
+            dropdown: this.dropdown,
+            menuRef: this.menuRef,
+            previewableOperation: this.props.previewableOperation,
+        });
     }
 
     onSelected(item) {
-        this.props.onSelected(item);
+        this.preview.commit(item);
         this.props.focusEditable();
     }
 }

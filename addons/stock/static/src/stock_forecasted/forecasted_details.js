@@ -1,7 +1,7 @@
 import { formatFloat } from "@web/views/fields/formatters";
-import { useService } from "@web/core/utils/hooks";
-import { Component, t, useProps } from "@odoo/owl";
+import { Component, t, useProps, usePlugin } from "@odoo/owl";
 import { _t } from "@web/core/l10n/translation";
+import { ORM } from "@web/core/orm_plugin";
 
 export class ForecastedDetails extends Component {
     static template = "stock.ForecastedDetails";
@@ -13,7 +13,7 @@ export class ForecastedDetails extends Component {
     });
 
     setup() {
-        this.orm = useService("orm");
+        this.orm = usePlugin(ORM);
         this._groupLines();
         this._prepareLines();
         this._prepareData();
@@ -49,10 +49,6 @@ export class ForecastedDetails extends Component {
 
     _onHandCondition(line){
         return !line.document_in && !line.in_transit && line.replenishment_filled && line.document_out;
-    }
-
-    _reconciledCondition(line){
-        return line.document_in && !line.in_transit && line.replenishment_filled && line.document_out;
     }
 
     _freeStockCondition(line){
@@ -259,7 +255,7 @@ export class ForecastedDetails extends Component {
     }
 
     get freeStockLabel() {
-        return _t('Free Stock');
+        return _t('Available Inventory');
     }
 
     get lines() {

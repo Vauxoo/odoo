@@ -1,4 +1,5 @@
 import { Interaction } from "@web/public/interaction";
+import { registry } from "@web/core/registry";
 
 import { getScrollingElement, isScrollableY } from "@web/core/utils/scrolling";
 import { isVisible } from "@web/core/utils/ui";
@@ -10,7 +11,7 @@ export class BaseAnimation extends Interaction {
         _windowUnlessDropdown: () => this.windowUnlessDropdown,
     };
     dynamicContent = {
-        _window: { "t-on-resize": this.scrollWebsiteAnimate },
+        _window: { "t-on-resize.passive": this.scrollWebsiteAnimate },
         _windowUnlessDropdown: {
             "t-on-shown.bs.modal": this.scrollWebsiteAnimate,
             "t-on-slid.bs.carousel": this.scrollWebsiteAnimate,
@@ -21,7 +22,7 @@ export class BaseAnimation extends Interaction {
             // Setting capture to true allows to take advantage of event
             // bubbling for events that otherwise don’t support it. (e.g. useful
             // when scrolling a modal)
-            "t-on-scroll.capture": this.throttled(this.scrollWebsiteAnimate),
+            "t-on-scroll.capture.passive": this.throttled(this.scrollWebsiteAnimate),
         },
     };
 
@@ -110,3 +111,8 @@ export class BaseAnimation extends Interaction {
         return { visible, elTop, elHeight, windowsHeight };
     }
 }
+
+registry.category("public.interactions.edit").add("website.base_animation", {
+    Interaction: BaseAnimation,
+    isAbstract: true,
+});

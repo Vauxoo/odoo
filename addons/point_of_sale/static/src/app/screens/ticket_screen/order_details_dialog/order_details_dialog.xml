@@ -62,7 +62,7 @@
                             </div>
                             <button t-if="this.pos.canEditPayment(order)" t-on-click="this.props.editPayment" class="btn btn-secondary d-flex align-items-center justify-content-center position-absolute top-0 end-0 bg-100">
                                 <i class="oi oi-filled me-1" data-icon="edit" aria-hidden="true"/>
-                                <span t-if="!this.ui.isSmall">Edit Payment</span>
+                                <span t-if="!this.ui.isSmall()">Edit Payment</span>
                             </button>
                         </div>
                     </div>
@@ -72,7 +72,10 @@
                         <div class="col-4 text-muted small text-center">Amount</div>
                         <t t-foreach="order.payment_ids" t-as="payment" t-key="payment.id">
                             <div class="col-4 fw-medium text-center" t-out="this.formatDateTime(payment.payment_date) or ''"/>
-                            <div class="col-4 fw-medium text-center" t-out="payment.payment_method_id?.name or ''"/>
+                            <div class="col-4 fw-medium text-center">
+                                <t t-out="payment.payment_method_id?.name or ''"/>
+                                <span t-if="payment.is_forced" class="badge text-bg-warning ms-1">Forced</span>
+                            </div>
                             <div class="col-4 fw-medium text-center" t-out="payment.amount ? this.formatCurrency(payment.amount) : ''"/>
                         </t>
                     </div>

@@ -374,7 +374,7 @@ class AccountReport(models.Model):
             old_report.column_ids.copy({'report_id': new_report.id})
         return new_reports
 
-    @api.depends_context('company_id')
+    @api.depends_context('company')
     @api.depends('active_selection', 'active_fallback')
     def _compute_active(self):
         for record in self:
@@ -650,16 +650,6 @@ class AccountReportLine(models.Model):
         if vals_list:
             self.env['account.report.expression'].create(vals_list)
 
-    @api.ondelete(at_uninstall=False)
-    def _unlink_child_expressions(self):
-        """
-        We explicitly unlink child expressions.
-        This is necessary even if there is an ondelete='cascade' on it, because
-        the @api.ondelete method _unlink_archive_used_tags is not automatically
-        called if the parent model is deleted.
-        """
-        self.expression_ids.unlink()
-
 
 class AccountReportExpression(models.Model):
     _name = 'account.report.expression'
@@ -730,8 +720,10 @@ class AccountReportExpression(models.Model):
         for expression in self:
             if expression.carryover_target and not expression.label.startswith('_carryover_'):
                 raise UserError(_("You cannot use the field carryover_target in an expression that does not have the label starting with _carryover_"))
-            elif expression.carryover_target and not expression.carryover_target.split('.')[1].startswith('_applied_carryover_'):
-                raise UserError(_("When targeting an expression for carryover, the label of that expression must start with _applied_carryover_"))
+            elif expression.carryover_target:
+                target_parts = expression.carryover_target.split('.')
+                if len(target_parts) != 2 or not all(target_parts) or not target_parts[1].startswith('_applied_carryover_'):
+                    raise UserError(_("When targeting an expression for carryover, the label of that expression must start with _applied_carryover_"))
 
     @api.constrains('formula')
     def _check_formula(self):

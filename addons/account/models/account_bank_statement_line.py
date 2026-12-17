@@ -5,12 +5,13 @@ from odoo.fields import Command, Domain
 from xmlrpc.client import MAXINT
 
 from odoo.tools import SQL
+from odoo.tools.bank_account_number import normalize_account_number
 
 
 class AccountBankStatementLine(models.Model):
     _name = 'account.bank.statement.line'
     _inherits = {'account.move': 'move_id'}
-    _description = "Bank Statement Line"
+    _description = "Bank Transaction"
     _order = "internal_index desc"
     _check_company_auto = True
 
@@ -59,11 +60,17 @@ class AccountBankStatementLine(models.Model):
     partner_id = fields.Many2one(
         comodel_name='res.partner',
         string='Partner', ondelete='restrict',
-        domain="['|', ('parent_id','=', False), ('is_company','=',True)]",
         check_company=True)
 
     # Technical field used to store the bank account number before its creation, upon the line's processing
-    account_number = fields.Char(string='Bank Account Number')
+    account_number = fields.Char(string='Bank Account Number', search='_search_account_number')
+    sanitized_account_number = fields.Char(
+        string='Sanitized Bank Account Number',
+        compute='_compute_sanitized_account_number',
+        compute_sql='_compute_sql_sanitized_account_number',
+        compute_sudo=False,
+        readonly=True,
+    )
 
     # This field is used to record the third party name when importing bank statement in electronic format,
     # when the partner doesn't exist yet in the database (or cannot be found).
@@ -311,6 +318,21 @@ class AccountBankStatementLine(models.Model):
                 # The journal entry seems reconciled.
                 st_line.is_reconciled = True
 
+    @api.depends('account_number')
+    def _compute_sanitized_account_number(self):
+        for st_line in self:
+            st_line.sanitized_account_number = normalize_account_number(st_line.account_number)
+
+    def _compute_sql_sanitized_account_number(self, table):
+        return SQL(r"regexp_replace(upper(%s), '[\W_]+', '', 'g')", table.account_number)
+
+    def _search_account_number(self, operator, value):
+        if operator in ('in', 'not in'):
+            value = [normalize_account_number(account_number) for account_number in value]
+        else:
+            value = normalize_account_number(value)
+        return [('sanitized_account_number', operator, value)]
+
     # -------------------------------------------------------------------------
     # CONSTRAINT METHODS
     # -------------------------------------------------------------------------
@@ -473,7 +495,7 @@ class AccountBankStatementLine(models.Model):
             ('tax_cash_basis_rec_id', 'in', partials.ids),
             *self.env['account.move']._check_company_domain(self.line_ids.company_id)
         ])
-        caba_moves.line_ids._check_tax_lock_date()
+        caba_moves.line_ids._check_tax_lock_dates(date=True, taxable_date=True)
 
         # Here we clear the linked reco model on the reconciled lines to remove them from the smart button
         # in the reco model view, since new 'matching_rules' can match directly aml.
@@ -493,6 +515,8 @@ class AccountBankStatementLine(models.Model):
 
     @api.ondelete(at_uninstall=False)
     def _check_allow_unlink(self):
+        if self.env.context.get('force_delete'):
+            return
         if self.statement_id.filtered(lambda stmt: stmt.is_statement_posted and stmt.is_valid and stmt.is_complete):
             raise UserError(_("You can not delete a transaction from a valid statement.\n"
                               "If you want to delete it, please remove the statement first."))
@@ -670,7 +694,7 @@ class AccountBankStatementLine(models.Model):
 
         if not counterpart_account_id:
             raise UserError(_(
-                "You can't create a new statement line without a suspense account set on the %s journal.",
+                "You can't create a new bank transaction without a suspense account set on the %s journal.",
                 self.journal_id.display_name,
             ))
 
@@ -722,17 +746,10 @@ class AccountBankStatementLine(models.Model):
         - The lines being not in one of the two previous categories.
         :return: (liquidity_lines, suspense_lines, other_lines)
         """
-        liquidity_lines = self.env['account.move.line']
-        suspense_lines = self.env['account.move.line']
-        other_lines = self.env['account.move.line']
-
-        for line in self.move_id.line_ids:
-            if line.account_id == self.journal_id.default_account_id:
-                liquidity_lines += line
-            elif line.account_id == self.journal_id.suspense_account_id:
-                suspense_lines += line
-            else:
-                other_lines += line
+        liquidity_lines, suspense_lines, other_lines = self.move_id.line_ids.partitioned(
+            lambda line: line.account_id == self.journal_id.default_account_id,
+            lambda line: line.account_id == self.journal_id.suspense_account_id,
+        )
         if not liquidity_lines:
             liquidity_lines = self.move_id.line_ids.filtered(lambda l: l.account_id.account_type in ('asset_cash', 'liability_credit_card'))
             other_lines -= liquidity_lines
@@ -762,7 +779,7 @@ class AccountBankStatementLine(models.Model):
 
                 if len(liquidity_lines) != 1:
                     raise UserError(_(
-                        "The journal entry %s reached an invalid state regarding its related statement line.\n"
+                        "The journal entry %s reached an invalid state regarding its related bank transaction.\n"
                         "To be consistent, the journal entry must always have exactly one journal item involving the "
                         "bank/cash account.",
                         st_line.move_id.display_name))
@@ -785,7 +802,7 @@ class AccountBankStatementLine(models.Model):
 
                 if len(suspense_lines) > 1:
                     raise UserError(_(
-                        "%(move)s reached an invalid state regarding its related statement line.\n"
+                        "%(move)s reached an invalid state regarding its related bank transaction.\n"
                         "To be consistent, the journal entry must always have exactly one suspense line.",
                         move=st_line.move_id.display_name,
                     ))

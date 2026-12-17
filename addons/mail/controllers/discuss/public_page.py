@@ -131,12 +131,19 @@ class PublicPageController(http.Controller):
         return self._response_discuss_public_template(store, channel)
 
     def _response_discuss_public_template(self, store: Store, channel=None):
+        color_scheme = self._get_discuss_public_color_scheme()
         store.add_global_values(
             companyName=request.env.company.name,
             inPublicPage=True,
+            publicColorScheme=color_scheme,
         )
         if channel:
             store.add(channel, "_store_channel_fields")
+            # sudo: res.users - can access the avatar card of the creator of an accessible channel
+            store.add(
+                channel,
+                lambda res: res.one("create_uid", "_store_avatar_card_fields", sudo=True),
+            )
             store.add_model_values(
                 "DiscussApp",
                 lambda res: res.one("thread", [], as_thread=True, value=channel),
@@ -144,7 +151,13 @@ class PublicPageController(http.Controller):
         return request.render(
             "mail.discuss_public_channel_template",
             {
+                "color_scheme": color_scheme,
                 "session_info": request.env["ir.http"].session_info(),
                 "store_data": store.as_dict(),
             },
         )
+
+    def _get_discuss_public_color_scheme(self):
+        """Return the color scheme of the public page, "light" or "dark". Community only
+        has the light theme."""
+        return "light"

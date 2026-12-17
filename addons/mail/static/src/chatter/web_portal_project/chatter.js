@@ -1,9 +1,10 @@
-import { useSubEnv } from "@web/owl2/utils";
 import { Composer } from "@mail/core/common/composer";
 import { Thread } from "@mail/core/common/thread";
-import { propComputed, useMessageScrolling } from "@mail/utils/common/hooks";
+import { MessageHighlightPlugin } from "@mail/core/common/message_highlight_plugin";
+import { propComputed, usePropsPlus } from "@mail/utils/common/hooks";
+import { useAncestors } from "@mail/core/common/ancestor_plugin";
 
-import { Component, onMounted, proxy, signal, t, useOnChange } from "@odoo/owl";
+import { Component, onMounted, providePlugins, proxy, signal, t, useOnChange } from "@odoo/owl";
 
 import { _t } from "@web/core/l10n/translation";
 import { router } from "@web/core/browser/router";
@@ -16,13 +17,12 @@ export class Chatter extends Component {
 
     setup() {
         this.store = useService("mail.store");
-        this.composer = propComputed("composer", t.boolean().optional(true));
-        this.threadId = propComputed(
-            "threadId",
-            t.or([t.number(), t.literal(false)]).optional(false)
-        );
-        this.threadModel = propComputed("threadModel", t.string());
-        this.twoColumns = propComputed("twoColumns", t.boolean().optional(false));
+        this.props = usePropsPlus({
+            composer: propComputed(t.boolean().optional(true)),
+            threadId: propComputed(t.or([t.number(), t.literal(false)]).optional(false)),
+            threadModel: propComputed(t.string()),
+            twoColumns: propComputed(t.boolean().optional(false)),
+        });
         this.thread = signal(null, {
             type: t.instanceOf(this.store["mail.thread"]),
         });
@@ -34,29 +34,27 @@ export class Chatter extends Component {
              */
             thread: undefined,
         });
-        this.messageHighlight = useMessageScrolling({
-            thread: () => this.state.thread,
-            messageFetchRouteParams: () => this.messageFetchRouteParams,
-        });
+        this.ancestors = useAncestors({ inChatter: this.chatterAncestor });
+        providePlugins([MessageHighlightPlugin], { thread: () => this.state.thread });
         this.highlightMessage = router.current.highlight_message_id;
         this.rootRef = signal.ref(HTMLDivElement);
         this.topRef = signal.ref(HTMLDivElement);
         this.onScrollDebounced = useThrottleForAnimation(this.onScroll.bind(this));
-        useSubEnv(this.subEnv);
 
         onMounted(this._onMounted);
 
         useOnChange(
-            () => [this.threadId(), this.threadModel()],
+            () => [this.props.threadId(), this.props.threadModel()],
             (threadId, threadModel) => this.changeThread(threadModel, threadId),
             { initialRun: false }
         );
         useOnChange(
             () => [this.state.thread],
             (thread) => {
-                if (!this.env.chatter || this.env.chatter?.fetchThreadData) {
-                    if (this.env.chatter) {
-                        this.env.chatter.fetchThreadData = false;
+                const formController = this.ancestors.inFormController;
+                if (!formController || formController.fetchThreadData) {
+                    if (formController) {
+                        formController.fetchThreadData = false;
                     }
                     this.load(thread, this.initialRequestList);
                 }
@@ -80,18 +78,6 @@ export class Chatter extends Component {
         return ["messages"];
     }
 
-    get extraMessageFetchRouteParams() {
-        return {};
-    }
-
-    get messageFetchRouteParams() {
-        return this.env.messageFetchRouteParams;
-    }
-
-    get onCloseFullComposerRequestList() {
-        return this.state.thread.fullComposerCloseRequestList;
-    }
-
     get initialRequestList() {
         return [...this.requestList, "messages"];
     }
@@ -100,12 +86,9 @@ export class Chatter extends Component {
         return [];
     }
 
-    get subEnv() {
-        return {
-            inChatter: this.state,
-            messageFetchRouteParams: this.extraMessageFetchRouteParams,
-            messageHighlight: this.messageHighlight,
-        };
+    /** Exposed to the descendants as `ancestors.inChatter`, @see useAncestors */
+    get chatterAncestor() {
+        return this.state;
     }
 
     changeThread(threadModel, threadId) {
@@ -148,20 +131,17 @@ export class Chatter extends Component {
         if (!thread?.id || !this.state.thread?.eq(thread)) {
             return;
         }
-        await thread.fetchThreadData(requestList, {
-            messageFetchRouteParams: this.messageFetchRouteParams,
-        });
-    }
-
-    onCloseFullComposerCallback() {
-        this.load(this.state.thread, this.onCloseFullComposerRequestList);
+        if (requestList.includes("messages")) {
+            thread.fetchNewMessages();
+        }
     }
 
     _onMounted() {
-        this.changeThread(this.threadModel(), this.threadId());
-        if (!this.env.chatter || this.env.chatter?.fetchThreadData) {
-            if (this.env.chatter) {
-                this.env.chatter.fetchThreadData = false;
+        this.changeThread(this.props.threadModel(), this.props.threadId());
+        const formController = this.ancestors.inFormController;
+        if (!formController || formController.fetchThreadData) {
+            if (formController) {
+                formController.fetchThreadData = false;
             }
             this.load(this.state.thread, this.initialRequestList);
         }

@@ -1,26 +1,34 @@
-import { useLayoutEffect, useSubEnv } from "@web/owl2/utils";
-import { useChildRefs, useScrollState } from "@mail/utils/common/hooks";
-import { Component, Portal, signal, t, useEffect, useProps } from "@odoo/owl";
+import { useAncestors } from "@mail/core/common/ancestor_plugin";
+import { propStatic, useChildRefs, usePropsPlus, useScrollState } from "@mail/utils/common/hooks";
+import {
+    Component,
+    onMounted,
+    onPatched,
+    onWillUnmount,
+    Portal,
+    signal,
+    t,
+    useEffect,
+    useOnChange,
+    useProps,
+} from "@odoo/owl";
 
 export class Tabs extends Component {
     static template = "mail.Tabs";
 
     setup() {
-        this.props = useProps({
+        this.props = usePropsPlus({
             direction: t.selection(["h", "v"]).optional("v"),
             initialTabId: t.or([t.string(), t.number()]).optional(),
+            /** Root element, either owned by the parent (`ref` prop) or local. */
+            ref: propStatic(t.signal(t.ref()).optional(() => signal.ref())),
         });
-        /** Root element, either owned by the parent (`ref` prop) or local. */
-        this.rootRef = useProps.static(
-            "ref",
-            t.signal(t.ref()).optional(() => signal.ref())
-        );
         this.activeHeaderId = signal(this.props.initialTabId);
         this.headerRefs = useChildRefs();
         this.navRef = signal();
         this.scrollState = useScrollState(this.navRef);
-        useSubEnv({
-            tabsContext: {
+        useAncestors({
+            inTabs: {
                 navRef: this.navRef,
                 headerRefs: this.headerRefs,
                 isActive: (id) => this.activeHeaderId() === id,
@@ -59,34 +67,47 @@ export class Tab extends Component {
 
     setup() {
         super.setup(...arguments);
+        this.ancestors = useAncestors();
         this.props = useProps({
             id: t.or([t.string(), t.number()]),
             title: t.string().optional(),
             onBecameVisible: t.function([]).optional(),
         });
         this.rootRef = signal();
-        useLayoutEffect(
-            (headerRefs, id) => {
-                headerRefs.set(id, this.rootRef);
-                return () => headerRefs.delete(id);
-            },
-            () => [this.env.tabsContext.headerRefs, this.props.id]
-        );
-        useLayoutEffect(
+        // tied to mount/unmount rather than setup/destroy, see `UseForwardRefsToParent`
+        let registeredId;
+        const unregisterHeader = () => {
+            if (registeredId !== undefined) {
+                this.ancestors.inTabs.headerRefs.delete(registeredId);
+                registeredId = undefined;
+            }
+        };
+        const registerHeader = () => {
+            if (registeredId === this.props.id) {
+                return;
+            }
+            unregisterHeader();
+            registeredId = this.props.id;
+            this.ancestors.inTabs.headerRefs.set(registeredId, this.rootRef);
+        };
+        onMounted(registerHeader);
+        onPatched(registerHeader);
+        onWillUnmount(unregisterHeader);
+        useOnChange(
+            () => [this.isActive],
             (active) => {
                 if (active) {
                     this.props.onBecameVisible?.();
                 }
-            },
-            () => [this.isActive]
+            }
         );
     }
 
     onClick() {
-        this.env.tabsContext.setActiveTab(this.props.id);
+        this.ancestors.inTabs.setActiveTab(this.props.id);
     }
 
     get isActive() {
-        return this.env.tabsContext.isActive(this.props.id);
+        return this.ancestors.inTabs.isActive(this.props.id);
     }
 }

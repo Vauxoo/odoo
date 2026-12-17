@@ -17,7 +17,11 @@
     opacity: $btn-disabled-opacity;
 
     .o_btn_loading_spinner {
-        @include o-position-absolute(-1px, -1px, -1px, -1px);
+        position: absolute;
+        top: -1px;
+        left: -1px;
+        bottom: -1px;
+        right: -1px;
         z-index: 1;
         display: grid;
         place-content: center;
@@ -31,7 +35,7 @@
     overflow: auto;
     background-clip: border-box;
 
-    &:not(.o-hb-select-dropdown) {
+    &:not(.o_hb_select_dropdown) {
         scrollbar-width: thin;
     }
 }
@@ -48,7 +52,9 @@
 .o_catch_attention {
     position: relative;
     z-index: 1;
-    animation: catchAttention 200ms ease 0s infinite normal;
+    @media (prefers-reduced-motion: no-preference) {
+        animation: catchAttention 200ms ease 0s infinite normal;
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -181,24 +187,14 @@ span.o_force_ltr {
     }
  }
 
-.o_button_area {
-    @include o-position-absolute(0, 0, 0, 0);
-}
-
-// Remove default user-agent styles on buttons
-.o_btn_reset {
-    appearance: none;
-    margin: unset;
-    padding: unset;
-    background: unset;
-    border: unset;
-    font-family: inherit;
-    font-size: 100%;
-}
-
 // Chess-like background
 .o_preview_alpha_background {
     @extend %o-preview-alpha-background;
+}
+
+// Number inputs without arrows
+.o_input_number_no_arrows {
+    @include o-input-number-no-arrows();
 }
 
 // touch display property +²

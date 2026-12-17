@@ -7,11 +7,15 @@ import {
     mountWithCleanup,
     patchWithCleanup,
     onRpc,
+    serverState,
 } from "@web/../tests/web_test_helpers";
 import { animationFrame, tick, waitFor, waitUntil } from "@odoo/hoot-dom";
 import { mountPosApp } from "@point_of_sale/../tests/unit/ui_utils";
 import { expect } from "@odoo/hoot";
 import { MainComponentsContainer } from "@web/core/main_components_container";
+import { ResCurrency } from "./data/res_currency.data";
+import { unmockedOrm } from "@web/../tests/_framework/module_set.hoot";
+import { PaymentInterface } from "@point_of_sale/app/utils/payment/payment_interface";
 
 const { DateTime } = luxon;
 
@@ -25,6 +29,7 @@ export const setupPosEnv = async () => {
         db: `pos-${uuidv4()}`, // Avoid indexedDB conflicts
         isEnterprise: true,
     };
+    serverState.currencies = ResCurrency._records;
 
     assignDialogTestEnv();
     await makeTestApp();
@@ -159,6 +164,9 @@ export const normalizeFunctionsInObject = (obj) =>
 
 export async function setupAndMountPosApp(config = {}, opts = { openRegister: true }) {
     const store = await setupPosEnv();
+    if (config.use_pricelist === false) {
+        config.pricelist_id = false;
+    }
     Object.assign(store.config, {
         preparation_printer_ids: [],
         receipt_printer_ids: [],
@@ -205,7 +213,7 @@ export function createCombo(store, config) {
         name,
         combo_item_ids: comboItems,
         base_price: basePrice,
-        qty_free: qtyFree,
+        included_qty: qtyFree,
         qty_max: qtyMax,
         is_upsell: isUpsell,
         sequence,
@@ -457,9 +465,9 @@ export function expectConfiguredChairLine(line) {
     expect(line.getFullProductName()).toBe(
         "Configurable Chair (Blue, Wood, Fabrics: Other: Azerty, Cushion, Headrest)"
     );
-    expect(line.selectedAttributes[line.attribute_value_ids[0].attribute_id.id].selected.name).toBe(
-        "Blue"
-    );
+    expect(
+        line.selectedAttributes[line.attribute_value_ids[0].attribute_line_id.id].selected.name
+    ).toBe("Blue");
     expect(line.custom_attribute_value_ids[0].custom_product_template_attribute_value_id.name).toBe(
         "Other"
     );
@@ -563,6 +571,22 @@ export function createFiscalPosition(store, config = {}) {
     return store.models["account.fiscal.position"].create(opts);
 }
 
+export async function loadQwebTemplates(xmlIds) {
+    const views = await unmockedOrm(
+        "ir.ui.view",
+        "search_read",
+        [[["key", "in", xmlIds]], ["key"]],
+        {}
+    );
+    const idByKey = Object.fromEntries(views.map(({ id, key }) => [key, id]));
+    return Promise.all(
+        xmlIds.map(async (key) => ({
+            key,
+            _template: await unmockedOrm("ir.ui.view", "get_combined_arch", [[idByKey[key]]], {}),
+        }))
+    );
+}
+
 export function enableCashRounding(store, method = "UP", onlyCash = true) {
     const rounding = store.models["account.cash.rounding"].create({
         name: `Rounding ${method.toLowerCase()}`,
@@ -573,4 +597,57 @@ export function enableCashRounding(store, method = "UP", onlyCash = true) {
     store.config.cash_rounding = true;
     store.config.only_round_cash_method = onlyCash;
     return rounding;
+}
+
+/**
+ * Adds payment terminals sharing the same provider to the config, so that a
+ * default payment method can be selected for them.
+ */
+export function addTestTerminals(store, count = 2) {
+    const terminals = [];
+    for (let i = 1; i <= count; i++) {
+        const terminal = store.models["pos.payment.method"].create({
+            id: 1100 + i,
+            name: `Test Terminal ${i}`,
+            payment_provider: "test_terminal",
+            payment_method_type: "terminal",
+            type: "bank",
+            sequence: 10 + i,
+        });
+        terminal._payment_provider_name = "Test Provider";
+        terminal.payment_interface = new PaymentInterface(store, terminal);
+        terminals.push(terminal);
+    }
+    store.config.payment_method_ids = [...store.config.payment_method_ids, ...terminals];
+    store.paymentMethods.initDefaults();
+    return terminals;
+}
+
+/**
+ * Multi-currency setup for a POS in USD: XTA is worth 15 USD (1 Ⓐ = 15 $) and XTB
+ * is worth 15 times less than USD (1 $ = 15 Ⓑ).
+ */
+export function setupMultiCurrency(store) {
+    const usd = store.config.currency_id;
+    const createCurrency = (id, name, symbol, rate) =>
+        store.models["res.currency"].create({
+            id,
+            name,
+            symbol,
+            position: "before",
+            rounding: 0.01,
+            rate,
+            decimal_places: 2,
+        });
+    const xta = createCurrency(1000, "XTA", "Ⓐ", 1 / 15);
+    const xtb = createCurrency(1001, "XTB", "Ⓑ", 15);
+    return { usd, xta, xtb };
+}
+
+export async function createOrderWithPrice(store, price) {
+    const { template } = createTestProduct(store, { price, taxes_id: [] });
+    const order = store.addNewOrder();
+    order.pricelist_id = false;
+    await store.addLineToOrder({ product_tmpl_id: template, qty: 1 }, order);
+    return order;
 }

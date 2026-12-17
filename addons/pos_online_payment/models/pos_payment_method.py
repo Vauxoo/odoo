@@ -7,7 +7,7 @@ from odoo.exceptions import ValidationError
 class PosPaymentMethod(models.Model):
     _inherit = "pos.payment.method"
 
-    online_payment_provider_ids = fields.Many2many('payment.provider', string="Allowed Providers", domain="[('is_published', '=', True)]")
+    online_payment_provider_ids = fields.Many2many('payment.provider', string="Allowed Providers", ui_domain="[('is_published', '=', True)]")
     has_an_online_payment_provider = fields.Boolean(compute='_compute_has_an_online_payment_provider', readonly=True)
     type = fields.Selection(
         selection_add=[('online', 'Online')],
@@ -71,8 +71,7 @@ class PosPaymentMethod(models.Model):
             self._force_online_payment_values(vals)
             return super().write(vals)
 
-        opm = self.filtered(lambda p: p.type == 'online')
-        not_opm = self - opm
+        opm, not_opm = self.partitioned(lambda p: p.type == 'online')
 
         res = True
         if opm:

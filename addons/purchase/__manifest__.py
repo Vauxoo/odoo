@@ -18,6 +18,7 @@
         'report/purchase_reports.xml',
         'views/product_views.xml',
         'views/purchase_views.xml',
+        'views/purchase_order_tag_views.xml',
         'views/purchase_bill_line_match_views.xml',
         'views/res_config_settings_views.xml',
         'views/res_partner_views.xml',
@@ -47,7 +48,6 @@
             'purchase/static/src/js/tours/purchase.js',
             'purchase/static/src/js/tours/purchase_steps.js',
             'purchase/static/src/**/*.xml',
-            'purchase/static/src/**/*.scss',
             'purchase/static/src/**/*.css',
         ],
         'web.assets_frontend': [

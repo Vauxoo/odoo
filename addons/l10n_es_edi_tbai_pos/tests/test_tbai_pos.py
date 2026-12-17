@@ -25,6 +25,8 @@ class TestPosEdi(TestEsEdiTbaiCommonGipuzkoa, CommonPosEsEdiTest):
             'odoo.addons.l10n_es_edi_tbai.models.l10n_es_edi_tbai_document.requests.Session.request',
             return_value=None if with_error else self.mock_response_post_invoice_success,
             side_effect=self.mock_request_error if with_error else None,
+        ), patch(
+            'odoo.addons.account_peppol.models.res_partner.ResPartner._peppol_lookup_participant_formats_accepted', return_value=None,
         ):
             pos_make_payment.with_context(context_make_payment).check()
 
@@ -163,8 +165,10 @@ class TestPosEdi(TestEsEdiTbaiCommonGipuzkoa, CommonPosEsEdiTest):
         self.pay_pos_order(order)
         refund_action = order.refund()
         pos_refund = self.env['pos.order'].browse(refund_action['res_id'])
+        self.assertTrue(pos_refund.to_invoice)
 
         # An error is raised if the refund is not invoiced
+        pos_refund.to_invoice = False
         with self.assertRaises(UserError):
             self.pay_pos_order(pos_refund)
 

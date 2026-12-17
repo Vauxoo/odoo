@@ -372,18 +372,23 @@ class LoyaltyReward(models.Model):
                 self.discount_line_product_id.action_archive()
         return res
 
-    def update_field_translations(self, field_name, translations, source_lang=''):
-        res = super().update_field_translations(field_name, translations, source_lang=source_lang)
-        if field_name == 'description' and self.discount_line_product_id:
-            self.discount_line_product_id.update_field_translations('name', translations, source_lang=source_lang)
+    def _update_field_translations(self, field_name, translations, digest=None, source_lang=""):
+        res = super()._update_field_translations(
+            field_name, translations, digest=digest, source_lang=source_lang
+        )
+        if field_name == "description" and self.discount_line_product_id:
+            self.discount_line_product_id._update_field_translations(
+                "name", translations, digest=digest, source_lang=source_lang
+            )
         return res
 
-    def unlink(self):
-        programs = self.program_id
-        res = super().unlink()
+    @api.ondelete(at_uninstall=False)
+    def _unlink_check_rewards(self):
         # Not guaranteed to trigger the constraint
-        programs._constrains_reward_ids()
-        return res
+        if programs := self.program_id:
+            # programs may be deleted as well (cascade)
+            return lambda: programs.exists()._constrains_reward_ids()
+        return None
 
     def _get_discount_product_values(self):
         return [

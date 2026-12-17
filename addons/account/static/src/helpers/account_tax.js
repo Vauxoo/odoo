@@ -624,7 +624,7 @@ export const accountTaxHelpers = {
                 results.manual_total_excluded = extra_tax_data.manual_total_excluded / delta_rate;
             }
 
-            if (manual_tax_amounts) {
+            if (Object.keys(manual_tax_amounts).length > 0) {
                 results.manual_tax_amounts = {};
                 for (const [tax_id_str, amounts] of Object.entries(
                     extra_tax_data.manual_tax_amounts
@@ -640,6 +640,41 @@ export const accountTaxHelpers = {
             }
         }
         return results;
+    },
+
+    /**
+     * [!] Mirror of the same method in account_tax.py.
+     * PLZ KEEP BOTH METHODS CONSISTENT WITH EACH OTHERS.
+     */
+    reverse_quantity_base_line_extra_tax_data(extra_tax_data) {
+        if (!extra_tax_data || !Object.keys(extra_tax_data).length) {
+            return null;
+        }
+        const new_extra_tax_data = { ...extra_tax_data };
+        for (const field of [
+            "quantity",
+            "manual_total_excluded_currency",
+            "manual_total_excluded",
+        ]) {
+            if (new_extra_tax_data[field]) {
+                new_extra_tax_data[field] *= -1;
+            }
+        }
+        if (new_extra_tax_data.manual_tax_amounts) {
+            new_extra_tax_data.manual_tax_amounts = {};
+            for (const [tax_id_str, amounts] of Object.entries(extra_tax_data.manual_tax_amounts)) {
+                new_extra_tax_data.manual_tax_amounts[tax_id_str] = { ...amounts };
+                for (const suffix of ["_currency", ""]) {
+                    for (const prefix of ["base", "tax"]) {
+                        const field = `${prefix}_amount${suffix}`;
+                        if (amounts[field]) {
+                            new_extra_tax_data.manual_tax_amounts[tax_id_str][field] *= -1;
+                        }
+                    }
+                }
+            }
+        }
+        return new_extra_tax_data;
     },
 
     /**
@@ -1070,9 +1105,6 @@ export const accountTaxHelpers = {
                     // Price-excluded rounding.
                     const raw_total_excluded =
                         values[`target_total_excluded${delta_currency_indicator}`];
-                    if (!raw_total_excluded) {
-                        continue;
-                    }
 
                     const rounded_raw_total_excluded = roundPrecision(
                         raw_total_excluded,
@@ -1091,9 +1123,6 @@ export const accountTaxHelpers = {
                     const raw_total_included =
                         values[`target_total_excluded${delta_currency_indicator}`] +
                         values[`target_tax_amount${delta_currency_indicator}`];
-                    if (!raw_total_included) {
-                        continue;
-                    }
                     const rounded_raw_total_included = roundPrecision(
                         raw_total_included,
                         delta_currency.rounding
@@ -1796,9 +1825,6 @@ export const accountTaxHelpers = {
         for (const base_line of base_lines) {
             const tax_details = base_line.tax_details;
             const taxes_data = tax_details.taxes_data;
-            if (!taxes_data.length) {
-                continue;
-            }
 
             base_line.manual_total_excluded_currency =
                 tax_details.total_excluded_currency + tax_details.delta_total_excluded_currency;
@@ -1835,18 +1861,19 @@ export const accountTaxHelpers = {
 
         const factors = this.normalize_target_factors(target_factors).plus_factors;
 
-        const new_taxes_data = [];
+        const new_taxes_data = factors.map((_) => null);
 
         // Distribution of raw amounts.
         for (const index_factor of factors) {
+            const index = index_factor[0];
             const factor = index_factor[1];
-            new_taxes_data.push({
+            new_taxes_data[index] = {
                 ...tax_data,
                 raw_tax_amount_currency: factor * tax_data.raw_tax_amount_currency,
                 raw_tax_amount: factor * tax_data.raw_tax_amount,
                 raw_base_amount_currency: factor * tax_data.raw_base_amount_currency,
                 raw_base_amount: factor * tax_data.raw_base_amount,
-            });
+            };
         }
 
         // Distribution of rounded amounts.
@@ -1887,12 +1914,13 @@ export const accountTaxHelpers = {
 
         const factors = this.normalize_target_factors(target_factors).plus_factors;
 
-        const new_tax_details_list = [];
+        const new_tax_details_list = factors.map((_) => null);
 
         // Distribution of raw amounts.
         for (const index_factor of factors) {
+            const index = index_factor[0];
             const factor = index_factor[1];
-            new_tax_details_list.push({
+            new_tax_details_list[index] = {
                 raw_total_excluded_currency: factor * tax_details.raw_total_excluded_currency,
                 raw_total_excluded: factor * tax_details.raw_total_excluded,
                 raw_total_included_currency: factor * tax_details.raw_total_included_currency,
@@ -1900,7 +1928,7 @@ export const accountTaxHelpers = {
                 delta_total_excluded_currency: 0.0,
                 delta_total_excluded: 0.0,
                 taxes_data: [],
-            });
+            };
         }
 
         // Manage 'taxes_data'.
@@ -2633,6 +2661,7 @@ export const accountTaxHelpers = {
                             .filter((t) => this.is_price_included(t.tax, { document_tax_mode: base_line.document_tax_mode }))
                             .reduce((sum, t) => sum + t.raw_tax_amount_currency, 0)) /
                     (base_line.quantity || 1.0),
+                discount: 0.0,
                 tax_details: second_tax_details,
                 _removed_tax_data: tax_data_to_remove,
             });

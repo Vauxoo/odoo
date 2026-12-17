@@ -5,7 +5,7 @@ from lxml import etree
 from odoo.exceptions import UserError
 from odoo.fields import Command
 from odoo.tests import Form, tagged
-from odoo.tools import file_open
+from odoo.tools import BinaryBytes, file_open
 
 from odoo.addons.l10n_my_edi.tests.test_file_generation_common import (
     NS_MAP,
@@ -17,6 +17,10 @@ from odoo.addons.l10n_my_edi.tests.test_file_generation_common import (
 class L10nMyEDITestFileGeneration(L10nMyEDITestFileGenerationCommon):
 
     _test_user_groups = None  # FIXME list needed groups
+
+    @classmethod
+    def get_default_groups(cls):
+        return super().get_default_groups() | (cls.env.ref('sales_team.group_sale_salesman', False) or cls.env['res.groups'])
 
     @freeze_time("2024-07-15 10:00:00")
     def test_01_can_generate_file(self):
@@ -718,7 +722,7 @@ class L10nMyEDITestFileGeneration(L10nMyEDITestFileGenerationCommon):
         self.assertFalse(errors)
 
         myinvois_document.write({
-            'myinvois_file_id': self.env['ir.attachment'].create({'name': 'test myinvois', 'raw': bill_file}).id,
+            'myinvois_file': BinaryBytes(bill_file, filename='test myinvois'),
             'myinvois_state': 'valid',
         })
         bill.l10n_my_edi_document_ids |= myinvois_document
@@ -760,7 +764,7 @@ class L10nMyEDITestFileGeneration(L10nMyEDITestFileGenerationCommon):
         self.assertFalse(errors)
 
         myinvois_document.write({
-            'myinvois_file_id': self.env['ir.attachment'].create({'name': 'test myinvois', 'raw': bill_file}).id,
+            'myinvois_file': BinaryBytes(bill_file, filename='test myinvois'),
             'myinvois_state': 'valid',
         })
         bill.l10n_my_edi_document_ids |= myinvois_document
@@ -810,8 +814,8 @@ class L10nMyEDITestFileGeneration(L10nMyEDITestFileGenerationCommon):
             .with_context(context)
             .create(
                 {
-                    "advance_payment_method": "percentage",
-                    "amount": 50,
+                    "advance_payment_method": "downpayment",
+                    "percentage": 0.50,
                 }
             )
         )

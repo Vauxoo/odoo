@@ -5,6 +5,7 @@ import pprint
 from werkzeug.exceptions import Forbidden
 
 from odoo import http
+from odoo.exceptions import ValidationError
 from odoo.http import request
 
 from odoo.addons.payment import utils as payment_utils
@@ -22,7 +23,7 @@ class PaypalController(http.Controller):
     def paypal_complete_order(self, reference):
         """Make a capture request and process the payment data.
 
-        This is used by the Card, Venmo, and PayPal Pay Later payment methods.
+        This is used by the Card, Apple Pay, Google Pay, Venmo, and PayPal Pay Later payment methods
 
         :param str reference: The reference of the transaction whose order must be captured
         :return: None
@@ -76,10 +77,6 @@ class PaypalController(http.Controller):
         """
         _logger.info("Handling redirection from PayPal with data:\n%s", pprint.pformat(data))
 
-        if not payment_utils.check_access_token(data.get("access_token"), data.get("reference")):
-            _logger.warning("Received invalid access token in paypal redirection")
-            raise Forbidden
-
         tx_sudo = (
             self
             .env["payment.transaction"]
@@ -89,21 +86,29 @@ class PaypalController(http.Controller):
         if not tx_sudo:
             return
 
-        if tx_sudo.operation == "validation":
-            if is_canceled:
-                normalized_data = {"id": tx_sudo.paypal_setup_token_ref}
+        if not payment_utils.check_access_token(
+            data.get("access_token"), tx_sudo.id, scope="payment_paypal-return"
+        ):
+            _logger.warning("Received invalid access token in paypal redirection")
+            raise Forbidden
+        try:
+            if tx_sudo.operation == "validation":
+                if is_canceled:
+                    normalized_data = {"id": tx_sudo.paypal_setup_token_ref}
+                else:
+                    normalized_data = self._paypal_exchange_setup_token(tx_sudo)
+                tx_sudo._record(normalized_data)
+            elif tx_sudo.payment_method_code in {"paypal", "card"}:
+                self._paypal_capture_order(tx_sudo)
             else:
-                normalized_data = self._paypal_exchange_setup_token(tx_sudo)
-            tx_sudo._record(normalized_data)
-        elif tx_sudo.payment_method_code in {"paypal", "card"}:
-            self._paypal_capture_order(tx_sudo)
-        else:
-            order_id = tx_sudo.provider_reference
-            order_details = tx_sudo._send_api_request("GET", f"/v2/checkout/orders/{order_id}")
-            normalized_data = paypal_utils.normalize_payment_data(order_details)
-            if is_canceled:
-                normalized_data["status"] = "CANCELED"
-            tx_sudo._record(normalized_data)
+                order_id = tx_sudo.provider_reference
+                order_details = tx_sudo._send_api_request("GET", f"/v2/checkout/orders/{order_id}")
+                normalized_data = paypal_utils.normalize_payment_data(order_details)
+                if is_canceled:
+                    normalized_data["status"] = "CANCELED"
+                tx_sudo._record(normalized_data)
+        except ValidationError:
+            _logger.error("Failed to process the return from PayPal.")
 
     def _paypal_exchange_setup_token(self, tx_sudo):
         """Exchange the approved setup token for a payment token .
@@ -140,9 +145,13 @@ class PaypalController(http.Controller):
         :rtype: None
         """
         order_id = tx_sudo.provider_reference
-        if tx_sudo.payment_method_code == "card":
+        if tx_sudo.payment_method_code in ("card", "google_pay"):
             order_details = tx_sudo._send_api_request("GET", f"/v2/checkout/orders/{order_id}")
-            card_info = order_details.get("payment_source", {}).get("card", {})
+            payment_source = order_details.get("payment_source", {})
+            if tx_sudo.payment_method_code == "card":
+                card_info = payment_source.get("card", {})
+            else:  # Google Pay nests the card under its own payment source.
+                card_info = payment_source.get("google_pay", {}).get("card", {})
             auth_result = card_info.get("authentication_result", {})
             if auth_result and auth_result.get("liability_shift") != "POSSIBLE":
                 tx_sudo._record({

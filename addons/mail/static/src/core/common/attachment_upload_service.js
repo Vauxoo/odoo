@@ -1,5 +1,6 @@
-import { EventBus } from "@odoo/owl";
+import { EventBus, usePlugin } from "@odoo/owl";
 import { _t } from "@web/core/l10n/translation";
+import { NotificationPlugin } from "@web/core/notifications/notification_plugin";
 import { registry } from "@web/core/registry";
 
 export class AttachmentUploadService {
@@ -10,9 +11,9 @@ export class AttachmentUploadService {
     setup(env, services) {
         this.env = env;
         this.fileUploadService = services["file_upload"];
-        /** @type {import("@mail/core/common/store_service").Store} */
+        /** @type {import("@mail/core/common/store_plugin").Store} */
         this.store = services["mail.store"];
-        this.notificationService = services["notification"];
+        this.notificationService = usePlugin(NotificationPlugin);
 
         this.nextId = -1;
         this.abortByAttachmentId = new Map();
@@ -181,13 +182,16 @@ export class AttachmentUploadService {
     /**
      * @param {import("@odoo/owl").Signal<import("models").Thread>} thread
      * @param {(thread: import("models").Thread) => void} onFileUploaded
+     * @returns {() => void} function to remove the listener
      */
     onFileUploaded(thread, onFileUploaded) {
-        this._fileUploadBus.addEventListener("UPLOAD", ({ detail }) => {
+        const listener = ({ detail }) => {
             if (thread()?.eq(detail)) {
                 onFileUploaded(detail);
             }
-        });
+        };
+        this._fileUploadBus.addEventListener("UPLOAD", listener);
+        return () => this._fileUploadBus.removeEventListener("UPLOAD", listener);
     }
 
     _buildFormData(formData, tmpURL, thread, composer, tmpId, options) {
@@ -217,7 +221,7 @@ export class AttachmentUploadService {
 }
 
 export const attachmentUploadService = {
-    dependencies: ["file_upload", "mail.store", "notification"],
+    dependencies: ["file_upload", "mail.store"],
     start(env, services) {
         return new AttachmentUploadService(env, services);
     },

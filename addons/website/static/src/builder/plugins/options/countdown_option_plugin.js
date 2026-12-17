@@ -3,10 +3,10 @@ import { BaseOptionComponent } from "@html_builder/core/base_option_component";
 import { ClassAction, StyleAction } from "@html_builder/core/core_builder_action_plugin";
 import { getElementsWithOption } from "@html_builder/utils/utils";
 import { Plugin } from "@html_editor/plugin";
-import { closestElement } from "@html_editor/utils/dom_traversal";
-import { withSequence } from "@html_editor/utils/resource";
 import { registry } from "@web/core/registry";
 import { SelectTemplateAction } from "../customize_website_plugin";
+import { closestBlock } from "@html_editor/utils/blocks";
+import { closestElement } from "@html_editor/utils/dom_traversal";
 
 export class CountdownOption extends BaseOptionComponent {
     static id = "countdown_option";
@@ -25,14 +25,18 @@ registry.category("website-options").add(CountdownOption.id, CountdownOption);
 
 export class CountdownOptionPlugin extends Plugin {
     static id = "CountdownOption";
+    static dependencies = ["selection"];
     /** @type {import("plugins").WebsiteResources} */
     resources = {
         so_content_addition_selectors: [".s_countdown"],
-        before_insert_processors: (container, block) => {
+        fragment_to_insert_processors: (fragment) => {
+            const block = closestBlock(
+                this.dependencies.selection.getEditableSelection().anchorNode
+            );
             if (block.closest(".s_countdown_metrics")) {
-                container.innerHTML = "";
+                fragment.innerHTML = "";
             }
-            return container;
+            return fragment;
         },
         builder_actions: {
             SetEndActionAction,
@@ -41,18 +45,10 @@ export class CountdownOptionPlugin extends Plugin {
             SelectCountdownTemplateAction,
             SetColorInlineCountdownAction,
         },
-        toolbar_namespace_providers: [
-            withSequence(85, (targetedNodes) => {
-                if (
-                    targetedNodes.length &&
-                    targetedNodes.some((node) =>
-                        closestElement(node, ".s_countdown .s_countdown_metrics")
-                    )
-                ) {
-                    return "text";
-                }
-            }),
-        ],
+        properties: {
+            predicate: (node) => closestElement(node, ".s_countdown .s_countdown_metrics"),
+            toolbar: "text",
+        },
         on_cloned_handlers: ({ cloneEl }) => {
             const countdownEls = getElementsWithOption(cloneEl, ".s_countdown");
             for (const countdownEl of countdownEls) {

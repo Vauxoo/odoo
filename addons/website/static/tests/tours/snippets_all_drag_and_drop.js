@@ -15,6 +15,8 @@ export const SUB_SNIPPET_TEMPLATES = {
     s_masonry_block_alternation_text_image_template: "s_masonry_block",
     s_masonry_block_alternation_image_text_template: "s_masonry_block",
     s_masonry_block_quad_template: "s_masonry_block",
+    s_masonry_block_featured_template: "s_masonry_block",
+    s_masonry_block_collage_template: "s_masonry_block",
 };
 
 const DROP_IN_ONLY_SNIPPETS = {
@@ -84,7 +86,7 @@ registry.category("web_tour.tours").add("snippets_all_drag_and_drop", {
                 },
                 {
                     content: `Remove the ${snippet.name} snippet`, // Avoid bad perf if many snippets
-                    trigger: ".options-container .oe_snippet_remove:last",
+                    trigger: ".o_hb_options_container .oe_snippet_remove:last",
                     run: "click",
                 },
                 goBackToBlocks(),
@@ -108,6 +110,10 @@ registry.category("web_tour.tours").add("snippets_all_drag_and_drop", {
                 snippetSteps.splice(5, 0, {
                     content: `Make sure ${snippet.name} is shown`,
                     trigger: ":iframe body.modal-open",
+                });
+                snippetSteps.splice(-1, 0, {
+                    content: `Wait for ${snippet.name} to be fully hidden`,
+                    trigger: ":iframe body:not(.modal-open)",
                 });
             } else if (isDropInOnlySnippet) {
                 // The 'drop in only' snippets have their 'data-snippet' attribute

@@ -2,7 +2,10 @@
 
 from . import common
 from . import test_avatar_mixin
+from . import test_cached_model
 from . import test_calendar_view
+from . import test_cross_border_vat
+from . import test_identifier_columns
 from . import test_ir_actions
 from . import test_ir_actions_report
 from . import test_ir_asset
@@ -22,6 +25,7 @@ from . import test_ir_qweb_fields
 from . import test_ir_sequence
 from . import test_ir_ui_menu
 from . import test_ir_ui_view
+from . import test_minimal_packaging
 from . import test_partner_identifiers
 from . import test_res_company
 from . import test_res_config

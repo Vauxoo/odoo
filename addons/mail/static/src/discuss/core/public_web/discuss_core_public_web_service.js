@@ -11,7 +11,10 @@ export class DiscussCorePublicWeb {
         this.env = env;
         this.store = services["mail.store"];
         this.busService = services.bus_service;
-        this.busService.subscribe("discuss.channel/joined", async (payload) => {
+        this.busService.subscribe("discuss.channel/joined", async (payload, { id }) => {
+            // Notifications of the new channel sent after this one, such as the join
+            // message, must not be missed.
+            this.busService.forceUpdateChannels({ fromId: id });
             const { store_data, channel_id } = payload;
             this.store.insert(store_data);
             await this.store.fetchChannel(channel_id);
@@ -28,7 +31,11 @@ export class DiscussCorePublicWeb {
                     if (this.store.rtc.localChannel) {
                         await this.store.rtc.leaveCall();
                     }
-                    this.store.rtc.joinCall(channel);
+                    await this.store.rtc.mediaPermissionsPromise;
+                    this.store.rtc.joinCall(channel, {
+                        audio: this.store.rtc.microphonePermission === "granted",
+                        camera: false,
+                    });
                 } else if (action === "POST_RTC_LOGS") {
                     const logs = data || {};
                     logs.odooInfo = odoo.info;

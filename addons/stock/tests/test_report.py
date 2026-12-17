@@ -200,10 +200,10 @@ class TestReports(TestReportsCommon):
         self.assertEqual(qweb_type, 'text', 'the report type is not good')
 
     def test_report_quantity_1(self):
-        product_form = Form(self.env['product.product'])
-        product_form.is_storable = True
-        product_form.name = 'Product'
-        product = product_form.save()
+        product = self.env['product.product'].create({
+            'name': 'Product',
+            'is_storable': True,
+        })
 
         warehouse = self.env['stock.warehouse'].search([], limit=1)
         stock = self.env['stock.location'].create({
@@ -316,10 +316,10 @@ class TestReports(TestReportsCommon):
     def test_report_quantity_2(self):
         """ Not supported case.
         """
-        product_form = Form(self.env['product.product'])
-        product_form.is_storable = True
-        product_form.name = 'Product'
-        product = product_form.save()
+        product = self.env['product.product'].create({
+            'name': 'Product',
+            'is_storable': True,
+        })
 
         warehouse = self.env['stock.warehouse'].search([], limit=1)
         stock = self.env['stock.location'].create({
@@ -373,10 +373,10 @@ class TestReports(TestReportsCommon):
         self.assertEqual(sum(product_qty for state, product_qty in report_records if state == 'forecast'), 40.0)
 
     def test_report_quantity_3(self):
-        product_form = Form(self.env['product.product'])
-        product_form.is_storable = True
-        product_form.name = 'Product'
-        product = product_form.save()
+        product = self.env['product.product'].create({
+            'name': 'Product',
+            'is_storable': True,
+        })
 
         warehouse = self.env['stock.warehouse'].search([], limit=1)
         stock = self.env['stock.location'].create({
@@ -1578,6 +1578,18 @@ class TestReports(TestReportsCommon):
                 {'uom_id': uom_dozen_id, 'packaging_uom_id': uom_dozen_id, 'product_uom_qty': 2, 'product_qty': 24, 'state': 'confirmed', 'move_orig_ids': []},
             ])
 
+        # Reserve 6 units: all the report's quantities must be expressed in the product's UoM.
+        self.env['stock.quant']._update_available_quantity(self.product, self.stock_location, 6)
+        delivery_1.action_assign()
+        self.assertRecordValues(delivery_1.move_ids, [{'state': 'partially_available', 'quantity': 0.5}])
+        for receipt in receipts:
+            report_values = self.allocation_report._get_report_values('stock.picking', receipt.ids)
+            product_line = report_values['product_lines'][0]
+            self.assertEqual(product_line['total_qty'], 12)
+            self.assertEqual(product_line['free_qty'], 12)
+            self.assertEqual(product_line['needs'][0]['quantity'], 24)
+            self.assertEqual(product_line['needs'][0]['reserved_quantity'], 6)
+
     def test_report_reception_1_one_receipt(self):
         """ Create 2 deliveries and 1 receipt where some of the products being received
         can be reserved for the deliveries. Check that the reception report correctly
@@ -2321,3 +2333,50 @@ class TestReports(TestReportsCommon):
             self.assertTrue(self.allocation_report.action_unassign(in_move.ids, out_move.id, 1.0))
 
         self.assertFalse(in_move.move_dest_ids)
+
+    def test_delivery_slip_product_description_with_whitespace(self):
+        """ Test that product name is not printed twice on the delivery slip when
+        the product name has leading/trailing whitespace compared to description_picking.
+        """
+        product = self.env['product.product'].create({
+            'name': ' Customizable Desk ',
+            'is_storable': True,
+        })
+        picking_out = self.env['stock.picking'].create({
+            'picking_type_id': self.ref('stock.picking_type_out'),
+            'location_id': self.stock_location.id,
+            'location_dest_id': self.ref('stock.stock_location_customers'),
+            'move_ids': [Command.create({
+                'product_id': product.id,
+                'product_uom_qty': 1.0,
+                'description_picking': 'Customizable Desk',
+            })],
+        })
+        picking_out.action_confirm()
+
+        html = self.env['ir.actions.report']._render_qweb_html('stock.report_deliveryslip', [picking_out.id])[0]
+        self.assertEqual(len(findall(rb'Customizable Desk', html)), 1)
+
+    def test_incoming_qty_follows_operation_type_change(self):
+        """ Changing the operation type of a receipt to another warehouse's one must also move
+        the final location of its moves, so the forecasted incoming qty is counted there. """
+        wh_1 = self.env.ref('stock.warehouse0')
+        wh_1.reception_steps = 'two_steps'
+        picking = self.env['stock.picking'].create({
+            'picking_type_id': self.ref('stock.picking_type_in'),
+            'location_id': self.ref('stock.stock_location_suppliers'),
+            'location_dest_id': wh_1.wh_input_stock_loc_id.id,
+            'move_ids': [Command.create({
+                'product_id': self.product.id,
+                'product_uom_qty': 1,
+                'location_id': self.supplier_location.id,
+                'location_dest_id': wh_1.wh_input_stock_loc_id.id,
+                'forecasted_location_id': wh_1.lot_stock_id.id,
+            })],
+        })
+        picking.action_confirm()
+
+        picking.picking_type_id = self.wh_2.in_type_id
+        self.assertEqual(picking.move_ids.forecasted_location_id, self.wh_2.lot_stock_id)
+        self.assertEqual(self.product.with_context(warehouse_id=wh_1.id).incoming_qty, 0)
+        self.assertEqual(self.product.with_context(warehouse_id=self.wh_2.id).incoming_qty, 1)

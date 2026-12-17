@@ -16,7 +16,7 @@ export class BurgerMenuDialog extends Component {
 
     setup() {
         this.pos = usePos();
-        this.ui = useService("ui");
+        this.ui = this.pos.ui;
         this.dialog = useService("dialog");
         this.isDisplayStandalone = isDisplayStandalone();
         this.isBarcodeScannerSupported = isBarcodeScannerSupported;
@@ -37,7 +37,11 @@ export class BurgerMenuDialog extends Component {
     }
 
     get showPrinterButton() {
-        return this.pos.config.other_devices && this.pos.config.receipt_printer_ids.length > 1;
+        return this.pos.config.receipt_printer_ids.length > 1;
+    }
+
+    get showDefaultPaymentMethodButton() {
+        return Object.keys(this.pos.paymentMethods.defaultGroups).length > 0;
     }
 
     openLnaPopup() {

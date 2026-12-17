@@ -26,7 +26,7 @@ class AccountAccount(models.Model):
     _name = 'account.account'
     _inherit = ['mail.thread', 'mail.activity.mixin']
     _description = "Account"
-    _order = "code_path, account_type, name_path"
+    _order = "code_path, account_type, name_path, id"
     _parent_store = True
     _check_company_auto = True
     _check_company_domain = models.check_companies_domain_parent_of
@@ -77,6 +77,7 @@ class AccountAccount(models.Model):
             ("liability_non_current", "Non-current Liabilities"),
             ("equity", "Equity"),
             ("equity_unaffected", "Current Year Earnings"),
+            ("equity_retained", "Retained Earnings"),
             ("income", "Income"),
             ("income_other", "Other Income"),
             ("expense", "Expenses"),
@@ -117,7 +118,7 @@ class AccountAccount(models.Model):
         check_company=True,
         context={'append_fields': ['type_tax_use', 'company_id']})
     note = fields.Text('Internal Notes', tracking=True)
-    company_ids = fields.Many2many('res.company', string='Companies', required=True, readonly=False,
+    company_ids = fields.Many2many('res.company', string='Companies', ui_required=True, readonly=False,
         default=lambda self: self.env.company)
     code_mapping_ids = fields.One2many(comodel_name='account.code.mapping', inverse_name='account_id')
     tag_ids = fields.Many2many(
@@ -133,7 +134,7 @@ class AccountAccount(models.Model):
     parent_id = fields.Many2one(
         comodel_name='account.account',
         string="Parent Account",
-        domain="['!', ('id', 'child_of', id)]",
+        ui_domain="['!', ('id', 'child_of', id)]",
         ondelete='restrict',
         context={'active_test': False},
         check_company=True,
@@ -144,8 +145,8 @@ class AccountAccount(models.Model):
     opening_credit = fields.Monetary(string="Opening Credit", compute='_compute_opening_debit_credit', inverse='_set_opening_credit', currency_field='company_currency_id')
     opening_balance = fields.Monetary(string="Opening Balance", compute='_compute_opening_debit_credit', inverse='_set_opening_balance', currency_field='company_currency_id')
 
-    current_balance = fields.Float(compute='_compute_current_balance')
-    related_taxes_amount = fields.Integer(compute='_compute_related_taxes_amount')
+    current_balance = fields.Monetary(compute='_compute_current_balance', currency_field='company_currency_id')
+    related_taxes_amount = fields.Integer(compute='_compute_related_taxes_amount', compute_sql='_compute_sql_related_taxes_amount', compute_sudo=True)
 
     non_trade = fields.Boolean(default=False,
                                help="If set, this account will belong to Non Trade Receivable/Payable in reports and filters.\n"
@@ -430,7 +431,7 @@ class AccountAccount(models.Model):
                            STRING_AGG(%(ancestors_names)s, ' / ' ORDER BY ord) AS name_path
                       FROM account_account child
         CROSS JOIN LATERAL UNNEST(STRING_TO_ARRAY(RTRIM(child.parent_path, '/'), '/')) WITH ORDINALITY AS t(id, ord)
-                      JOIN account_account ancestor ON ancestor.id = t.id::int
+                      JOIN account_account ancestor ON ancestor.id = t.id::bigint
                   GROUP BY child.id
                 )""",
                 ancestors_ids=ancestor_table.id,
@@ -584,13 +585,18 @@ class AccountAccount(models.Model):
 
         raise UserError(_('Cannot generate an unused account code.'))
 
-    @api.depends_context('company')
+    @api.depends_context('allowed_company_ids')
     def _compute_current_balance(self):
+        # Balance across all the selected companies, converted into the main company's currency
         balances = {
             account.id: balance
-            for account, balance in self.env['account.move.line']._read_group(
-                domain=[('account_id', 'in', self.ids), ('parent_state', '=', 'posted'), ('company_id', 'child_of', self.env.company.id)], groupby=['account_id'],
-                aggregates=['balance:sum'],
+            for account, balance in self.env['account.move.line'].with_context(
+                currency_translation='cta',
+                date_to=fields.Date.context_today(self),
+            )._read_group(
+                domain=[('account_id', 'in', self.ids), ('parent_state', '=', 'posted'), ('company_id', 'in', self.env.companies.ids)],
+                groupby=['account_id'],
+                aggregates=['consolidation_balance:sum'],
             )
         }
         for record in self:
@@ -603,6 +609,28 @@ class AccountAccount(models.Model):
                 *self.env['account.tax']._check_company_domain(self.env.company),
                 ('repartition_line_ids.account_id', 'in', record.ids),
             ])
+
+    def _compute_sql_related_taxes_amount(self, table):
+        query = table._query
+        count_tax_alias = query.make_alias(table._alias, 'count')
+
+        query.add_join(
+            'LEFT JOIN LATERAL',
+            count_tax_alias,
+            SQL(
+                """(
+                    SELECT COUNT(DISTINCT tax.id) AS tax_count
+                      FROM account_tax_repartition_line repartition_line
+                      JOIN account_tax tax
+                        ON tax.id = repartition_line.tax_id
+                     WHERE repartition_line.account_id = %s
+                       AND tax.active
+                )""",
+                SQL.identifier(table._alias, 'id'),
+            ),
+            SQL("TRUE"),
+        )
+        return SQL.identifier(count_tax_alias, 'tax_count')
 
     @api.depends_context('company')
     def _compute_company_currency_id(self):
@@ -784,10 +812,8 @@ class AccountAccount(models.Model):
         :returns: List of account ids, ordered by frequency (from most to least frequent)
         """
         account_domain = Domain('active', '=', True)
-        if move_type in self.env['account.move'].get_inbound_types(include_receipts=True):
-            account_domain &= Domain('internal_group', '=', 'income')
-        elif move_type in self.env['account.move'].get_outbound_types(include_receipts=True):
-            account_domain &= Domain('internal_group', '=', 'expense')
+        if allowed_account_types := self._get_name_search_account_types(move_type):
+            account_domain &= Domain('account_type', 'in', allowed_account_types)
 
         query = self.env['account.move.line'].with_company(company_id)._search([
             *self.env['account.move.line']._check_company_domain(company_id),
@@ -906,7 +932,9 @@ class AccountAccount(models.Model):
 
     @api.onchange('code')
     def _onchange_code(self):
-        self.env.add_to_compute(self._fields['account_type'], self)
+        to_update = self.filtered(lambda a: not a.id or not a.account_type)
+        self.env.add_to_compute(self._fields['account_type'], to_update)
+        to_update.modified(['account_type'])
 
     @api.depends_context('company', 'formatted_display_name', 'from_bill')
     @api.depends('code')
@@ -971,7 +999,7 @@ class AccountAccount(models.Model):
         self.env.flush_all()
 
     @api.model
-    def _search(self, domain, offset=0, limit=None, order=None, *, active_test=True, bypass_access=False):
+    def _search(self, domain, offset=0, limit=None, order=None, *, active_test=True, **kw):
         """
             This includes inactive accounts that have active children at any depth if active accounts are being queried
         """
@@ -982,7 +1010,7 @@ class AccountAccount(models.Model):
             and self.env.context.get('active_test', True)
             and not any(leaf.field_expr == self._active_name for leaf in Domain(domain).iter_conditions())
         )
-        query = super()._search(domain, offset, limit, order, active_test=active_test and not include_inactive_account_parents, bypass_access=bypass_access)
+        query = super()._search(domain, offset, limit, order, active_test=active_test and not include_inactive_account_parents, **kw)
         if include_inactive_account_parents:
             query.add_where(SQL("""(
                     %(active)s = TRUE
@@ -1080,8 +1108,8 @@ class AccountAccount(models.Model):
         return res
 
     @api.model
-    def load(self, fields, data):
-        load_data = super(AccountAccount, self.with_context(defer_account_code_checks=True)).load(fields, data)
+    def load(self, fields, data, *, limit=None):
+        load_data = super(AccountAccount, self.with_context(defer_account_code_checks=True)).load(fields, data, limit=limit)
         if {'company_ids', 'code', 'code_mapping_ids/code', 'code_mapping_ids/company_id'} & set(fields):
             self.browse(load_data['ids'])._ensure_code_is_unique()
         return load_data
@@ -1285,7 +1313,7 @@ class AccountAccount(models.Model):
                 query = Query(self.env[model])
                 return query.select(
                     SQL('%s AS id', query.table.id),
-                    SQL('%s AS company_id', query.table[company_id_field]),
+                    SQL('%s AS company_id', query.table._sudo()[company_id_field]),
                 )
 
         # Step 1: Check access rights.
@@ -1318,7 +1346,9 @@ class AccountAccount(models.Model):
         (self | new_accounts).invalidate_recordset()
 
         # 3.1: Update fields on other models that reference account.account
-        many2x_fields = self.env['ir.model.fields'].search([
+        # The field lookups of steps 3.1 to 3.3 run as sudo: reading field definitions
+        # requires the Access Rights group, and the user's access was checked in step 1.
+        many2x_fields = self.env['ir.model.fields'].sudo().search([
             ('ttype', 'in', ('many2one', 'many2many')),
             ('relation', '=', 'account.account'),
             ('store', '=', True),
@@ -1381,7 +1411,7 @@ class AccountAccount(models.Model):
             ))
 
         # 3.2: Update Reference fields that reference account.account
-        reference_fields = self.env['ir.model.fields'].search([('ttype', '=', 'reference'), ('store', '=', True)])
+        reference_fields = self.env['ir.model.fields'].sudo().search([('ttype', '=', 'reference'), ('store', '=', True)])
         for field_to_update in reference_fields:
             model = field_to_update.model
             if not self.env[model]._auto:
@@ -1406,7 +1436,7 @@ class AccountAccount(models.Model):
             ))
 
         # 3.3: Update Many2OneReference fields that reference account.account
-        many2one_reference_fields = self.env['ir.model.fields'].search([
+        many2one_reference_fields = self.env['ir.model.fields'].sudo().search([
             ('ttype', '=', 'many2one_reference'),
             ('store', '=', True),
         ])

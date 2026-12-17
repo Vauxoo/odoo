@@ -3,6 +3,7 @@
 
 from dateutil.relativedelta import relativedelta
 from freezegun import freeze_time
+from json import loads
 
 from odoo import Command, fields
 from odoo.exceptions import UserError
@@ -1179,7 +1180,8 @@ class TestStockMove(TestStockCommon):
         self.shelf_2.storage_category_id = storage_category
         self.env['stock.quant']._update_available_quantity(self.productA, self.shelf_1, 1.0)
 
-        # putaway from stock to child location with storage_category
+        # putaway from stock to child location with storage_category with the parent having the same storage_category
+        # the parent shouldn't be included in the search since we select a sublocation strategy
         putaway = self.env['stock.putaway.rule'].create({
             'product_id': self.productA.id,
             'location_in_id': self.stock_location.id,
@@ -1189,6 +1191,7 @@ class TestStockMove(TestStockCommon):
         })
         self.stock_location.write({
             'putaway_rule_ids': [(4, putaway.id, 0)],
+            'storage_category_id': storage_category.id,
         })
 
         move1 = self.env['stock.move'].create({
@@ -5762,13 +5765,13 @@ class TestStockMove(TestStockCommon):
         aggregate_val_2 = aggregate_values[f'{product2.id}_{product2.name}_Description2_{sml2.uom_id.id}_{sml2.move_id.packaging_uom_id.id}']
         aggregate_val_3 = aggregate_values[f'{product3.id}_{product3.name}_Description3_{sml3.uom_id.id}_{sml3.move_id.packaging_uom_id.id}']
         aggregate_val_4 = aggregate_values[f'{product4.id}_{product4.name}__{sml4.uom_id.id}_{sml4.move_id.packaging_uom_id.id}']
-        self.assertEqual(aggregate_val_1['qty_ordered'], 4)
+        self.assertEqual(aggregate_val_1['qty_ordered'], 10)
         self.assertEqual(aggregate_val_1['quantity'], 4)
-        self.assertEqual(aggregate_val_2['qty_ordered'], 8)
+        self.assertEqual(aggregate_val_2['qty_ordered'], 10)
         self.assertEqual(aggregate_val_2['quantity'], 6)
         self.assertEqual(aggregate_val_3['qty_ordered'], 10)
         self.assertEqual(aggregate_val_3['quantity'], 7)
-        self.assertEqual(aggregate_val_4['qty_ordered'], 8)
+        self.assertEqual(aggregate_val_4['qty_ordered'], 10)
         self.assertEqual(aggregate_val_4['quantity'], 8)
         # Check line descriptions
         self.assertFalse(aggregate_val_1['description'])
@@ -5809,13 +5812,13 @@ class TestStockMove(TestStockCommon):
         aggregate_val_2 = aggregate_values[f'{product2.id}_{product2.name}_Description2_{sml2.uom_id.id}_{sml2.move_id.packaging_uom_id.id}']
         aggregate_val_3 = aggregate_values[f'{product3.id}_{product3.name}_Description3_{sml3.uom_id.id}_{sml3.move_id.packaging_uom_id.id}']
         aggregate_val_4 = aggregate_values[f'{product4.id}_{product4.name}__{sml4.uom_id.id}_{sml4.move_id.packaging_uom_id.id}']
-        self.assertEqual(aggregate_val_1['qty_ordered'], 4)
+        self.assertEqual(aggregate_val_1['qty_ordered'], 10)
         self.assertEqual(aggregate_val_1['quantity'], 4)
-        self.assertEqual(aggregate_val_2['qty_ordered'], 8)
+        self.assertEqual(aggregate_val_2['qty_ordered'], 10)
         self.assertEqual(aggregate_val_2['quantity'], 6)
         self.assertEqual(aggregate_val_3['qty_ordered'], 10)
         self.assertEqual(aggregate_val_3['quantity'], 7)
-        self.assertEqual(aggregate_val_4['qty_ordered'], 8)
+        self.assertEqual(aggregate_val_4['qty_ordered'], 10)
         self.assertEqual(aggregate_val_4['quantity'], 8)
         # Checks the values for the second back order.
         aggregate_values = second_backorder.move_line_ids._get_aggregated_product_quantities()
@@ -5824,9 +5827,9 @@ class TestStockMove(TestStockCommon):
         sm2 = second_backorder.move_ids.filtered(lambda ml: ml.product_id == product2)
         aggregate_val_1 = aggregate_values[f'{product3.id}_{product3.name}_Description3_{sml1.uom_id.id}_{sml1.move_id.packaging_uom_id.id}']
         aggregate_val_2 = aggregate_values[f'{product2.id}_{product2.name}_Description2_{sm2.uom_id.id}_{sml2.move_id.packaging_uom_id.id}']
-        self.assertEqual(aggregate_val_1['qty_ordered'], 3)
+        self.assertEqual(aggregate_val_1['qty_ordered'], 10)
         self.assertEqual(aggregate_val_1['quantity'], 3)
-        self.assertEqual(aggregate_val_2['qty_ordered'], 2)
+        self.assertEqual(aggregate_val_2['qty_ordered'], 10)
         self.assertEqual(aggregate_val_2['quantity'], 0)
 
     def test_move_line_aggregated_product_quantities_duplicate_stock_move(self):
@@ -6939,10 +6942,10 @@ class TestStockMove(TestStockCommon):
                 'packaging_quantity': aggregate_val['packaging_quantity'],
                 'packaging_qty_ordered': aggregate_val['packaging_qty_ordered'],
             }, {
-                'qty_ordered': 5.0,
+                'qty_ordered': 10,
                 'quantity': 5.0,
                 'packaging_quantity': 5.0,
-                'packaging_qty_ordered': 5.0,
+                'packaging_qty_ordered': 10,
             })
 
     def test_scrap_unlink_behavior_on_discard_with_and_without_context(self):
@@ -6956,6 +6959,47 @@ class TestStockMove(TestStockCommon):
         self.assertTrue(scrap.exists(), "The scrap move should not be deleted after discarding the warning.")
         Form.from_action(self.env, scrap.action_scrap()).save().action_cancel()
         self.assertFalse(scrap.exists(), "The scrap move should have been deleted after discarding the warning.")
+
+    def test_delivery_slip_quantity_aggregation_across_move_lines(self):
+        """ A receipt for a fractional quantity that is over-received in two operations should
+        report the expected and received quantities on a single line, both in the product's unit
+        and in the vendor's packaging unit.
+        """
+        pack_of_6 = self.env.ref('uom.product_uom_pack_6')
+        receipt = self.env['stock.picking'].create({
+            'location_id': self.supplier_location.id,
+            'location_dest_id': self.stock_location.id,
+            'picking_type_id': self.picking_type_in.id,
+            'move_ids': [Command.create({
+                'product_id': self.productA.id,
+                'uom_id': self.uom_unit.id,
+                'product_uom_qty': 11.1,
+            })],
+        })
+        receipt.move_ids.packaging_uom_id = pack_of_6
+        receipt.action_confirm()
+        # Receiving more than expected adds a second move line for the excess.
+        receipt.move_ids.quantity = 13.9
+        self.assertEqual(len(receipt.move_ids.move_line_ids), 2)
+        receipt.move_ids.picked = True
+        receipt.button_validate()
+
+        aggregated_lines = receipt.move_line_ids._get_aggregated_product_quantities()
+        self.assertEqual(len(aggregated_lines), 1)
+        aggregate_val = next(iter(aggregated_lines.values()))
+        self.assertDictEqual({
+            'name': aggregate_val['name'],
+            'qty_ordered': aggregate_val['qty_ordered'],
+            'quantity': aggregate_val['quantity'],
+            'packaging_qty_ordered': aggregate_val['packaging_qty_ordered'],
+            'packaging_quantity': aggregate_val['packaging_quantity'],
+        }, {
+            'name': self.productA.name,
+            'qty_ordered': 11.1,
+            'quantity': 13.9,
+            'packaging_qty_ordered': 1.85,
+            'packaging_quantity': 2.32,
+        })
 
     def test_modifying_lots_id_in_outgoing_picking(self):
         """ Ensure that after setting the quantity of the move to zero, manually add serial
@@ -7060,3 +7104,28 @@ class TestStockMove(TestStockCommon):
         } for product in (self.productA, self.product_lot)])
         self.assertTrue(untracked_move.show_quant)
         self.assertFalse(tracked_move.show_quant)
+
+    def test_multicompany_orderpoint_horizon_and_deadline(self):
+        """Test that the orderpoint's company determines the receipt deadline
+        and horizon days displayed in replenishment information."""
+        company_b = self.env['res.company'].sudo().create({'name': 'company B', 'horizon_days': 30})
+        product = self.env['product.product'].create({
+            'name': 'Test Storable Product',
+            'is_storable': True,
+            'company_id': self.env.company.id,
+        })
+        orderpoint = self.env['stock.warehouse.orderpoint'].create({
+            'product_id': product.id,
+            'company_id': self.env.company.id,
+            'product_min_qty': 5,
+            'product_max_qty': 10,
+        })
+        repl_info_action = orderpoint.action_stock_replenishment_info()
+        repl_info = self.env[repl_info_action['res_model']].browse(repl_info_action['res_id'])
+        for company in (company_b, self.env.company):
+            orderpoint.with_company(company).action_replenish()
+            receipt = self.env['stock.picking'].search([('origin', '=', orderpoint.name), ('state', '!=', 'cancel')])
+            self.assertEqual(receipt.date_deadline.date(), orderpoint.deadline_date)
+            receipt.action_cancel()
+            lead_days_description = loads(repl_info.with_company(company).json_lead_days)['lead_days_description']
+            self.assertIn(f"{orderpoint.company_id.horizon_days:g}", lead_days_description[0][1])

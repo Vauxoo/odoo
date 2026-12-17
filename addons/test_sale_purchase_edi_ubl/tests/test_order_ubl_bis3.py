@@ -21,10 +21,8 @@ class TestOrderEdiUbl(TestAccountEdiUblCii, SaleCommon):
     def setUpClass(cls):
         super().setUpClass()
 
-        # Need to enable pricelist and discount to compute discount price.
+        # Need to enable pricelist to compute discount price.
         cls._enable_pricelists()
-        # `_enable_discount()` will not work because we need this group to enable on superuser
-        cls.env['res.config.settings'].create({'group_discount_per_so_line': True}).execute()
 
         # Seller company: it should import PO and export SO
         supplier_company_data = cls.setup_other_company(name='Gestral Inc.', vat='US9357841')
@@ -238,7 +236,10 @@ class TestOrderEdiUbl(TestAccountEdiUblCii, SaleCommon):
             line['tax_ids'] = related_purchase_tax.ids
             line['price_unit'] = line_product.list_price
 
+        discounts = [line.pop('discount') for line in so_line_vals]
         self.assertRecordValues(po.order_line, so_line_vals)
+        for po_line, discount in zip(po.order_line, discounts):
+            self.assertAlmostEqual(po_line.discount, discount)
 
     def test_so_product_unit_price_with_different_uom(self):
         po_line_vals = [{
@@ -380,3 +381,33 @@ class TestOrderEdiUbl(TestAccountEdiUblCii, SaleCommon):
             'uom_id': self.uom_units.id,
             'discount': 0.0,
         }])
+
+    def test_so_import_line_description(self):
+        self.place_prdct.write({'default_code': 'PLC', 'description_sale': "Sale description"})
+        po_line_vals = [
+            {'product_id': self.place_prdct.id, 'product_qty': 1.0, 'price_unit': 30.0},
+            {'product_id': self.place_prdct.id, 'product_qty': 1.0, 'price_unit': 30.0, 'name': "Custom description"},
+        ]
+        xml_attachment = self.get_purchase_xml(po_line_vals)
+
+        so = self.env['sale.order'].with_context(default_partner_id=self.env.user.partner_id.id)._create_records_from_attachments(xml_attachment)
+        # Without item description from UBL, the line gets the description of the product
+        self.assertRecordValues(so.order_line, [
+            {'product_id': self.place_prdct.id, 'name': "Sale description"},
+            {'product_id': self.place_prdct.id, 'name': "Custom description"},
+        ])
+
+    def test_po_import_line_description(self):
+        self.place_prdct.write({'default_code': 'PLC', 'description_purchase': "Purchase description"})
+        so_line_vals = [
+            {'product_id': self.place_prdct.id, 'product_uom_qty': 1.0},
+            {'product_id': self.place_prdct.id, 'product_uom_qty': 1.0, 'name': "Custom description"},
+        ]
+        xml_attachment = self.get_sale_xml(so_line_vals)
+
+        po = self.env['purchase.order'].with_context(default_partner_id=self.env.user.partner_id.id)._create_records_from_attachments(xml_attachment)
+        # Without item description from UBL, the line gets the description of the product
+        self.assertRecordValues(po.order_line, [
+            {'product_id': self.place_prdct.id, 'name': "Purchase description"},
+            {'product_id': self.place_prdct.id, 'name': "Custom description"},
+        ])

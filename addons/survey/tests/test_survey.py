@@ -209,6 +209,12 @@ class TestSurveyInternals(common.TestSurveyCommon, MailCase):
             {}
         )
 
+        question.validation_required = True
+        self.assertEqual(
+            question.validate_question('email@example.com'),
+            {}
+        )
+
     @users('survey_manager')
     def test_answer_validation_char_box_length(self):
         question = self._add_question(
@@ -225,6 +231,13 @@ class TestSurveyInternals(common.TestSurveyCommon, MailCase):
             {question.id: 'ValidationError'}
         )
 
+        self.assertEqual(
+            question.validate_question('valid'),
+            {}
+        )
+
+        # no max length set: length is not checked
+        question.write({'validation_length_min': 0, 'validation_length_max': 0})
         self.assertEqual(
             question.validate_question('valid'),
             {}
@@ -760,6 +773,26 @@ class TestSurveyInternals(common.TestSurveyCommon, MailCase):
 
         # Now it will also be always visible
         self.assertFalse(bool(not_veggie_question.triggering_answer_ids))
+
+    @users('survey_manager')
+    def test_can_go_back_answer_created_before_questions(self):
+        survey = self.env['survey.survey'].create({
+            'title': 'Empty Survey',
+            'questions_layout': 'page_per_question',
+            'users_can_go_back': True,
+        })
+        answer = survey._create_answer(user=self.survey_user)
+        self.assertFalse(answer.predefined_question_ids)
+
+        _q1, q2 = self.env['survey.question'].create([{
+            'survey_id': survey.id,
+            'title': title,
+            'question_type': 'text_box',
+            'sequence': sequence,
+        } for sequence, title in enumerate(['Q1', 'Q2'], start=1)])
+        answer.state = 'in_progress'
+
+        self.assertTrue(survey._can_go_back(answer, q2))
 
     def test_get_correct_answers(self):
         questions = self._create_one_question_per_type_with_scoring()

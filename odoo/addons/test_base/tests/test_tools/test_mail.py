@@ -36,7 +36,7 @@ from odoo.addons.base.tests import mail_examples
 
 
 @tagged('mail_sanitize')
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestSanitizer(BaseCase):
     """ Test the html sanitizer that filters html to remove unwanted attributes """
 
@@ -215,6 +215,10 @@ class TestSanitizer(BaseCase):
                 '<span style="width">Coincoin</span>',
                 [],
                 ['width'],
+            ), (
+                '<ol style="list-style: lower-alpha; position: fixed"><li>Apple</li></ol>',
+                ['list-style:lower-alpha', 'Apple'],
+                ['position'],
             ),
         ]
 
@@ -405,10 +409,34 @@ class TestSanitizer(BaseCase):
         self.assertNotIn('<title>404 - Not Found</title>', html)
         self.assertIn('<h1>404 - Not Found</h1>', html)
 
+    def test_meta_charset_mismatch(self):
+        """ An in-document charset declaration must not change how an already
+        decoded string is interpreted: Outlook/Exchange emails may declare
+        'charset=unicode' (UTF-16) while the MIME part is UTF-8. """
+        metas = (
+            '<meta content="text/html; charset=%s" http-equiv="Content-Type">',
+            '<meta charset="%s">',
+        )
+        for meta in metas:
+            for charset in ('unicode', 'utf-16'):
+                with self.subTest(meta=meta, charset=charset):
+                    src = (
+                        '<html><head>%s</head>'
+                        '<body><p>Please find attached your invoice <b>INV/2024/0001</b>.</p></body></html>'
+                    ) % (meta % charset)
+                    html = html_sanitize(src)
+                    self.assertIn('Please find attached your invoice', html)
+                    self.assertIn('<b>INV/2024/0001</b>', html)
+
     def test_cid_with_at(self):
         img_tag = '<img src="@">'
         sanitized = html_sanitize(img_tag, sanitize_tags=False, strip_classes=True)
         self.assertEqual(img_tag, sanitized, "img with can have cid containing @ and shouldn't be escaped")
+
+    def test_keep_zws_empty_inline_attribute(self):
+        # The editor needs this attribute to put the ZWS back in the empty inline on load.
+        html = '<span data-oe-zws-empty-inline=""></span>'
+        self.assertEqual(html_sanitize(html, sanitize_attributes=True), html)
 
     # ms office is currently not supported, have to find a way to support it
     # def test_30_email_msoffice(self):
@@ -420,7 +448,7 @@ class TestSanitizer(BaseCase):
 
 
 @tagged('mail_sanitize')
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestHtmlTools(BaseCase):
     """ Test some of our generic utility functions about html """
 
@@ -650,7 +678,7 @@ class TestHtmlTools(BaseCase):
 
 
 @tagged('mail_tools')
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestEmailTools(BaseCase):
     """ Test some of our generic utility functions for emails """
 
@@ -1033,7 +1061,7 @@ class TestEmailTools(BaseCase):
                 )
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestMailTools(BaseCase):
     """ Test mail utility methods. """
 

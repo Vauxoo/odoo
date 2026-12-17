@@ -1,4 +1,5 @@
 import json
+from collections import defaultdict
 
 from werkzeug.urls import url_encode
 from odoo import api, models, fields
@@ -8,8 +9,6 @@ from odoo.tools.float_utils import json_float_round
 from odoo.addons.l10n_eg_edi_eta.lib.eta_client import ETAClient
 from odoo.addons.l10n_eg_edi_eta.models.eta_submission import ETA_SUBMISSION_STATES
 
-
-ETA_INVOICE_SENDING_BATCH_SIZE = 10
 
 ETA_INVOICE_SUBMISSION_STATES = ETA_SUBMISSION_STATES + [('to_send', 'To Send')]
 
@@ -138,13 +137,9 @@ class AccountMove(models.Model):
         if eg_moves.company_id.filtered(lambda c: c.l10n_eg_edi_api_mode == 'demo'):
             raise UserError(self.env._("Cannot fetch PDF if the invoice company's ETA API mode is in Demo."))
 
-        access_data = self._l10n_eg_eta_get_access_token()
-        if access_data.get('error'):
-            raise UserError(self.env._("Failed to authenticate with the ETA server. Please verify your ETA credentials!"))
-
-        access_token = access_data.get('access_token')
         moves_failed_to_fetch = self.env['account.move']
         for move in eg_moves:
+            access_token = move._l10n_eg_edi_get_access_token()
             if not move._l10n_eg_get_eta_invoice_pdf(access_token):
                 moves_failed_to_fetch |= move
 
@@ -217,7 +212,6 @@ class AccountMove(models.Model):
                 invoice.message_post(body=self.env._("Success: Invoice signed for ETA"))
 
         self.env['ir.attachment'].create(attachments_to_create)
-        self.invalidate_recordset(fnames=['l10n_eg_eta_json_doc_file'])
 
         if invoices_to_sign:
             return drive_id.action_sign_invoices(invoices_to_sign)
@@ -248,29 +242,23 @@ class AccountMove(models.Model):
     # Account move send validations
     # ===================================================
 
-    def _get_l10n_eg_edi_alerts(self):
+    def _get_l10n_eg_edi_alerts(self, check_signed=True):
         alerts = {}
 
-        if (companies := self.company_id) and len(companies) > 1:
-            alerts.update({
-                'eg_eta_edi_multiple_companiesbranch partner': {
-                    'level': 'danger',
-                    'message': self.env._(
-                        """Only invoices from one company can be signed at a time.
-                        Please select invoices from a single company to sign and send to ETA.""",
-                    ),
-                },
-            })
-        elif companies.l10n_eg_edi_api_mode != 'demo' and (
-            not companies.l10n_eg_client_identifier or not companies.l10n_eg_client_secret
+        if companies := self.company_id.filtered(
+            lambda c: (
+                c.l10n_eg_edi_api_mode != "demo"
+                and (not c.l10n_eg_client_identifier or not c.l10n_eg_client_secret)
+            ),
         ):
             alerts.update({
                 'eg_eta_edi_no_client_id_secret': {
                     'level': 'danger',
                     'message': self.env._(
-                        "Please configure Client ID and Secret Key for the company %s.",
-                        companies[0].name,
+                        "Please configure Client ID and Secret Key for the Company(s)."
                     ),
+                    'action_text': self.env._("View Company(s)"),
+                    'action': companies._get_records_action(),
                 },
             })
 
@@ -281,7 +269,7 @@ class AccountMove(models.Model):
                 'eg_eta_edi_missing_company_address': {
                     'level': 'danger',
                     'message': self.env._("Please fill in the address details for the following Journal Branches"),
-                    'action_text': self.env._("view branches"),
+                    'action_text': self.env._("View branches"),
                     'action': missing_branch_details._get_records_action(),
                 },
             })
@@ -338,7 +326,23 @@ class AccountMove(models.Model):
                 },
             })
 
-        if lines_without_product := amls_to_check.filtered(lambda line: not line.product_id):
+        # Negative lines are not sent as invoice lines, so they need no product, ETA code or weight.
+        amls_sent_as_lines = amls_to_check.filtered(
+            lambda line: line.currency_id.compare_amounts(line.price_subtotal, 0.0) >= 0,
+        )
+
+        lines_without_product = self.env['account.move.line']
+        invalid_line_names = self.env['account.move.line']
+        products_without_code = self.env['product.product']
+        for line in amls_sent_as_lines:
+            if not line.product_id:
+                lines_without_product |= line
+            elif not (line.product_id.l10n_eg_eta_code or line.product_id.barcode):
+                products_without_code |= line.product_id
+            if len(line.name or '') > 500:
+                invalid_line_names |= line
+
+        if lines_without_product:
             alerts.update({
                 'eg_eta_edi_lines_without_product': {
                     'level': 'danger',
@@ -348,7 +352,7 @@ class AccountMove(models.Model):
                 },
             })
 
-        if invalid_line_names := amls_to_check.filtered(lambda line: len(line.name or '') > 500):
+        if invalid_line_names:
             alerts.update({
                 'eg_eta_edi_lines_with_invalid_name': {
                     'level': 'danger',
@@ -361,7 +365,7 @@ class AccountMove(models.Model):
                 },
             })
 
-        if products_without_code := amls_to_check.product_id.filtered(lambda p: not (p.l10n_eg_eta_code or p.barcode)):
+        if products_without_code:
             alerts.update({
                 'eg_eta_edi_lines_without_product': {
                     'level': 'danger',
@@ -373,13 +377,92 @@ class AccountMove(models.Model):
                 },
             })
 
-        if unsigned_moves := self.filtered(lambda inv: not inv.l10n_eg_is_signed):
+        def has_negative_line_left_with_taxes(move):
+            _base_lines, negative_base_lines = move._l10n_eg_edi_get_base_lines()
+            return any(
+                not move.company_currency_id.is_zero(
+                    base_line['tax_details']['total_included'] - base_line['tax_details']['total_excluded'],
+                )
+                for base_line in negative_base_lines
+            )
+
+        # extraDiscountAmount is applied after taxes: a negative line left there with VAT would not lower the VAT sent.
+        if moves_with_taxed_negative_lines := self.filtered(has_negative_line_left_with_taxes):
+            alerts.update({
+                'eg_eta_edi_negative_lines_with_taxes': {
+                    'level': 'danger',
+                    'message': self.env._(
+                        "A negative line with taxes could not be deducted from the other lines, because no other "
+                        "line carries the same taxes or because it exceeds their total. Please align the taxes of "
+                        "these invoices.",
+                    ),
+                    'action_text': self.env._("View Invoices"),
+                    'action': moves_with_taxed_negative_lines._get_records_action(),
+                },
+            })
+
+        if check_signed and (unsigned_moves := self.filtered(lambda inv: not inv.l10n_eg_is_signed)):
             alerts.update({
                 'eg_eta_edi_moves_not_signed': {
                     'level': 'danger',
                     'message': self.env._("Invoice needs to be signed before ETA submission."),
                     'action_text': self.env._("View Invoices"),
                     'action': unsigned_moves._get_records_action(),
+                },
+            })
+
+        export_moves = self.filtered(lambda m: m._l10n_eg_eta_is_export())
+
+        if products_with_invalid_weight := amls_sent_as_lines.filtered(
+            lambda line: line.move_id in export_moves
+        ).product_id.filtered(lambda p: p.type == 'consu' and p.weight <= 0):
+            message = self.env._(
+                "All product weights must be greater than 0 for export invoices, as required by the Egyptian Tax Authority (ETA). "
+                "Please update the weight on the product form to proceed."
+            )
+            if not self.env.user.has_group('uom.group_uom'):
+                message += self.env._(
+                    " Make sure to enable the use of Units of Measure in the accounting settings in order to display the weight on products."
+                )
+            alerts.update({
+                'eg_eta_edi_export_products_with_invalid_weight': {
+                    'level': 'danger',
+                    'message': message,
+                    'action_text': self.env._("View Products"),
+                    'action': products_with_invalid_weight.product_tmpl_id._get_records_action(),
+                },
+            })
+
+        if moves_without_delivery_date := export_moves.filtered(lambda m: not m.delivery_date):
+            alerts.update({
+                'eg_eta_edi_export_no_delivery_date': {
+                    'level': 'danger',
+                    'message': self.env._("Please set the delivery date."),
+                    'action_text': self.env._("View Invoices"),
+                    'action': moves_without_delivery_date._get_records_action(),
+                },
+            })
+
+        export_notes = self.filtered(lambda m: m._get_l10n_eg_eta_document_type() in ('ec', 'ed'))
+
+        if notes_without_origin := export_notes.filtered(lambda m: not m._l10n_eg_eta_get_origin_move()):
+            alerts.update({
+                'eg_eta_edi_export_note_without_origin': {
+                    'level': 'danger',
+                    'message': self.env._("Please create this export credit/debit note from the original export invoice."),
+                    'action_text': self.env._("View Invoices"),
+                    'action': notes_without_origin._get_records_action(),
+                },
+            })
+
+        notes_with_origin = export_notes.filtered(lambda m: m._l10n_eg_eta_get_origin_move())
+        if unsent_origins := notes_with_origin.filtered(lambda o: not o.l10n_eg_uuid):
+            alerts.update({
+                'eg_eta_edi_export_origin_not_sent': {
+                    'level': 'danger',
+                    'message': self.env._("Please send the original export invoices to the ETA first."),
+                    'action_text': self.env._("View Invoices"),
+                    'action': unsent_origins._get_records_action(),
                 },
             })
 
@@ -422,11 +505,20 @@ class AccountMove(models.Model):
         )
 
     def _get_l10n_eg_eta_document_type(self):
-        return {
+        document_type = {
             'out_invoice': 'd' if self._fields.get('debit_origin_id') and self.debit_origin_id else 'i',
             'out_refund': 'c',
             'in_refund': 'd',
         }.get(self.move_type, '')
+        if self._l10n_eg_eta_is_export() and document_type:
+            document_type = f"e{document_type}"  # For export type (ei / ec / ed)
+        return document_type
+
+    def _l10n_eg_eta_is_export(self):
+        return self.partner_id.commercial_partner_id.country_code != 'EG'
+
+    def _l10n_eg_eta_get_origin_move(self):
+        return self.reversed_entry_id or (self._fields.get('debit_origin_id') and self.debit_origin_id)  # noqa: OLS03028
 
     def _generate_l10n_eg_edi_json(self, is_demo=False):
 
@@ -457,12 +549,9 @@ class AccountMove(models.Model):
 
         self.ensure_one()
         AccountTax = self.env['account.tax']
-        base_amls = self.line_ids.filtered(lambda line: line.display_type == 'product')
-        base_lines = [self._prepare_product_base_line_for_taxes_computation(aml) for aml in base_amls]
-        tax_amls = self.line_ids.filtered('tax_repartition_line_id')
-        tax_lines = [self._prepare_tax_line_for_taxes_computation(aml) for aml in tax_amls]
-        AccountTax._add_tax_details_in_base_lines(base_lines, self.company_id)
-        AccountTax._round_base_lines_tax_details(base_lines, self.company_id, tax_lines=tax_lines)
+        base_lines, negative_base_lines = self._l10n_eg_edi_get_base_lines()
+        # The alerts block negative lines left over with VAT, so these lines have none.
+        extra_discount_amount = -sum(base_line['tax_details']['total_included'] for base_line in negative_base_lines)
 
         base_lines_aggregated_values = AccountTax._aggregate_base_lines_tax_details(base_lines, grouping_function_base_line)
         invoice_line_data, totals = self._l10n_eg_eta_prepare_invoice_lines_data(base_lines_aggregated_values)
@@ -478,10 +567,11 @@ class AccountMove(models.Model):
         values_per_grouping_key = AccountTax._aggregate_base_lines_aggregated_values(base_lines_aggregated_values)
 
         date_string = self.invoice_date.strftime('%Y-%m-%dT%H:%M:%SZ')
+        document_type = self._get_l10n_eg_eta_document_type()
         eta_invoice = {
             'issuer': self._l10n_eg_eta_prepare_address_data(self.journal_id.l10n_eg_branch_id, issuer=True),
             'receiver': self._l10n_eg_eta_prepare_address_data(self.partner_id),
-            'documentType': self._get_l10n_eg_eta_document_type(),
+            'documentType': document_type,
             'documentTypeVersion': '1.0',
             'dateTimeIssued': date_string,
             'taxpayerActivityCode': self.journal_id.l10n_eg_activity_type_id.code,
@@ -498,18 +588,99 @@ class AccountMove(models.Model):
             'totalDiscountAmount': self._l10n_eg_edi_round(totals['discount_total']),
             'totalSalesAmount': self._l10n_eg_edi_round(totals['total_price_subtotal_before_discount']),
             'netAmount': self._l10n_eg_edi_round(sum(x['base_amount'] for x in values_per_grouping_key_total_amount.values())),
-            'totalAmount': self._l10n_eg_edi_round(sum(x['base_amount'] + x['tax_amount'] for x in values_per_grouping_key_total_amount.values())),
-            'extraDiscountAmount': 0.0,
+            'totalAmount': self._l10n_eg_edi_round(
+                sum(x['base_amount'] + x['tax_amount'] for x in values_per_grouping_key_total_amount.values())
+                - extra_discount_amount,
+            ),
+            'extraDiscountAmount': self._l10n_eg_edi_round(extra_discount_amount),
             'totalItemsDiscountAmount': 0.0,
         }
         if self.ref:
             eta_invoice['purchaseOrderReference'] = self.ref
         if self.invoice_origin:
             eta_invoice['salesOrderReference'] = self.invoice_origin
+        if document_type in ['ec', 'ed'] and (origin := self._l10n_eg_eta_get_origin_move()):
+            eta_invoice['references'] = [origin.l10n_eg_uuid]
+        if document_type in ['i', 'ei', 'ec', 'ed'] and self.delivery_date:
+            eta_invoice['serviceDeliveryDate'] = self.delivery_date.strftime('%Y-%m-%d')
         # If the invoice is being generated in test mode, append a dummy signature to it
         if is_demo:
             eta_invoice['signatures'] = [{'i': 'i'}]
         return eta_invoice
+
+    def _l10n_eg_edi_get_base_lines(self):
+        """ :return: The base lines sent as invoice lines, and the negative lines that could not be placed on them. """
+        self.ensure_one()
+        AccountTax = self.env['account.tax']
+        base_amls = self.line_ids.filtered(lambda line: line.display_type == 'product')
+        base_lines = [self._prepare_product_base_line_for_taxes_computation(aml) for aml in base_amls]
+        tax_amls = self.line_ids.filtered('tax_repartition_line_id')
+        tax_lines = [self._prepare_tax_line_for_taxes_computation(aml) for aml in tax_amls]
+        AccountTax._add_tax_details_in_base_lines(base_lines, self.company_id)
+        AccountTax._round_base_lines_tax_details(base_lines, self.company_id, tax_lines=tax_lines)
+        return self._l10n_eg_edi_dispatch_negative_lines(base_lines)
+
+    def _l10n_eg_edi_dispatch_negative_lines(self, base_lines):
+        """ ETA only accepts positive invoice lines. Each negative line, down payment deductions included, is placed on
+        the positive lines before taxes, so the VAT is lowered too, which extraDiscountAmount cannot do:
+        1. A negative quantity lowers the quantity of a line with the same product, price, discount and taxes.
+        2. Else, it is split as a discount over the lines with the same product and taxes, the lines it discounts.
+        3. Else, it is split as a discount over the lines with the same taxes.
+
+        :param base_lines: The base lines of the invoice, with their tax details.
+        :return: The positive base lines, and the negative lines that could not be placed.
+        """
+        self.ensure_one()
+        AccountTax = self.env['account.tax']
+        index_per_line = {base_line['record']: index for index, base_line in enumerate(base_lines)}
+
+        def is_negative(base_line):
+            return self.currency_id.compare_amounts(base_line['tax_details']['raw_total_excluded_currency'], 0.0) < 0
+
+        def dispatch(lines_to_group, grouping_function):
+            base_lines_per_key = defaultdict(list)
+            for base_line in lines_to_group:
+                base_lines_per_key[grouping_function(base_line)].append(base_line)
+
+            new_base_lines = []
+            for group_base_lines in base_lines_per_key.values():
+                has_negative_line = any(is_negative(base_line) for base_line in group_base_lines)
+                group_total = sum(
+                    base_line['tax_details']['raw_total_excluded_currency'] for base_line in group_base_lines
+                )
+                # Negative lines larger than the positive ones would leave a negative line once split: keep them whole.
+                if not has_negative_line or self.currency_id.compare_amounts(group_total, 0.0) < 0:
+                    new_base_lines += group_base_lines
+                    continue
+                group_base_lines = AccountTax._dispatch_global_discount_lines(group_base_lines, self.company_id)
+                AccountTax._squash_global_discount_lines(group_base_lines, self.company_id)
+                new_base_lines += group_base_lines
+            return new_base_lines
+
+        base_lines = AccountTax._dispatch_return_of_merchandise_lines(base_lines, self.company_id)
+        AccountTax._squash_return_of_merchandise_lines(base_lines, self.company_id)
+        # Marked after the returns, so the excess of a return larger than its line is split too. As in l10n_mx_edi, a
+        # negative down payment is a discount, while a sale discount line is positive on a credit note and stays a line.
+        for base_line in base_lines:
+            base_line['special_type'] = 'global_discount' if is_negative(base_line) else False
+        base_lines = dispatch(base_lines, lambda base_line: (base_line['product_id'], base_line['tax_ids']))
+        base_lines = dispatch(base_lines, lambda base_line: base_line['tax_ids'])
+        # The dispatch regroups the lines: send them in the invoice order.
+        base_lines.sort(key=lambda base_line: index_per_line[base_line['record']])
+        positive_base_lines = []
+        negative_base_lines = []
+        for base_line in base_lines:
+            if is_negative(base_line):
+                negative_base_lines.append(base_line)
+            elif (
+                base_line['return_of_merchandise_base_lines']
+                and base_line['product_uom_id'].is_zero(base_line['quantity'])
+            ):
+                # Nothing is left to declare on a line whose whole quantity was returned.
+                continue
+            else:
+                positive_base_lines.append(base_line)
+        return positive_base_lines, negative_base_lines
 
     def _l10n_eg_eta_prepare_invoice_lines_data(self, base_lines_aggregated_values):
         self.ensure_one()
@@ -518,28 +689,38 @@ class AccountMove(models.Model):
             'discount_total': 0.0,
             'total_price_subtotal_before_discount': 0.0,
         }
+        weight_uom = self.env['product.template']._get_weight_uom_id_from_ir_config_parameter()
         for base_line, aggregated_values in base_lines_aggregated_values:
             line = base_line['record']
             tax_details = base_line['tax_details']
-            has_full_line_discount = float_compare(line.discount, 100.00, precision_digits=2)
+            has_full_line_discount = float_compare(line.discount, 100.00, precision_digits=2) == 0
+            # ETA needs positive quantities and prices: -1 x -10 is sent as 1 x 10.
+            quantity = abs(base_line['quantity'])
+            # The tax details also hold the split discounts, so the amount sold starts from the line, minus its returns.
+            sold_balance = abs(line.balance) + sum(
+                sub_base_line['tax_details']['total_excluded'] + sub_base_line['tax_details']['delta_total_excluded']
+                for sub_base_line in base_line['return_of_merchandise_base_lines']
+            )
             price_unit = (
-                (line.quantity and has_full_line_discount)
+                (line.quantity and not has_full_line_discount)
                 and self._l10n_eg_edi_round(abs((line.balance / line.quantity) / (1 - (line.discount / 100.0))))
-                or line.price_unit
+                or abs(line.price_unit)
             )
             price_subtotal_before_discount = (
-                has_full_line_discount
-                and self._l10n_eg_edi_round(abs(line.balance / (1 - (line.discount / 100))))
-                or self._l10n_eg_edi_round(price_unit * line.quantity)
+                not has_full_line_discount
+                and self._l10n_eg_edi_round(sold_balance / (1 - (line.discount / 100)))
+                or self._l10n_eg_edi_round(price_unit * quantity)
             )
-            discount_amount = self._l10n_eg_edi_round(price_subtotal_before_discount - abs(line.balance))
+            # The tax details include the discounts split on this line, unlike line.balance.
+            net_total = self._l10n_eg_edi_round(tax_details['total_excluded'] + tax_details['delta_total_excluded'])
+            discount_amount = self._l10n_eg_edi_round(price_subtotal_before_discount - net_total)
             item_code = line.product_id.l10n_eg_eta_code or line.product_id.barcode or ''
             lines.append({
                 'description': line.with_context(display_default_code=False).label,
                 'itemType': item_code.startswith('EG') and 'EGS' or 'GS1',
                 'itemCode': item_code,
                 'unitType': line.product_uom_id.l10n_eg_unit_code_id.code,
-                'quantity': line.quantity,
+                'quantity': quantity,
                 'internalCode': line.product_id.default_code or '',
                 'valueDifference': 0.0,
                 'totalTaxableFees': 0.0,
@@ -549,7 +730,8 @@ class AccountMove(models.Model):
                     'amountEGP': price_unit,
                 },
                 'discount': {
-                    'rate': line.discount,
+                    # ETA skips the rate * salesTotal check at rate 0, so the amount can include the split lines.
+                    'rate': 0.0 if base_line.get('discount_base_lines') else self._l10n_eg_edi_round(line.discount),
                     'amount': discount_amount,
                 },
                 'taxableItems': [
@@ -563,14 +745,22 @@ class AccountMove(models.Model):
                     if grouping_key
                 ],
                 'salesTotal': price_subtotal_before_discount,
-                'netTotal': self._l10n_eg_edi_round(tax_details['total_excluded'] + tax_details['delta_total_excluded']),
+                'netTotal': net_total,
                 'total': self._l10n_eg_edi_round(tax_details['total_included']),
             })
             totals['discount_total'] += discount_amount
             totals['total_price_subtotal_before_discount'] += price_subtotal_before_discount
             if self.currency_id != self.env.ref('base.EGP'):
                 lines[-1]['unitValue']['currencyExchangeRate'] = self._l10n_eg_edi_round(self._l10n_eg_edi_exchange_currency_rate())
-                lines[-1]['unitValue']['amountSold'] = line.price_unit
+                lines[-1]['unitValue']['amountSold'] = abs(line.price_unit)
+            if self._l10n_eg_eta_is_export():
+                quantity = line.product_uom_id._compute_quantity(quantity, line.product_id.uom_id, round=False)
+                weight_quantity = 0.01 if line.product_id.type != 'consu' else line.product_id.weight * quantity
+                lines[-1]['weightUnitType'] = {
+                    self.env.ref('uom.product_uom_kgm'): 'KGM',
+                    self.env.ref('uom.product_uom_lb'): 'LB',
+                }.get(weight_uom)
+                lines[-1]['weightQuantity'] = self._l10n_eg_edi_round(weight_quantity)
         return lines, totals
 
     def _l10n_eg_eta_prepare_address_data(self, partner, issuer=False):
@@ -598,16 +788,19 @@ class AccountMove(models.Model):
         """
         ETA Supports sending multiple invoices to it and they send back a response containing results
         for all the invoices sent to it.
-        So we send multiple invoices to ETA in a fix batch size and process their responses.
+        So we send multiple invoices to ETA in a fix batch size and process their responses, grouped by company, since
+        the client id and secret will be different for each company.
+        The access token is stored on the company and reused until it is about to expire.
         """
-        for i in range(0, len(self.ids), ETA_INVOICE_SENDING_BATCH_SIZE):
-            batch = self[i:i + ETA_INVOICE_SENDING_BATCH_SIZE]
-            if error := batch._l10n_eg_eta_send_invoice(notify=notify):
+        for invoices in self.grouped('company_id').values():
+            if error := invoices._l10n_eg_eta_send_invoice(notify=notify):
                 return error
 
     def _l10n_eg_eta_send_invoice(self, notify=False):
-        if (access_data := self._l10n_eg_eta_get_access_token()) and access_data.get('error'):
-            return access_data
+        """Submit the invoices to ETA and process the response. Returns the error payload, if any."""
+        access_token, error_message = self.company_id._l10n_eg_edi_eta_get_access_token()
+        if error_message:
+            return {'error': error_message}
         request_invoices = {
             inv.id: json.loads(inv.l10n_eg_eta_json_doc_file.content)['request']
             for inv in self
@@ -617,14 +810,14 @@ class AccountMove(models.Model):
             ensure_ascii=False,
             indent=4,
         ).encode('utf-8')
-        headers = self._l10n_eg_edi_prepare_headers(access_data.get('access_token'))
+        headers = self._l10n_eg_edi_prepare_headers(access_token)
         client = ETAClient(
-            is_production=self.l10n_eg_edi_api_mode == 'production'
+            is_production=self.company_id.l10n_eg_edi_api_mode == 'production'
         )
 
         content = client.submit_invoices(
             body=body,
-            headers=headers
+            headers=headers,
         )
 
         data = json.loads(content)
@@ -675,7 +868,6 @@ class AccountMove(models.Model):
         invoice_json = json.loads(self.l10n_eg_eta_json_doc_file.content)
         invoice_json['response'] = response
         self.l10n_eg_eta_json_doc_file = BinaryBytes(json.dumps(invoice_json).encode())
-        self.invalidate_recordset(fnames=['l10n_eg_eta_json_doc_file'])
         if success:
             # If the submission is successful, store the JSON in attachments
             self.env['ir.attachment'].create({
@@ -744,22 +936,16 @@ class AccountMove(models.Model):
         for move in eg_moves:
             if move.l10n_eg_edi_api_mode == 'demo':
                 move._l10n_eg_edi_post_cancel(cancel_reason, notify)
-            else:
-                move._l10n_eg_edi_process_cancel_invoice(cancel_reason, notify)
+                continue
+            access_token = move._l10n_eg_edi_get_access_token()
+            move._l10n_eg_edi_process_cancel_invoice(cancel_reason, access_token, notify)
 
-    def _l10n_eg_edi_process_cancel_invoice(self, cancel_reason, notify=False):
+    def _l10n_eg_edi_process_cancel_invoice(self, cancel_reason, access_token, notify=False):
         self.ensure_one()
-        access_data = self._l10n_eg_eta_get_access_token()
-        if error := access_data.get('error'):
-            raise UserError(self.env._(
-                "Error occured while fetching access token: [%(code)s] %(message)s",
-                code=error.get('code'),
-                message=error.get('message'),
-            ))
         if self.l10n_eg_edi_submission_state == 'cancel':
             raise UserError(self.env._("Cannot cancel an invoice which is already cancelled !"))
 
-        headers = self._l10n_eg_edi_prepare_headers(access_data.get('access_token'))
+        headers = self._l10n_eg_edi_prepare_headers(access_token)
         body = json.dumps({'status': 'cancelled', 'reason': cancel_reason}).encode()
 
         client = ETAClient(
@@ -773,7 +959,7 @@ class AccountMove(models.Model):
         )
 
         data = json.loads(content or "{}")
-        if data.get('error'):
+        if isinstance(data, dict) and data.get('error'):
             error = data.get('error', {})
             raise UserError(self.env._(
                 "Error occured when trying to cancel invoice: [%(code)s] %(message)s",
@@ -808,29 +994,20 @@ class AccountMove(models.Model):
     # EDI API Methods
     # ===================================================
 
+    def _l10n_eg_edi_get_access_token(self):
+        """Return the ETA access token of the invoice's company, raising a UserError if it can't be obtained."""
+        self.ensure_one()
+        access_token, error_message = self.company_id._l10n_eg_edi_eta_get_access_token()
+        if error_message:
+            raise UserError(self.env._(
+                "Error occurred while fetching the ETA access token: %s",
+                error_message,
+            ))
+        return access_token
+
     @api.model
     def _l10n_eg_edi_prepare_headers(self, bearer_token):
         return {
             'Content-Type': 'application/json',
             'Authorization': f'Bearer {bearer_token}',
         }
-
-    def _l10n_eg_eta_get_access_token(self):
-        user = self.company_id.sudo().l10n_eg_client_identifier
-        secret = self.company_id.sudo().l10n_eg_client_secret
-        headers = {'Content-Type': 'application/x-www-form-urlencoded'}
-        body = {'grant_type': 'client_credentials', 'client_id': user, 'client_secret': secret}
-
-        client = ETAClient(
-            is_production=self.l10n_eg_edi_api_mode == 'production',
-        )
-
-        content = client.get_access_token(
-            body=body,
-            headers=headers,
-        )
-
-        data = json.loads(content)
-        if data.get('error'):
-            return data
-        return {'access_token': data.get('access_token')}

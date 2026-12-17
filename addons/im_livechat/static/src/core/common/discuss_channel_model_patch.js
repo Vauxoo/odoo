@@ -15,11 +15,9 @@ const discussChannelPatch = {
         this.chatbot_message_ids = fields.Many("chatbot.message", {
             inverse: "discuss_channel_id",
         });
-        this.sortedChatbotMessages = fields.Many("chatbot.message", {
-            compute() {
-                return [...this.chatbot_message_ids].sort((a, b) => a.id - b.id);
-            },
-        });
+        this.sortedChatbotMessages = this.computedShallowEqual(() =>
+            [...this.chatbot_message_ids].sort((a, b) => a.id - b.id)
+        );
         this.chatbot_current_step_id = fields.One("chatbot.script.step");
         this.onChange(
             () => [this.chatbot_current_step_id],
@@ -58,14 +56,16 @@ const discussChannelPatch = {
         this.livechat_outcome = undefined;
         this.livechat_note = fields.Html();
         /** @type {string|undefined} */
-        this.livechatNoteText = fields.Attr(undefined, {
-            compute() {
-                if (this.livechat_note !== undefined) {
-                    return convertBrToLineBreak(this.livechat_note || "");
+        this.livechatNoteText = undefined;
+        this.onChange(
+            () => [this.livechat_note],
+            function onChangeLivechatNote(livechat_note) {
+                if (livechat_note !== undefined) {
+                    this.livechatNoteText = convertBrToLineBreak(livechat_note || "");
                 }
-                return this.livechatNoteText;
             },
-        });
+            { immediate: true }
+        );
         this.livechatVisitorMember = this.computed(() => {
             if (this.channel_type !== "livechat") {
                 return;
@@ -73,6 +73,18 @@ const discussChannelPatch = {
             return [...this.channel_member_ids]
                 .sort((a, b) => a.id - b.id)
                 .find((member) => member.livechat_member_type === "visitor");
+        });
+        this.livechatWelcomeMessage = this.computed(() => this.computeLivechatWelcomeMessage());
+        this.storeAsActiveVisitorLivechats = fields.One("Store", {
+            /** @this {import("models").DiscussChannel} */
+            compute() {
+                return this.channel_type === "livechat" &&
+                    !this.livechat_end_dt &&
+                    (this.self_member_id?.eq(this.livechatVisitorMember) || this.isTransient)
+                    ? this.store
+                    : null;
+            },
+            inverse: "activeVisitorLivechats",
         });
         /** @type {import("@web/core/network/rpc").RPCError|import("@web/core/network/rpc").ConnectionLostError|import("@web/core/network/rpc").ConnectionAbortedError|undefined} */
         this.chatbotTriggerFailedError = undefined;
@@ -128,6 +140,8 @@ const discussChannelPatch = {
             ? formatList(memberNames, { style: "standard-narrow" })
             : super.computedDisplayName;
     },
+    /** @returns {import("models").Message|undefined} */
+    computeLivechatWelcomeMessage() {},
     get isHideUntilNewMessageSupported() {
         if (this.livechat_end_dt) {
             return false;

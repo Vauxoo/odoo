@@ -10,7 +10,7 @@ patch(DiscussClientAction.prototype, {
         const url = new URL(location.href);
         url.searchParams.delete("email_token");
         window.history.replaceState(window.history.state, null, url.toString());
-        window.addEventListener("popstate", () => this.restoreDiscussThread(this.action()));
+        window.addEventListener("popstate", () => this.restoreDiscussThread(this.props.action()));
     },
     /** @override */
     getActiveId() {
@@ -36,7 +36,8 @@ patch(DiscussClientAction.prototype, {
         }
         // The initial thread comes from the server store rather than a
         // `setAsDiscussThread()` call, so the sidebar tab should be setup explicitlty.
-        this.store.discuss.sidebarState.activeTab = channel.primaryMessagingMenuTab;
+        this.store.discuss.sidebarState.activeTab =
+            channel.primaryMessagingMenuTab ?? this.store.messagingMenu.channelTab;
         if (this.store.is_welcome_page_displayed && channel.invitationLink) {
             window.history.replaceState(
                 window.history.state,

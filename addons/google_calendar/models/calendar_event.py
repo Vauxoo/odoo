@@ -1,5 +1,6 @@
 # Part of Odoo. See LICENSE file for full copyright and licensing details.
 import datetime
+import json
 from uuid import uuid4
 
 from dateutil.parser import parse
@@ -22,6 +23,9 @@ class CalendarEvent(models.Model):
         'Google Calendar Event Id', compute='_compute_google_id', store=True, readonly=False)
     guests_readonly = fields.Boolean(
         'Guests Event Modification Permission', default=False)
+    google_resources = fields.Char("Google Resources",
+        help="This field stores event attendees that are considered as resources in Google Calendar.\n"
+             "It ensures that they are included back in the event when syncing Odoo with Google Calendar.")
     videocall_source = fields.Selection(selection_add=[('google_meet', 'Google Meet')], ondelete={'google_meet': 'set discuss'})
 
     def _get_calendar_id_domain(self):
@@ -60,18 +64,21 @@ class CalendarEvent(models.Model):
 
     @api.model
     def _restart_google_sync(self):
-        self.env['calendar.event'].search(self._get_sync_domain()).write({
-            'need_sync': True,
-        })
+        events = self.env['calendar.event'].search(self._get_sync_domain())
+        events.write({'need_sync': True})
+        events._check_alarm_ids_sync_limit()
 
     @api.model_create_multi
     def create(self, vals_list):
         description_context = self.env.context.get('skip_contact_description', False)
         notify_context = self.env.context.get('dont_notify', False)
-        return super(CalendarEvent, self.with_context(dont_notify=notify_context, skip_contact_description=description_context)).create([
+        events = super(CalendarEvent, self.with_context(dont_notify=notify_context, skip_contact_description=description_context)).create([
             dict(vals, need_sync=False) if vals.get('recurrence_id') or vals.get('recurrency') else vals
             for vals in vals_list
         ])
+        if any('alarm_ids' in vals for vals in vals_list):
+            events._check_alarm_ids_sync_limit()
+        return events
 
     @api.model
     def _check_values_to_sync(self, values):
@@ -105,10 +112,25 @@ class CalendarEvent(models.Model):
         notify_context = self.env.context.get('dont_notify', False)
         if not notify_context and ([self.env.user.id != record.user_id.id for record in self]):
             self._check_modify_event_permission(vals)
+        previous_alarms_per_event = {event.id: event.alarm_ids for event in self} if 'alarm_ids' in vals else {}
         res = super(CalendarEvent, self.with_context(dont_notify=notify_context)).write(vals)
+        if previous_alarms_per_event:
+            # Only check events whose alarms actually changed (Google -> Odoo sync only logs on Google alarms update).
+            events_to_check = self.filtered(lambda event: event.alarm_ids != previous_alarms_per_event[event.id])
+            events_to_check._check_alarm_ids_sync_limit()
         if recurrence_update_setting == 'all_events' and len(self) == 1 and vals.keys() & self._get_google_synced_fields():
             self.recurrence_id.need_sync = True
         return res
+
+    def _check_alarm_ids_sync_limit(self):
+        """ Google Calendar only accepts up to 5 reminders per event.
+        Log a message on every synced event in self that exceeds this limit.
+        """
+        synced_events_over_limit = self.filtered(
+            lambda event: len(event.alarm_ids) > 5 and event._get_event_user().is_google_calendar_synced())
+        if synced_events_over_limit:
+            body = _("This event has more than 5 reminders, only the first 5 will be synced to Google Calendar.")
+            synced_events_over_limit._message_log_batch(bodies={event.id: body for event in synced_events_over_limit})
 
     def _check_modify_event_permission(self, values):
         """ Check if event modification attempt by attendee is valid to avoid duplicate events creation. """
@@ -145,6 +167,7 @@ class CalendarEvent(models.Model):
             '|',
                 ('partner_ids.user_ids', 'in', self.env.user.id),
                 ('calendar_id', 'in', self.env.user.writable_calendar_ids.ids),
+            ('user_id', '!=', False),
             ('stop', '>', lower_bound),
             ('start', '<', upper_bound),
             # Do not sync events that follow the recurrence, they are already synced at recurrence creation
@@ -153,6 +176,12 @@ class CalendarEvent(models.Model):
 
     @api.model
     def _odoo_values(self, google_event, calendar, default_reminders=()):
+        """ Convert the google event record to a set of values that can be used to create or update an Odoo event.
+
+        Side effect note: To prevent alarm duplication when importing multiple events in a single transaction, we create
+        the alarm record directly within this call so that other events can be linked to it. If the sync process fails,
+        the transaction will be rolled back and the alarm record will not be committed (see _odoo_reminders_commands)
+        """
         if google_event.is_cancelled():
             return {'active': False}
 
@@ -165,7 +194,7 @@ class CalendarEvent(models.Model):
         if not reminder_command:
             reminder_command = reminders.get('useDefault') and default_reminders or ()
         alarm_commands = self._odoo_reminders_commands(reminder_command)
-        attendee_commands, partner_commands = self._odoo_attendee_commands(google_event)
+        attendee_commands, partner_commands, resources_commands = self._odoo_attendee_commands(google_event)
         related_event = self.search([('google_id', '=', google_event.id)], limit=1)
         name = google_event.summary or related_event and related_event.name or _("(No title)")
         values = {
@@ -179,7 +208,8 @@ class CalendarEvent(models.Model):
             'recurrency': google_event.is_recurrent(),
             'videocall_location': google_event.get_meeting_url(),
             'show_as': 'free' if google_event.is_available() else 'busy',
-            'guests_readonly': not bool(google_event.guestsCanModify)
+            'guests_readonly': not bool(google_event.guestsCanModify),
+            'google_resources': json.dumps(resources_commands) if resources_commands else False,
         }
         if owner := google_event.owner(self.env):
             values['user_id'] = owner.id
@@ -230,8 +260,9 @@ class CalendarEvent(models.Model):
     def _odoo_attendee_commands(self, google_event):
         attendee_commands = []
         partner_commands = []
+        resources_commands = []
         google_attendees = google_event.attendees or []
-        emails = [a.get('email') for a in google_attendees]
+        emails = [a.get('email') for a in google_attendees if not a.get('resource', False)]
         existing_attendees = self.env['calendar.attendee']
         if google_event.exists(self.env):
             event = google_event.get_odoo_event(self.env)
@@ -240,6 +271,9 @@ class CalendarEvent(models.Model):
         partners = self._get_sync_partner(emails)
         partners_by_email = {(p.email_normalized or p.email): p for p in partners}
         for google_attendee in google_attendees:
+            if google_attendee.get('resource'):
+                resources_commands += [{'email': google_attendee.get('email')}]
+                continue
             attendee_email = google_attendee.get('email')
             attendee_email_normalized = tools.email_normalize(attendee_email)
             if attendee_email in attendees_by_emails:
@@ -265,10 +299,15 @@ class CalendarEvent(models.Model):
             if email not in emails and email != self.env.user.email:
                 attendee_commands += [(2, odoo_attendee.id)]
                 partner_commands += [(3, odoo_attendee.partner_id.id)]
-        return attendee_commands, partner_commands
+        return attendee_commands, partner_commands, resources_commands
 
     @api.model
     def _odoo_reminders_commands(self, reminders=()):
+        """ Returns commands to link alarms to the event based on the reminders provided by google.
+
+        Side effect note: To avoid having to extract and deduplicate alarm commands later on, we simply create
+        missing alarms directly within this call. If the sync process fails, the transaction will be rolled back
+        and the alarm record will not be committed."""
         commands = []
         for reminder in reminders:
             alarm_type = 'email' if reminder.get('method') == 'email' else 'notification'
@@ -306,7 +345,13 @@ class CalendarEvent(models.Model):
                         reminder_type=alarm_type_label,
                         duration=duration,
                     )
-                commands += [(0, 0, {'duration': duration, 'interval': interval, 'name': name, 'alarm_type': alarm_type})]
+                alarm = self.env['calendar.alarm'].create({
+                    'duration': duration,
+                    'interval': interval,
+                    'name': name,
+                    'alarm_type': alarm_type,
+                })
+                commands += [(4, alarm.id)]
         return commands
 
     def action_mass_archive(self, recurrence_update_setting):
@@ -337,16 +382,21 @@ class CalendarEvent(models.Model):
             # Otherwise, if both 'date' and 'dateTime' are set, Google may not recognize it as a timed event
             start['dateTime'] = self.start.replace(tzinfo=datetime.UTC).isoformat()
             end['dateTime'] = self.stop.replace(tzinfo=datetime.UTC).isoformat()
+        # The Google Calendar API only accepts up to 5 reminders per event.
         reminders = [{
             'method': "email" if alarm.alarm_type == "email" else "popup",
             'minutes': alarm.duration_minutes
-        } for alarm in self.alarm_ids]
+        } for alarm in self.alarm_ids.sorted('id')[:5]]
 
         attendees = self.attendee_ids
         attendee_values = [{
             'email': attendee.partner_id.email_normalized,
             'responseStatus': attendee.state or 'needsAction',
         } for attendee in attendees if attendee.partner_id.email_normalized]
+        # We add back resources to the attendees list to ensure they are included in the Google event, even if they are not regular attendees.
+        if self.google_resources:
+            resources = json.loads(self.google_resources)
+            attendee_values += resources
         # We sort the attendees to avoid undeterministic test fails. It's not mandatory for Google.
         attendee_values.sort(key=lambda k: k['email'])
         values = {
@@ -427,6 +477,9 @@ class CalendarEvent(models.Model):
 
     def _should_be_synced(self):
         self.ensure_one()
+        # draft events (attendees not invited yet) are only synced once confirmed
+        if self._is_draft() and not self.google_id:
+            return False
         if self.calendar_id:
             # Only sync if the current user or the calendar owner has sync enabled
             user_calendar_sync_enabled = self.calendar_id.has_access('read') and self.calendar_id.calendar_user_id.google_sync_enabled
@@ -448,3 +501,8 @@ class CalendarEvent(models.Model):
         # specifically first (e.g.: mass selection from a list view) before deleting the calendar.
         self.write({'google_id': False})
         return super()._before_calendar_cascade_unlink()
+
+    def _creation_message(self):
+        if self.env.context.get('google_calendar_from_sync'):
+            return _('Calendar Event imported from Google')
+        return super()._creation_message()

@@ -113,6 +113,8 @@ export class PosTicketPrinterPlugin extends Plugin {
 
         iframe.contentWindow.focus();
         this._print(iframe.contentWindow);
+        // Keyboard events (barcode scanner) are only listened to on the POS document
+        iframe.blur();
     }
 
     /**
@@ -142,12 +144,13 @@ export class PosTicketPrinterPlugin extends Plugin {
     }
 
     async print({ printer, iframe, image = null }) {
-        const finalImage =
-            image ||
-            (this.setIframeSizeFromPrinter(iframe, printer) && (await this.generateImage(iframe)));
         let status;
         try {
-            status = await printer._instance.print(finalImage);
+            if (!image) {
+                await this.setIframeSizeFromPrinter(iframe, printer);
+                image = await this.generateImage(iframe);
+            }
+            status = await printer._instance.print(image);
         } catch {
             status = {
                 successful: false,
@@ -201,7 +204,7 @@ export class PosTicketPrinterPlugin extends Plugin {
         printer = this.defaultPrinter,
         fallbacks = this.config.receipt_printer_ids,
     } = {}) {
-        if (this.hasReceiptPrinters && this.config.other_devices && !printer) {
+        if (this.hasReceiptPrinters && !printer) {
             printer = await this.selectPrinter();
         }
 
@@ -285,9 +288,11 @@ export class PosTicketPrinterPlugin extends Plugin {
         order,
         formattedAmount,
         webFallback = true,
+        extraData = {},
     }) {
         const generator = this.getGenerator({ models: this.data.models, order });
         const data = generator.generateCashMoveData({ reason, translatedType, formattedAmount });
+        data.extra_data = { ...data.extra_data, ...extraData };
         const iframe = await this.generateIframe("point_of_sale.pos_cash_move_receipt", data);
         return await this.printWithFallback({ iframe, webFallback });
     }
@@ -319,23 +324,30 @@ export class PosTicketPrinterPlugin extends Plugin {
     /**
      * Changes use preparation printers via this.config.preparation_printer_ids
      */
-    async printOrderChanges({ order, opts = {}, printers = this.config.preparation_printer_ids }) {
+    async printOrderChanges({
+        order,
+        opts = {},
+        printers = this.config.preparation_printer_ids,
+        retryChanges = new Map(),
+    }) {
         let isPrinted = false;
         const unsuccessfulPrints = [];
-        const retryPrinters = new Set();
-        let rawChangeForRetry = null;
+        // Each printer has its own change (filtered on its categories) to print again on retry
+        const failedChanges = new Map();
 
         for (const printer of printers) {
             const template = opts.template || "point_of_sale.pos_order_change_receipt";
             const generator = this.getGenerator({ models: this.data.models, order });
             const categoryIds = new Set(printer.product_categories_ids.map((c) => c.id));
-            const changes = generator.generatePreparationData(categoryIds, opts);
+            const printerOpts = retryChanges.has(printer)
+                ? { ...opts, orderChange: retryChanges.get(printer) }
+                : opts;
+            const changes = generator.generatePreparationData(categoryIds, printerOpts);
             const tickets = printer.is_split_per_product
                 ? this._splitTicketsPerProduct(changes, generator)
                 : changes;
 
             for (const ticket of tickets) {
-                rawChangeForRetry = rawChangeForRetry || ticket._rawChange;
                 if (ticket.extra_data.reprint && !opts.explicitReprint) {
                     continue;
                 }
@@ -363,7 +375,7 @@ export class PosTicketPrinterPlugin extends Plugin {
                 }
 
                 if (!result.successful) {
-                    retryPrinters.add(printer);
+                    failedChanges.set(printer, ticket._rawChange);
                     unsuccessfulPrints.push(printer.name + ": " + result.message.body);
                 } else if (result.warningCode) {
                     this.displayPrinterWarning(result, printer.name);
@@ -380,11 +392,9 @@ export class PosTicketPrinterPlugin extends Plugin {
                 message,
                 this.printOrderChanges.bind(this, {
                     order,
-                    opts: {
-                        ...opts,
-                        orderChange: rawChangeForRetry,
-                    },
-                    retryPrinters,
+                    opts,
+                    printers: [...failedChanges.keys()],
+                    retryChanges: !opts.orderChange ? failedChanges : undefined,
                 }),
                 !opts.skipRetry
             );
@@ -578,12 +588,31 @@ export class PosTicketPrinterPlugin extends Plugin {
             height: Math.ceil(sizes.height),
             width: Math.ceil(sizes.width),
             pixelRatio: 1,
+            inlineStyles: false,
         });
 
         logPosImage(image);
         return image;
     }
 
+    async reprintOrderChanges({ order, opts = {} }) {
+        return this.printOrderChanges({
+            order,
+            opts: {
+                ...opts,
+                explicitReprint: true,
+                orderChange: {
+                    quantity: 0,
+                    categoryCount: {},
+                    addedQuantity: order.lines.map((l) => order.dataMaker(l, l.qty).data),
+                    removedQuantity: [],
+                    noteUpdate: [],
+                    internal_note: order.internal_note,
+                    general_customer_note: order.general_customer_note,
+                },
+            },
+        });
+    }
     async markReceiptAsPrinted(order) {
         const count = order.nb_print ? order.nb_print + 1 : 1;
         if (order.isSynced) {

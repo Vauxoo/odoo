@@ -77,7 +77,7 @@ class AccountJournal(models.Model):
                                    else ('asset_receivable', 'asset_cash', 'asset_current', 'asset_non_current',
                                          'asset_prepayments', 'asset_fixed', 'liability_payable',
                                          'liability_credit_card', 'liability_current', 'liability_non_current',
-                                         'equity', 'equity_unaffected', 'income', 'income_other', 'expense',
+                                         'equity', 'equity_unaffected', 'equity_retained', 'income', 'income_other', 'expense',
                                          'expense_depreciation', 'expense_direct_cost', 'off_balance'))
         ]"""
 
@@ -114,14 +114,14 @@ class AccountJournal(models.Model):
     default_account_id = fields.Many2one(
         comodel_name='account.account', check_company=True, copy=False, ondelete='restrict', index='btree_not_null',
         string='Default Account',
-        domain=_get_default_account_domain)
+        ui_domain=_get_default_account_domain)
     default_account_active = fields.Boolean(related='default_account_id.active', string="Default Account Active")
     suspense_account_id = fields.Many2one(
         comodel_name='account.account', check_company=True, ondelete='restrict', readonly=False, store=True, index='btree_not_null',
         compute='_compute_suspense_account_id',
         help="Bank statements transactions will be posted on the suspense account until the final reconciliation "
              "allowing finding the right account.", string='Suspense Account',
-        domain="[('account_type', '=', 'asset_current')]",
+        ui_domain="[('account_type', '=', 'asset_current')]",
     )
     suspense_account_active = fields.Boolean(related='suspense_account_id.active', string="Suspense Account Active")
     non_deductible_account_id = fields.Many2one(
@@ -180,7 +180,7 @@ class AccountJournal(models.Model):
     invoice_template_pdf_report_id = fields.Many2one(
         string="Invoice report",
         comodel_name='ir.actions.report',
-        domain="[('id', 'in', available_invoice_template_pdf_report_ids)]",
+        ui_domain="[('id', 'in', available_invoice_template_pdf_report_ids)]",
         readonly=False,
     )
     available_invoice_template_pdf_report_ids = fields.One2many(
@@ -227,13 +227,13 @@ class AccountJournal(models.Model):
         comodel_name='account.account', check_company=True, index='btree_not_null',
         help="Used to register a profit when the ending balance of a cash register differs from what the system computes",
         string='Profit Account',
-        domain="[('account_type', 'in', ('income', 'income_other'))]")
+        ui_domain="[('account_type', 'in', ('income', 'income_other'))]")
     profit_account_active = fields.Boolean(related='profit_account_id.active', string="Profit Account Active")
     loss_account_id = fields.Many2one(
         comodel_name='account.account', check_company=True, index='btree_not_null',
         help="Used to register a loss when the ending balance of a cash register differs from what the system computes",
         string='Loss Account',
-        domain="[('account_type', '=', 'expense')]")
+        ui_domain="[('account_type', '=', 'expense')]")
     loss_account_active = fields.Boolean(related='loss_account_id.active', string="Loss Account Active")
 
     # Bank journals fields
@@ -243,7 +243,7 @@ class AccountJournal(models.Model):
         ondelete='restrict', copy=False,
         index='btree_not_null',
         check_company=True,
-        domain="[('partner_id','=', company_partner_id)]")
+        ui_domain="[('partner_id','=', company_partner_id)]")
     bank_statements_source = fields.Selection(selection='_get_bank_statements_available_sources', string='Bank Feeds', default='undefined', help="Defines how the bank statements will be registered")
     bank_name = fields.Char(related='bank_account_id.bank_name', readonly=False)
     bank_account_number = fields.Char(related='bank_account_id.account_number', readonly=False)
@@ -286,7 +286,7 @@ class AccountJournal(models.Model):
 
     incoming_einvoice_notification_email = fields.Char(  # no longer incoming-specific, rename in master
         string="Send Copy To",
-        help="Email addresses that will receive copy for sent and received invoices. Separate entries with ';'.",
+        help="Email addresses that should receive invoices copy/return reminders. Separate entries with ';'.",
     )
 
     _code_company_uniq = models.Constraint(
@@ -404,8 +404,7 @@ class AccountJournal(models.Model):
         method_information_mapping = results['method_information_mapping']
         providers_per_code = results['providers_per_code']
 
-        journal_bank_cash = self.filtered(lambda j: j.type in ('bank', 'cash', 'credit'))
-        journal_other = self - journal_bank_cash
+        journal_bank_cash, journal_other = self.partitioned(lambda j: j.type in ('bank', 'cash', 'credit'))
         journal_other.available_payment_method_ids = False
 
         # Compute the candidates for each bank/cash journal.
@@ -767,6 +766,7 @@ class AccountJournal(models.Model):
                 # Should never happen, but put there just in case.
                 raise UserError(_("Could not compute any code for the copy automatically. Please create it manually."))
 
+            all_journal_codes.add(copy_code)
             vals.update(
                 code=copy_code,
             )
@@ -1043,9 +1043,9 @@ class AccountJournal(models.Model):
         # === Fill missing alias name for sale / purchase / bank / credit / cash, to force alias creation ===
         if journal_type in {'sale', 'purchase', 'bank', 'credit', 'cash'}:
             if 'alias_name' not in vals:
-                val_name = vals.get('name', self.name)
+                val_name = vals.get('name') or ''
                 if isinstance(val_name, dict):
-                    val_name = val_name.get(self.env.lang or 'en_US', self.name)
+                    val_name = val_name.get(self.env.lang or 'en_US') or ''
                 vals['alias_name'] = self._alias_prepare_alias_name(
                 False, val_name, vals.get('code'), journal_type, company
             )
@@ -1165,6 +1165,7 @@ class AccountJournal(models.Model):
             .with_context(
                 default_journal_id=self.id,
                 skip_is_manually_modified=True,
+                einvoice_notification_author_id=self.env.user.partner_id.id,
             ) \
             ._create_records_from_attachments(attachments)
 
@@ -1320,6 +1321,13 @@ class AccountJournal(models.Model):
         invoice.ensure_one()
 
         recipients = set(email_normalize_all(self.incoming_einvoice_notification_email or ''))
+        if not recipients:
+            return
+
+        author = self.env['res.partner'].browse(self.env.context.get('einvoice_notification_author_id'))
+        partners = author | invoice.invoice_user_id.partner_id
+        recipients -= {email for partner in partners for email in email_normalize_all(partner.email or '')}
+
         if not recipients:
             return
 

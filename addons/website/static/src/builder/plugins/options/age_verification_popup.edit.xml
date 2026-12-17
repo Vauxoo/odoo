@@ -14,7 +14,7 @@
     <div class="d-flex align-items-center gap-2 col-lg-12 pt16 pb16 oe_unremovable oe_unmovable">
         <input
             type="number"
-            class="form-control oe_unremovable"
+            class="form-control o_bs_focus_ring oe_unremovable"
             name="age_verification_birth_year"
             step="1"
             min="1900"
@@ -29,11 +29,11 @@
         <div class="input-group oe_unremovable">
             <input
                 type="text"
-                class="form-control"
+                class="form-control o_bs_focus_ring"
                 name="age_verification_birth_date"
                 placeholder="Enter your birth date"
                 aria-label="Select your birth date"/>
-            <div class="input-group-text o_input_group_date_icon"><i class="oi oi-filled" data-icon="calendar_today"></i></div>
+            <div class="input-group-text o_input_group_date_icon"><i class="oi oi-filled" data-icon="calendar_today" role="img" aria-hidden="true"></i></div>
         </div>
         <p><a href="#" class="o_age_verification_btn o_age_verification_date_btn btn btn-primary mt-2 oe_unremovable">Verify</a></p>
     </div>

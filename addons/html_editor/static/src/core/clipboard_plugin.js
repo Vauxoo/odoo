@@ -6,7 +6,7 @@ import {
     iconClasses,
     getTableColgroup,
 } from "../utils/dom_info";
-import { Plugin } from "../plugin";
+import { Plugin, shared } from "../plugin";
 import { closestBlock } from "../utils/blocks";
 import { unwrapContents, splitTextNode } from "../utils/dom";
 import { fillHtmlTransferData } from "../utils/clipboard";
@@ -17,7 +17,6 @@ import {
     getBaseContainerSelector,
 } from "@html_editor/utils/base_container";
 import { DIRECTIONS } from "../utils/position";
-import { isHtmlContentSupported } from "./selection_plugin";
 import { getRowIndex } from "@html_editor/utils/table";
 import { EMAIL_REGEX } from "@html_editor/main/link/utils";
 
@@ -110,11 +109,6 @@ const ONLY_LINK_REGEX = new RegExp(
 );
 
 /**
- * @typedef {Object} ClipboardShared
- * @property {ClipboardPlugin['pasteText']} pasteText
- */
-
-/**
  * @typedef {((img: HTMLImageElement) => void)[]} on_image_added_handlers
  * @typedef {(() => void)[]} on_pasted_handlers
  * @typedef {(() => void)[]} on_will_paste_handlers
@@ -141,7 +135,7 @@ export class ClipboardPlugin extends Plugin {
         "delete",
         "lineBreak",
     ];
-    static shared = ["pasteText"];
+    static shared = shared(["pasteText"]);
 
     setup() {
         this.addDomListener(this.editable, "copy", this.onCopy);
@@ -214,7 +208,10 @@ export class ClipboardPlugin extends Plugin {
         // refresh selection after potential changes from `before_paste` handlers
         selection = this.dependencies.selection.getEditableSelection();
 
-        if (this.checkPredicates("should_paste_as_text_predicates", selection, ev.clipboardData) ?? false) {
+        if (
+            this.checkPredicates("should_paste_as_text_predicates", selection, ev.clipboardData) ??
+            false
+        ) {
             this.pasteText(ev.clipboardData.getData("text/plain"));
         } else {
             this.handlePasteUnsupportedHtml(selection, ev.clipboardData) ||
@@ -231,7 +228,7 @@ export class ClipboardPlugin extends Plugin {
      * @param {DataTransfer} clipboardData
      */
     handlePasteUnsupportedHtml(selection, clipboardData) {
-        if (!isHtmlContentSupported(selection)) {
+        if (!this.dependencies.dom.supportsHtmlContent(selection)) {
             const text = this.processThrough(
                 "clipboard_paste_text_processors",
                 clipboardData.getData("text/plain"),
@@ -282,12 +279,9 @@ export class ClipboardPlugin extends Plugin {
         }
         const fragment = parseHTML(this.document, clipboardHtml);
         this.dependencies.sanitize.sanitize(fragment);
-        if (this.delegateTo("paste_odoo_editor_html_overrides", selection, fragment)) {
-            return true;
-        }
         if (files.length || clipboardHtml) {
             const clipboardElem = this.prepareClipboardData(clipboardHtml);
-            if (this.delegateTo("paste_html_overrides", selection, clipboardElem)) {
+            if (this.delegateTo("paste_html_overrides", selection, clipboardElem, fragment)) {
                 return true;
             }
             // @phoenix @todo: should it be handled in table plugin?
@@ -358,22 +352,22 @@ export class ClipboardPlugin extends Plugin {
                 ) {
                     this.dependencies.lineBreak.insertLineBreak();
                 } else {
-                    const [blockBefore] = this.dependencies.split.splitBlock();
+                    const { before } = this.dependencies.split.splitBlock();
                     if (
                         block &&
+                        before &&
                         block.matches(baseContainerGlobalSelector) &&
-                        blockBefore &&
-                        !blockBefore.matches(getBaseContainerSelector("DIV"))
+                        !before.matches(getBaseContainerSelector("DIV"))
                     ) {
                         // Do something only if blockBefore is not a DIV (which is the no-margin option)
                         // replace blockBefore by a DIV.
                         const div = this.dependencies.baseContainer.createBaseContainer({
                             nodeName: "DIV",
-                            children: [...childNodes(blockBefore)],
+                            children: [...childNodes(before)],
                         });
                         const cursors = this.dependencies.selection.preserveSelection();
-                        blockBefore.replaceWith(div);
-                        cursors.remapNode(blockBefore, div).restore();
+                        before.replaceWith(div);
+                        cursors.remapNode(before, div).restore();
                     }
                 }
             }
@@ -391,7 +385,7 @@ export class ClipboardPlugin extends Plugin {
     prepareClipboardData(clipboardData) {
         const fragment = parseHTML(this.document, clipboardData);
         this.dependencies.sanitize.sanitize(fragment);
-        const container = this.document.createElement("fake-container");
+        const container = this.document.createElement("div");
         container.append(fragment);
 
         for (const tableElement of container.querySelectorAll("table")) {
@@ -669,7 +663,7 @@ export class ClipboardPlugin extends Plugin {
     async onDrop(ev) {
         ev.preventDefault();
         const selection = this.dependencies.selection.getEditableSelection();
-        if (!isHtmlContentSupported(selection)) {
+        if (!this.dependencies.dom.supportsHtmlContent(selection)) {
             return;
         }
         const nodeToSplit =

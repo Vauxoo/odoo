@@ -49,7 +49,7 @@ class AccountMove(models.Model):
                 move.l10n_es_invoice_type_available = ','.join(INVOICE_TYPES_BY_USE['sale'])
             elif move.move_type == 'in_invoice':
                 move.l10n_es_invoice_type_available = ','.join(INVOICE_TYPES_BY_USE['purchase'])
-            elif move.move_type in ('out_refund', 'in_refund'):
+            elif move.is_refund():
                 move.l10n_es_invoice_type_available = ','.join(INVOICE_TYPES_BY_USE['credit_note'])
             else:
                 move.l10n_es_invoice_type_available = ''
@@ -95,7 +95,8 @@ class AccountMove(models.Model):
 
             if move.move_type in ('out_invoice', 'in_invoice'):
                 if explicit_simplified:
-                    move.l10n_es_invoice_type = 'F2'
+                    if not move._l10n_es_is_substitute():
+                        move.l10n_es_invoice_type = 'F2'
                 elif explicit_regular and move.l10n_es_invoice_type in (False, 'F2'):
                     move.l10n_es_invoice_type = 'F1'
                 elif move.move_type == 'out_invoice' and not move.l10n_es_invoice_type:
@@ -111,7 +112,7 @@ class AccountMove(models.Model):
                         move.l10n_es_invoice_type = 'F6'
                     elif move._l10n_es_is_dua():
                         move.l10n_es_invoice_type = 'F5'
-            elif move.move_type in ('out_refund', 'in_refund'):
+            elif move.is_refund():
                 if explicit_simplified:
                     move.l10n_es_invoice_type = 'R5'
                 elif explicit_regular and move.l10n_es_invoice_type in (False, 'R5'):
@@ -191,6 +192,10 @@ class AccountMove(models.Model):
     def _l10n_es_is_dua(self):
         self.ensure_one()
         return any(t.l10n_es_type == 'dua' for t in self.invoice_line_ids.tax_ids.flatten_taxes_hierarchy())
+
+    def _l10n_es_is_substitute(self):
+        self.ensure_one()
+        return False
 
     @api.model
     def _l10n_es_regime_code_selection(self):

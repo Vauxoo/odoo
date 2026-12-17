@@ -51,6 +51,8 @@
                         <group>
                             <field name="company_id" options="{'no_create': 1, 'no_quick_create': 1}"
                                    placeholder="Visible to all" domain="[('id', 'in', allowed_company_ids)]"/>
+                            <field name="country_id" options="{'no_create': 1, 'no_quick_create': 1}"
+                                   readonly="company_id" placeholder="All countries"/>
                         </group>
                         <group name="resource_working_hours">
                             <field name="reference_calendar_id" placeholder="from company"/>
@@ -63,7 +65,6 @@
                     <group name="resource_details">
                         <group style="grid-template-columns: fit-content(50%) minmax(0, 1fr);" col="2">
                             <field name="calendar_type" widget="calendar_type_confirm_radio" options="{'horizontal': true}"/>
-                            <field name="days_per_week" style="width: 10ch;" widget="float" digits="[16, 2]" options="{'hide_trailing_zeros': true}" readonly="calendar_type == 'fixed'"/>
                         </group>
                         <group col="2">
                             <label for="hours_per_week"/>
@@ -73,6 +74,7 @@
                                 <field name="hours_per_day" nolabel="1" widget="float_time" readonly="1" class="text-muted" style="width: max-content; flex: none;"/>
                                 <span class="text-muted">/d</span><span class="text-muted">)</span>
                             </span>
+                            <field name="days_per_week" style="width: 10ch;" widget="float" digits="[16, 2]" options="{'hide_trailing_zeros': true}" readonly="calendar_type == 'fixed'"/>
                         </group>
                     </group>
                     <field name="attendance_ids" widget="resource_calendar_attendance_filtered_one2many" domain_filter="[('date', '=', False)]"

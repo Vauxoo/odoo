@@ -1,5 +1,4 @@
-import { isHtmlContentSupported } from "@html_editor/core/selection_plugin";
-import { Plugin } from "@html_editor/plugin";
+import { Plugin, shared } from "@html_editor/plugin";
 import { baseContainerGlobalSelector } from "@html_editor/utils/base_container";
 import { unwrapContents } from "@html_editor/utils/dom";
 import {
@@ -36,7 +35,7 @@ const DELIMITER_TEXT_CONTENT = "-- ";
 export class UserSignaturePlugin extends Plugin {
     static id = "userSignature";
     static dependencies = ["baseContainer", "contentEditablePlugin", "dom", "history", "selection"];
-    static shared = ["cleanSignatures"];
+    static shared = shared(["cleanSignatures"]);
     /** @type {import("plugins").EditorResources} */
     resources = {
         user_commands: [
@@ -47,7 +46,7 @@ export class UserSignaturePlugin extends Plugin {
                 icon: "edit_square",
                 run: this.insertUserSignature.bind(this),
                 isAvailable: (selection) =>
-                    isHtmlContentSupported(selection) &&
+                    this.dependencies.dom.supportsHtmlContent(selection) &&
                     closestElement(selection.anchorNode, allowsParagraphRelatedElements)
                         ?.isContentEditable,
             },
@@ -62,12 +61,8 @@ export class UserSignaturePlugin extends Plugin {
 
         delete_backward_overrides: this.handleDeleteBackward.bind(this),
 
-        /** Predicates */
-        is_node_splittable_predicates: (node) => {
-            if (node.nodeType === Node.ELEMENT_NODE && node.matches(SIGNATURE_SELECTOR)) {
-                return false;
-            }
-        },
+        /** Properties */
+        properties: { predicate: SIGNATURE_SELECTOR, splittable: false },
 
         /** Processors */
         clean_for_save_processors: (root) => this.cleanForSave(root),

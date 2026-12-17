@@ -36,13 +36,14 @@ class TestMultiCalendarSync(TestSyncGoogle):
         """A successful events request must persist the returned nextSyncToken on that calendar."""
         # get_events returns (events, next_sync_token, default_reminders).
         mock_get_events.return_value = (GoogleEvent([]), "token-123", ())
-        calendar = self.organizer_user.primary_calendar_id
+        calendar = self.organizer_user.with_user(self.organizer_user).primary_calendar_id
         self.organizer_user.with_user(self.organizer_user)._sync_request(self.google_service, calendar)
+        calendar.invalidate_recordset()
         self.assertEqual(calendar.google_sync_token, "token-123")
 
     def test_stop_sync_only_clears_users_calendar_tokens(self):
         """Stopping synchronization must clear the user's sync token but leave the other user's token intact."""
-        self.organizer_user.primary_calendar_id.google_sync_token = "organizer-token"
+        self.organizer_user.with_user(self.organizer_user).primary_calendar_id.calendar_user_id.sudo().google_sync_token = "organizer-token"
         self.env["calendar.user"].sudo().create({
             "calendar_id": self.organizer_user.primary_calendar_id.id,
             "user_id": self.attendee_user.id,
@@ -50,6 +51,8 @@ class TestMultiCalendarSync(TestSyncGoogle):
             "google_sync_token": "attendee-token",
         })
         self.env["res.users"].with_user(self.organizer_user).stop_google_synchronization()
+        # make sure it survives a restart
+        self.env.invalidate_all()
         self.assertFalse(self.organizer_user.with_user(self.organizer_user).primary_calendar_id.google_sync_token)
         self.assertTrue(self.organizer_user.with_user(self.attendee_user).primary_calendar_id.google_sync_token)
 

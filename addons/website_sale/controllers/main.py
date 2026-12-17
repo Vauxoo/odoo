@@ -2,11 +2,11 @@
 
 import itertools
 from collections import defaultdict
-from datetime import datetime
-from urllib.parse import parse_qs, urlencode, urlparse, urlsplit
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse, urlsplit
 
+from werkzeug.datastructures import MultiDict
 from werkzeug.exceptions import Forbidden, NotFound
-from werkzeug.urls import url_decode, url_encode, url_parse
+from werkzeug.urls import url_encode, url_parse
 
 from odoo import fields
 from odoo.exceptions import ValidationError
@@ -20,77 +20,14 @@ from odoo.addons.payment.controllers import portal as payment_portal
 from odoo.addons.sale.controllers import portal as sale_portal
 from odoo.addons.website.controllers.main import QueryURL
 from odoo.addons.website.models.ir_http import sitemap_qs2dom
-from odoo.addons.website_sale.const import MAX_EXPANDED_FILTER_SECTIONS, SHOP_PATH
+from odoo.addons.website_sale.const import (
+    DEFAULT_SHOP_PRODUCTS_GRID_GAP,
+    MAX_EXPANDED_FILTER_SECTIONS,
+    SHOP_PATH,
+)
 from odoo.addons.website_sale.models.website import PRICELIST_SELECTED_SESSION_CACHE_KEY
 
 _lt = LazyTranslate(__name__)
-
-
-class TableCompute:
-    def __init__(self):
-        self.table = {}
-
-    def _check_place(self, posx, posy, sizex, sizey, ppr):
-        res = True
-        for y in range(sizey):
-            for x in range(sizex):
-                if posx + x >= ppr:
-                    res = False
-                    break
-                row = self.table.setdefault(posy + y, {})
-                if row.setdefault(posx + x) is not None:
-                    res = False
-                    break
-            for x in range(ppr):
-                self.table[posy + y].setdefault(x, None)
-        return res
-
-    def process(self, products, ppg=20, ppr=4):
-        # Compute products positions on the grid
-        minpos = 0
-        maxy = 0
-        x = 0
-        for index, p in enumerate(products):
-            x = min(max(p.website_size_x, 1), ppr)
-            y = min(max(p.website_size_y, 1), ppr)
-            if index >= ppg:
-                x = y = 1
-
-            pos = minpos
-            while not self._check_place(pos % ppr, pos // ppr, x, y, ppr):
-                pos += 1
-            # if 21st products (index 20) and the last line is full (ppr products in it), break
-            # (pos + 1.0) / ppr is the line where the product would be inserted
-            # maxy is the number of existing lines
-            # + 1.0 is because pos begins at 0, thus pos 20 is actually the 21st block
-            # and to force python to not round the division operation
-            if index >= ppg and ((pos + 1.0) // ppr) > maxy:
-                break
-
-            if x == 1 and y == 1:  # simple heuristic for CPU optimization
-                minpos = pos // ppr
-
-            for y2 in range(y):
-                for x2 in range(x):
-                    self.table[(pos // ppr) + y2][(pos % ppr) + x2] = False
-            self.table[pos // ppr][pos % ppr] = {
-                "product": p,
-                "x": x,
-                "y": y,
-                "ribbon": p.sudo().website_ribbon_id,
-            }
-            if index <= ppg:
-                maxy = max(maxy, y + (pos // ppr))
-
-        # Format table according to HTML needs
-        rows = sorted(self.table.items())
-        rows = [r[1] for r in rows]
-        for col in range(len(rows)):
-            cols = sorted(rows[col].items())
-            x += len(cols)
-            rows[col] = [r[1] for r in cols if r[1]]
-
-        return rows
 
 
 def _get_parent_category_route(depth, param_name="_"):
@@ -331,14 +268,14 @@ class WebsiteSale(payment_portal.PaymentPortal):
             return request.redirect(f"/web/login?redirect={request.httprequest.path}")
 
         post = {k: v for k, v in post.items() if not k.startswith("_")}
-        # TODO: remove support for `category` query param in version 20 (or later).
-        category = self._validate_and_get_category(category)
+        ProductCategory = self.env["product.public.category"]
+        category = category or ProductCategory
+        if category.website_id.id not in (website.id, False):
+            category = ProductCategory
         if category:
             path = category.website_url + (f"/page/{page}" if page else "")
-            # Redirect to the correct category URL if needed. There are 2 potential reasons for
-            # redirecting:
-            # - The category was given as a query parameter instead of in the path,
-            # - The category's parents (if any) weren't included in the path.
+            # Redirect to the canonical category URL if the category's parents weren't
+            # correctly included in the path.
             if not_reload_request and path != request.httprequest.path:
                 url = urlparse(request.httprequest.url)
                 return request.redirect(url._replace(path=path).geturl(), code=301)
@@ -356,19 +293,9 @@ class WebsiteSale(payment_portal.PaymentPortal):
 
         ppg = website.shop_ppg or 21
         ppr = website.shop_ppr or 4
-        gap = website.shop_gap or "16px"
+        gap = website.shop_gap or DEFAULT_SHOP_PRODUCTS_GRID_GAP
 
         attribute_value_params = self._get_attribute_value_params(post)
-        # TODO: remove support for `attribute_values` query param in version 20 (or later).
-        if not attribute_value_params and (
-            attribute_values := request.httprequest.args.getlist("attribute_values")
-        ):
-            # Transform the attribute value query params list into a dict.
-            # Before: ["1-2,3", "4-5,6"]
-            # After: {"1": "2,3", "4": "5,6"}
-            attribute_value_params = dict([
-                pair.split("-") for pair in attribute_values if pair and pair.count("-") == 1
-            ])
         attribute_value_dict = self._get_attribute_value_dict(attribute_value_params)
         attribute_value_ids = set(itertools.chain.from_iterable(attribute_value_dict.values()))
         grouped_attributes_values = (
@@ -379,9 +306,6 @@ class WebsiteSale(payment_portal.PaymentPortal):
             .sorted()
             .grouped("attribute_id")
         )
-        if not_reload_request and request.httprequest.args.getlist("attribute_values"):
-            redirect_url = self._get_url_with_attribute_values(grouped_attributes_values)
-            return request.redirect(redirect_url, code=301)
         if attribute_value_params:
             request.session["attribute_value_params"] = attribute_value_params
         else:
@@ -405,15 +329,6 @@ class WebsiteSale(payment_portal.PaymentPortal):
             ),
         )
 
-        # Check if we need to refresh the cached pricelist
-        now = datetime.timestamp(datetime.now())
-        if "website_sale_pricelist_time" in request.session:
-            pricelist_save_time = request.session["website_sale_pricelist_time"]
-            if pricelist_save_time < now - 60 * 60:
-                self.env.website.sudo().pricelist_id = False
-                # restart the counter
-                request.session["website_sale_pricelist_time"] = now
-
         filter_by_price_enabled = website.is_view_active("website_sale.filter_products_price")
         if filter_by_price_enabled:
             company_currency = website.company_id.sudo().currency_id
@@ -430,13 +345,20 @@ class WebsiteSale(payment_portal.PaymentPortal):
         sale_tax = request.fiscal_position.map_tax(website.company_id.sudo().account_sale_tax_id)
 
         if tax_display == "tax_included" and sale_tax:
-            # Convert the boundaried to tax-excluded for internal processing
-            min_price_tax_excluded = sale_tax.with_context(force_price_include=True).compute_all(
-                min_price, website.currency_id
-            )["total_excluded"]
-            max_price_tax_excluded = sale_tax.with_context(force_price_include=True).compute_all(
-                max_price, website.currency_id
-            )["total_excluded"]
+            # Convert the boundaries to tax-excluded for internal processing. 0 means no boundary:
+            # skip the tax computation for it.
+            min_price_tax_excluded = (
+                min_price
+                and sale_tax.with_context(force_price_include=True).compute_all(
+                    min_price, website.currency_id
+                )["total_excluded"]
+            )
+            max_price_tax_excluded = (
+                max_price
+                and sale_tax.with_context(force_price_include=True).compute_all(
+                    max_price, website.currency_id
+                )["total_excluded"]
+            )
         else:
             min_price_tax_excluded = min_price
             max_price_tax_excluded = max_price
@@ -450,7 +372,9 @@ class WebsiteSale(payment_portal.PaymentPortal):
             display_currency=website.currency_id,
             extra_domain=Domain.OR([
                 Domain("public_categ_ids", "=", False),
-                Domain("public_categ_ids.not_in_shop", "=", False),
+                # Use "any!" to bypass `empty_public_categories_rule` which is
+                # redundant in this context and costly with a lot of products.
+                Domain("public_categ_ids", "any!", Domain("not_in_shop", "=", False)),
             ])
             if not (category or search)
             else None,
@@ -467,10 +391,28 @@ class WebsiteSale(payment_portal.PaymentPortal):
             attribute_value_dict,
             tags=tags if filter_by_tags_enabled else None,
         )
-        shop_query = request.env["product.template"]._search(shop_domain)
-
         filters_domain = self._get_shop_domain(search_term, category, attribute_value_dict={})
-        filters_query = request.env["product.template"]._search(filters_domain)
+        # Match the costly search domain once for all the facet queries, unless there are
+        # too many ids, which would make those queries slower than the subqueries.
+        IN_MAX = 10_000
+        if search_term and product_count <= IN_MAX:
+            filters_ids = (
+                self
+                .env["product.template"]
+                ._search(filters_domain, limit=IN_MAX + 1)
+                .get_result_ids()
+            )
+            if len(filters_ids) <= IN_MAX:
+                filters_domain = Domain("id", "in", filters_ids)
+                # `shop_domain` is `filters_domain` restricted to the attributes and tags
+                shop_domain = filters_domain & self._get_shop_domain(
+                    search=None,
+                    category=None,
+                    attribute_value_dict=attribute_value_dict,
+                    tags=tags if filter_by_tags_enabled else None,
+                )
+        shop_query = self.env["product.template"]._search(shop_domain)
+        filters_query = self.env["product.template"]._search(filters_domain)
 
         filter_by_price_enabled = website.is_view_active("website_sale.filter_products_price")
         if filter_by_price_enabled:
@@ -520,34 +462,22 @@ class WebsiteSale(payment_portal.PaymentPortal):
             )
 
         # Dynamic ribbon filters ("On sale" / "In stock")
-        on_sale_active = on_sale == "1"
-        in_stock_active = in_stock == "1"
-        auto_assign_ribbons = self.env["product.ribbon"].sudo().search([("assign", "!=", "manual")])
-        ribbon_assign_values = set(auto_assign_ribbons.mapped("assign"))
+        ribbon_filter_enabled = website.is_view_active("website_sale.ribbon_filter_pills")
+        on_sale_active = ribbon_filter_enabled and on_sale == "1"
+        in_stock_active = ribbon_filter_enabled and in_stock == "1"
+        auto_assign_ribbons = (
+            self.env["product.ribbon"].sudo().search_fetch([("assign", "!=", "manual")])
+        )
 
-        on_sale_ids = set()
-        sold_out_ids = set()
-        if "sale" in ribbon_assign_values:
+        if on_sale_active:
             sales_prices = search_product._get_sales_prices(
                 request.pricelist.with_context(self.env.context),
                 request.fiscal_position.with_context(self.env.context),
                 website.with_context(self.env.context),
             )
-            on_sale_ids = {pid for pid, prices in sales_prices.items() if "base_price" in prices}
-        if "out_of_stock" in ribbon_assign_values:
-            sold_out_ids = {p.id for p in search_product if p._is_sold_out()}
-
-        show_on_sale_filter = bool(on_sale_ids) or (
-            on_sale_active and "sale" in ribbon_assign_values
-        )
-        show_in_stock_filter = bool(sold_out_ids) or (
-            in_stock_active and "out_of_stock" in ribbon_assign_values
-        )
-
-        if on_sale_active and "sale" in ribbon_assign_values:
-            search_product = search_product.filtered(lambda p: p.id in on_sale_ids)
-        if in_stock_active and "out_of_stock" in ribbon_assign_values:
-            search_product = search_product.filtered(lambda p: p.id not in sold_out_ids)
+            search_product = search_product.filtered(lambda p: "base_price" in sales_prices[p.id])
+        if in_stock_active:
+            search_product = search_product.filtered(lambda p: not p._is_sold_out())
         if on_sale_active or in_stock_active:
             product_count = len(search_product)
 
@@ -569,9 +499,11 @@ class WebsiteSale(payment_portal.PaymentPortal):
         # categories
 
         Category = self.env["product.public.category"]
-        categs_domain = (
-            Domain("parent_id", "=", False) & Domain("not_in_shop", "=", False) & website_domain
-        )
+        categs_domain = Domain("not_in_shop", "=", False) & website_domain
+        # The sidebar renders the whole category tree: fetch it at once rather than level by level
+        show_category_tree = website.is_view_active("website_sale.products_categories")
+        if not show_category_tree:
+            categs_domain &= Domain("parent_id", "=", False)
         if search:
             # using a sub-query is more efficient than using a query in the shape of "ids in (...)"
             # when there are 100k product ids to match.
@@ -582,6 +514,9 @@ class WebsiteSale(payment_portal.PaymentPortal):
         else:
             search_categories = Category
         categs = Category.search_fetch(categs_domain)
+        if show_category_tree:
+            # `filtered` keeps the whole tree as prefetch ids
+            categs = categs.filtered(lambda c: not c.parent_id)
 
         category_entries = Category
         if category:
@@ -653,8 +588,6 @@ class WebsiteSale(payment_portal.PaymentPortal):
         reset_attribute_value_params, reset_filters = self._get_shop_filter_reset_params()
         values = {
             "auto_assign_ribbons": auto_assign_ribbons,
-            "show_on_sale_filter": show_on_sale_filter,
-            "show_in_stock_filter": show_in_stock_filter,
             "on_sale_active": on_sale_active,
             "in_stock_active": in_stock_active,
             "search": fuzzy_search_term or search,
@@ -668,7 +601,6 @@ class WebsiteSale(payment_portal.PaymentPortal):
             "product_variants": product_variants,
             "search_product": search_product,
             "search_count": product_count,  # common for all searchbox
-            "bins": TableCompute().process(products, ppg, ppr),
             "ppg": ppg,
             "ppr": ppr,
             "gap": gap,
@@ -726,19 +658,16 @@ class WebsiteSale(payment_portal.PaymentPortal):
         return request.render("website_sale.products", values)
 
     @route(["/shop/reload"], type="jsonrpc", auth="public", website=True)
-    def shop_reload(self, *args, **kwargs):
-        response = self.shop(*args, **kwargs)
+    def shop_reload(self, *args, category=None, **kwargs):
+        category = self.env["product.public.category"].browse(category and int(category)).exists()
+        response = self.shop(*args, category=category, **kwargs)
         html_content = response.render()
         product_count = response.qcontext.get("search_count", 0)
 
         return {"product_count": product_count, "html": str(html_content)}
 
     @route(
-        [
-            f"{SHOP_PATH}/<model('product.template'):product>",
-            f"{SHOP_PATH}/<model('product.public.category'):category>/<model('product.template'):product>",
-            f"{SHOP_PATH}/product/<model('product.template'):product>",
-        ],
+        f"{SHOP_PATH}/<model('product.template'):product>",
         type="http",
         auth="public",
         website=True,
@@ -761,22 +690,18 @@ class WebsiteSale(payment_portal.PaymentPortal):
                 return request.redirect(SHOP_PATH)
 
         request.update_context(website_sale_product_page=True)
-        # TODO: remove support for deprecated paths in version 20 (or later).
-        path = product.website_url
-        # Redirect to the correct product URL if needed. There are 2 potential reasons for
-        # redirecting:
-        # - A `/product` prefix was included in the path,
-        # - A category slug was included in the path.
-        if path != request.httprequest.path:
-            query = request.httprequest.args.to_dict(flat=False)
-            return request.redirect(product._get_product_url(query), code=301)
 
         search_term = kwargs.get("search")
 
-        if search_term and not kwargs.get("attribute_values"):
+        # Preselect the variant matching the search term, unless attribute values are already
+        # given in the URL.
+        if search_term and not self._get_attribute_value_params(kwargs):
             attribute_values = product._get_attribute_values_from_search_term(search_term)
             if attribute_values:
-                kwargs["attribute_values"] = ",".join(str(v) for v in sorted(attribute_values.ids))
+                redirect_url = self._get_url_with_attribute_values(
+                    attribute_values.sorted().grouped("attribute_id")
+                )
+                return request.redirect(redirect_url, code=301)
 
         product_values = self._prepare_product_values(
             # request context must be given to ensure context updates in overrides are correctly
@@ -784,8 +709,6 @@ class WebsiteSale(payment_portal.PaymentPortal):
             product.with_context(self.env.context),
             **kwargs,
         )
-        if "redirect_url" in product_values:
-            return request.redirect(product_values["redirect_url"], code=301)
         return request.render("website_sale.product", product_values)
 
     @route(
@@ -794,7 +717,7 @@ class WebsiteSale(payment_portal.PaymentPortal):
         auth="public",
         website=True,
         sitemap=False,
-        readonly=True,
+        replica=True,
     )
     def product_document(self, product_template, document_id):
         product_template.check_access("read")
@@ -962,7 +885,7 @@ class WebsiteSale(payment_portal.PaymentPortal):
         type="jsonrpc",
         auth="public",
         website=True,
-        readonly=True,
+        replica=True,
     )
     def is_add_to_cart_allowed(self, product_id, **_kwargs):
         product = self.env["product.product"].browse(product_id)
@@ -982,22 +905,6 @@ class WebsiteSale(payment_portal.PaymentPortal):
         attribute_value_params = self._get_attribute_value_params(kwargs)
         attribute_value_dict = self._get_attribute_value_dict(attribute_value_params)
         attribute_value_ids = set(itertools.chain.from_iterable(attribute_value_dict.values()))
-        # TODO: remove support for `attribute_values` query param in version 20 (or later).
-        if not attribute_value_ids and (attribute_values := kwargs.get("attribute_values")):
-            attribute_value_ids = {
-                int(value_id)
-                for value_id in attribute_values.split(",")
-                if value_id and value_id.isdigit()
-            }
-            grouped_attributes_values = (
-                self
-                .env["product.attribute.value"]
-                .browse(attribute_value_ids)
-                .exists()
-                .sorted()
-                .grouped("attribute_id")
-            )
-            return {"redirect_url": self._get_url_with_attribute_values(grouped_attributes_values)}
         if attribute_value_ids:
             combination = product.attribute_line_ids.mapped(
                 lambda ptal: (
@@ -1046,7 +953,7 @@ class WebsiteSale(payment_portal.PaymentPortal):
             "structured_data": structured_data,
             "shop_path": SHOP_PATH,
             "reset_filters": reset_filters,
-            "user_email": self.env.user.email
+            "user_email": self.env.user.email_normalized
             or request.session.get("stock_notification_email", ""),
         }
 
@@ -1070,7 +977,7 @@ class WebsiteSale(payment_portal.PaymentPortal):
         ):
             # Convert prices to the new currency in the query params of the referrer
             decoded_url = url_parse(redirect_url)
-            args = url_decode(decoded_url.query)
+            args = MultiDict(parse_qsl(decoded_url.query, keep_blank_values=True))
             min_price = args.get("min_price")
             max_price = args.get("max_price")
             if min_price or max_price:
@@ -1126,13 +1033,13 @@ class WebsiteSale(payment_portal.PaymentPortal):
         """
         if (
             self.env.website.is_pricelist_available(pricelist_id)
-            and (pricelist := self.env["product.pricelist"].browse(pricelist_id))
+            and (pricelist_sudo := self.env["product.pricelist"].sudo().browse(pricelist_id))
             and (
-                pricelist.selectable
-                or pricelist == self.env.user.partner_id.specific_property_product_pricelist
+                pricelist_sudo.selectable
+                or pricelist_sudo == self.env.user.partner_id.specific_property_product_pricelist
             )
         ):
-            self._apply_pricelist(pricelist=pricelist)
+            self._apply_pricelist(pricelist=pricelist_sudo)
             return True
         return False
 
@@ -1141,7 +1048,7 @@ class WebsiteSale(payment_portal.PaymentPortal):
 
         :param 'product.pricelist'|None pricelist: The new pricelist. If None resets the pricelist.
         """
-        self.env.website.sudo().pricelist_id = pricelist
+        self.env.website._set_current_pricelist(pricelist)
 
         if not (order_sudo := request.cart):
             return
@@ -1320,6 +1227,14 @@ class WebsiteSale(payment_portal.PaymentPortal):
             "only_services": order_sudo.only_services,
             "discard_url": callback or (is_anonymous_cart and "/shop/cart") or "/shop/checkout",
         }
+
+    @route()
+    def portal_address_country_info(self, country, address_type, **kwargs):
+        """Override of `portal` to compute the required fields with the cart, which may not need a
+        full address."""
+        return super().portal_address_country_info(
+            country, address_type, order_sudo=request.cart, **kwargs
+        )
 
     def _get_default_country(self, order_sudo=False, **kwargs):
         """Override `portal` to return country of customer if customer is not logged in."""
@@ -1852,6 +1767,7 @@ class WebsiteSale(payment_portal.PaymentPortal):
         if (
             self.env["res.users"]._get_signup_invitation_scope() == "b2c"
             and self.env.website.is_public_user()
+            and not order.partner_id.user_ids
         ):
             order.partner_id.signup_prepare()
             signup_url = urlparse(
@@ -1860,19 +1776,35 @@ class WebsiteSale(payment_portal.PaymentPortal):
 
             rendering_values["signup_url"] = signup_url._replace(
                 query=urlencode(
-                    dict(parse_qs(signup_url.query), redirect="/shop/unarchive_user_addresses"),
+                    dict(parse_qs(signup_url.query), redirect="/shop/confirmation/link_order"),
                     doseq=True,
                 )
             ).geturl()
 
         return rendering_values
 
-    @route("/shop/unarchive_user_addresses", type="http", auth="user", sitemap=False)
-    def shop_unarchive_user_addresses(self):
-        self.env["res.partner"].sudo().search([
-            ("active", "=", False),
-            ("parent_id", "=", self.env.user.partner_id.id),
-        ]).active = True
+    @route("/shop/confirmation/link_order", type="http", auth="user", sitemap=False)
+    def shop_confirmation_link_order(self):
+        if sale_order_id := request.session.get("sale_last_order_id"):
+            order_sudo = self.env["sale.order"].sudo().browse(sale_order_id).exists()
+            partner = self.env.user.partner_id
+            if order_sudo and order_sudo.partner_id != partner:
+                # Sign in: attach the checkout addresses to the account to show the order.
+                customer = order_sudo.partner_id
+                shipping_partner = order_sudo.partner_shipping_id
+                if customer.commercial_partner_id != partner.commercial_partner_id:
+                    customer.write({
+                        "parent_id": partner.id,
+                        "type": "other" if customer == shipping_partner else "invoice",
+                    })
+                if (
+                    shipping_partner != customer
+                    and shipping_partner.commercial_partner_id != partner.commercial_partner_id
+                ):
+                    shipping_partner.write({"parent_id": partner.id, "type": "delivery"})
+
+            if order_sudo:
+                return request.redirect(order_sudo.get_portal_url(include_token=False))
 
         return request.redirect("/my")
 
@@ -1940,8 +1872,6 @@ class WebsiteSale(payment_portal.PaymentPortal):
                 product.set_sequence_up()
             elif sequence == "down":
                 product.set_sequence_down()
-        if {"x", "y"} <= options.keys():
-            product.write({"website_size_x": options["x"], "website_size_y": options["y"]})
         if {"tag_field", "tag_ids"} <= options.keys():
             product.write({options["tag_field"]: options["tag_ids"] or False})
 
@@ -1950,49 +1880,15 @@ class WebsiteSale(payment_portal.PaymentPortal):
         if not self.env.user.has_group("website.group_website_restricted_editor"):
             raise NotFound
 
-        attribute = self.env["product.attribute"].browse(attribute_id)
-        if "display_type" in options:
-            attribute.write({"display_type": options["display_type"]})
+        display_fields = {"display_type", "is_thumbnail_visible"}
+        if display_vals := {field: options[field] for field in display_fields if field in options}:
+            self.env["product.attribute"].browse(attribute_id).write(display_vals)
             self.env.transaction.invalidate_ormcache("templates")
 
     @route(["/shop/config/website"], type="jsonrpc", auth="user", website=True)
     def _change_website_config(self, **options):
         if not self.env.user.has_group("website.group_website_restricted_editor"):
             raise NotFound
-
-        # Restrict options we can write to.
-        writable_fields = {
-            "shop_page_container",
-            "shop_ppg",
-            "shop_ppr",
-            "shop_default_sort",
-            "shop_gap",
-            "shop_opt_products_design_classes",
-            "product_page_container",
-            "product_page_image_layout",
-            "product_page_image_width",
-            "product_page_grid_columns",
-            "product_page_image_spacing",
-            "product_page_image_ratio",
-            "product_page_image_ratio_mobile",
-            "product_page_cols_order",
-            "product_page_image_roundness",
-            "product_page_cta_design",
-            # category
-            "align_category_content",
-            "show_category_title",
-            "show_category_description",
-            # wishlist
-            "wishlist_opt_products_design_classes",
-            "wishlist_grid_columns",
-            "wishlist_mobile_columns",
-            "wishlist_gap",
-        }
-        # Default ppg to 1.
-        if "ppg" in options and not options["ppg"]:
-            options["ppg"] = 1
-        if "product_page_grid_columns" in options:
-            options["product_page_grid_columns"] = int(options["product_page_grid_columns"])
 
         # Checkout Extra Step
         if "extra_step" in options:
@@ -2006,9 +1902,7 @@ class WebsiteSale(payment_portal.PaymentPortal):
                 self.env["product.public.category"].browse(category_ids).exists()
             )
 
-        write_vals = {k: v for k, v in options.items() if k in writable_fields}
-        if write_vals:
-            self.env.website.write(write_vals)
+        self.env.website._write_shop_config(options)
 
     @route(["/shop/config/tag"], type="jsonrpc", auth="user")
     def _change_tag_config(self, tag_id, **options):
@@ -2055,32 +1949,8 @@ class WebsiteSale(payment_portal.PaymentPortal):
             category.cover_image = image_data
 
     @staticmethod
-    def _populate_currency_and_pricelist(kwargs):
-        kwargs.update({
-            "currency_id": request.env.website.currency_id.id,
-            "pricelist_id": request.pricelist.id,
-        })
-
-    @staticmethod
-    def _validate_and_get_category(category):
-        """Validate and return the `product.public.category` record corresponding to the provided
-        category, which can be a record, a record id, or a slug.
-
-        If the provided category is invalid, non-existing, or inaccessible, return an empty
-        recordset. Otherwise, return the corresponding record.
-
-        :param str|product.public.category category: The category to validate and return.
-        :return: The validated category, or an empty recordset.
-        :rtype: product.public.category
-        """
-        ProductCategory = request.env["product.public.category"]
-        if category and isinstance(category, str) and not category.isdigit():
-            return ProductCategory
-        if (
-            category := ProductCategory.browse(category and int(category)).exists()
-        ) and category.website_id.id in (request.env.website.id, False):
-            return category
-        return ProductCategory
+    def _populate_currency(kwargs):
+        kwargs["currency_id"] = request.env.website.currency_id.id
 
     def _get_attribute_value_params(self, query_params):
         """Extract the attribute value query params from a dict of more general query params.
@@ -2157,7 +2027,6 @@ class WebsiteSale(payment_portal.PaymentPortal):
         `grouped_attributes_values` (formatted as query params).
         """
         query = request.httprequest.args.to_dict(flat=False)
-        query.pop("attribute_values", None)
         slug = self.env["ir.http"]._slug
         for pa, pavs in grouped_attributes_values.items():
             query[slug(pa)] = ",".join([slug(pav) for pav in pavs])

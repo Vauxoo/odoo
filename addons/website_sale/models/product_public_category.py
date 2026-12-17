@@ -31,7 +31,7 @@ class ProductPublicCategory(models.Model):
     cover_image = fields.Image(
         string="Cover Image", help="Displayed only in the Category List Snippet."
     )
-    is_published = fields.Boolean(compute="_compute_is_published")
+    is_published = fields.Boolean(compute="_compute_is_published", index=False)
     not_in_shop = fields.Boolean(
         string="Not in Shop",
         help="If checked, the category will not be displayed in the main catalog page",
@@ -149,16 +149,17 @@ class ProductPublicCategory(models.Model):
         if not (operator == "in" and True in value):
             return NotImplemented
 
+        website = self.env.website or self.env["website"].browse(self.env.context.get("host_id"))
         published_products_domain = (
             Domain([("active", "=", True), ("is_published", "=", True)])
-            & self.env["website"].sale_product_domain()
+            & website.sale_product_domain()
         )
         # Bypass access rules in the subquery to avoid adding `has_published_products = True` twice.
         subquery = self._search(
             Domain("product_tmpl_ids", "any", published_products_domain), bypass_access=True
         )
         parents_and_self_have_published_products = SQL(
-            "SELECT unnest(string_to_array(left(c.parent_path, -1), '/'))::integer FROM %s c",
+            "SELECT unnest(string_to_array(left(c.parent_path, -1), '/'))::bigint FROM %s c",
             subquery.subselect(subquery.table.parent_path),
         )
 

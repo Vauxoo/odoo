@@ -1,5 +1,4 @@
 .o_font_color_selector {
-    @include o-input-number-no-arrows();
     --o-color-picker-bg: var(--popover-bg);
     width: 235px;
     max-height: inherit;
@@ -21,8 +20,6 @@
 }
 
 .o_color_picker_button {
-    @extend %o-preview-alpha-background;
-
     &::before, &::after {
         border-radius: 1px;
     }
@@ -96,7 +93,8 @@
     }
 }
 
-:root {
+/* :where() reduces the specificity, so that the grays the page declares win */
+:where(:root) {
     @each $color, $value in $grays {
         @include print-variable($color, $value);
     }

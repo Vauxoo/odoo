@@ -33,7 +33,7 @@ const threadModelPatch = {
         if (pushState) {
             this.setActiveURL();
         }
-        if (this.store.env.services.ui.isSmall && !this.store.is_welcome_page_displayed) {
+        if (this.store.ui.isSmall() && !this.store.is_welcome_page_displayed) {
             this.open({ focus: true });
         }
     },
@@ -44,7 +44,7 @@ const threadModelPatch = {
     /** @param {string} body */
     async askLeaveConfirmation(body) {
         await new Promise((resolve) => {
-            this.store.env.services.dialog.add(ConfirmationDialog, {
+            this.store.dialog.add(ConfirmationDialog, {
                 body: body,
                 confirmLabel: _t("Leave Conversation"),
                 confirm: resolve,

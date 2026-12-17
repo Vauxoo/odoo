@@ -1,14 +1,16 @@
-# -*- coding: utf-8 -*-
 # Part of Odoo. See LICENSE file for full copyright and licensing details.
 
 import ast
+import json
 import logging
 
 from odoo import exceptions
+
 from odoo.addons.base.tests.common import TransactionCaseWithUserDemo
 from odoo.tests.common import TransactionCase, ADMIN_USER_ID, tagged
 
 _logger = logging.getLogger(__name__)
+
 
 def noid(seq):
     """ Removes values that are not relevant for the test comparisons """
@@ -19,18 +21,20 @@ def noid(seq):
         d.pop('embedded_parent_res_id', None)
     return seq
 
+
 class FiltersCase(TransactionCaseWithUserDemo):
-    def setUp(self):
-        super(FiltersCase, self).setUp()
-        self.USER_NG = self.env['res.users'].name_search('demo')[0]
-        self.USER_ID = self.USER_NG[0]
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.USER_NG = cls.env['res.users'].name_search('demo')[0]
+        cls.USER_ID = cls.USER_NG[0]
 
     def build(self, model, *args):
         Model = self.env[model].with_user(ADMIN_USER_ID)
         Model.create(args)
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestGetFilters(FiltersCase):
 
     def test_own_filters(self):
@@ -84,6 +88,32 @@ class TestGetFilters(FiltersCase):
         ])
 
 
+class TestFiltersSort(FiltersCase):
+
+    def test_sort_on_non_sortable_field(self):
+        Filters = self.env['ir.filters'].with_user(self.USER_ID)
+        ir_filter = Filters.create({
+            'name': 'sorted',
+            'model_id': 'ir.filters',
+            'sort': json.dumps(['name desc', 'action_id']),
+        })
+
+        for sort in (['user_ids asc'], ['name', 'user_ids desc'], ['not_a_field']):
+            with self.subTest(sort=sort):
+                with self.assertRaises(exceptions.ValidationError):
+                    Filters.create({
+                        'name': 'unsortable',
+                        'model_id': 'ir.filters',
+                        'sort': json.dumps(sort),
+                    })
+                with self.assertRaises(exceptions.ValidationError):
+                    ir_filter.sort = json.dumps(sort)
+
+        # the sort is checked against the filter's model
+        with self.assertRaises(exceptions.ValidationError):
+            ir_filter.model_id = 'res.partner'
+
+
 @tagged('post_install', '-at_install', 'migration')
 class TestAllFilters(TransactionCase):
     def check_filter(self, name, model, domain, aggregates, groupby, order, context):
@@ -103,7 +133,7 @@ class TestAllFilters(TransactionCase):
             except ValueError as e:
                 raise self.failureException("Test filter '%s' failed: %s" % (name, e)) from None
             except KeyError as e:
-                raise self.failureException("Test filter '%s' failed: field or aggregate %s does not exist"% (name, e)) from None
+                raise self.failureException("Test filter '%s' failed: field or aggregate %s does not exist" % (name, e)) from None
         elif domain:
             try:
                 self.env[model].with_context(context).search(domain, order=order)
@@ -128,32 +158,33 @@ class TestAllFilters(TransactionCase):
                 )
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestEmbeddedFilters(FiltersCase):
 
-    def setUp(self):
-        super(FiltersCase, self).setUp()
-        self.USER_NG = self.env['res.users'].name_search('demo')[0]
-        self.USER_ID = self.USER_NG[0]
-        self.parent_action = self.env['ir.actions.act_window'].create({
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.USER_NG = cls.env['res.users'].name_search('demo')[0]
+        cls.USER_ID = cls.USER_NG[0]
+        cls.parent_action = cls.env['ir.actions.act_window'].create({
             'name': 'ParentAction',
             'res_model': 'res.partner',
         })
-        self.action_1 = self.env['ir.actions.act_window'].create({
+        cls.action_1 = cls.env['ir.actions.act_window'].create({
             'name': 'Action1',
             'res_model': 'res.partner',
         })
-        self.embedded_action_1 = self.env['ir.embedded.actions'].create({
+        cls.embedded_action_1 = cls.env['ir.embedded.actions'].create({
             'name': 'EmbeddedAction1',
             'parent_res_model': 'res.partner',
-            'parent_action_id': self.parent_action.id,
-            'action_id': self.action_1.id,
+            'parent_action_id': cls.parent_action.id,
+            'action_id': cls.action_1.id,
         })
-        self.embedded_action_2 = self.env['ir.embedded.actions'].create({
+        cls.embedded_action_2 = cls.env['ir.embedded.actions'].create({
             'name': 'EmbeddedAction2',
             'parent_res_model': 'res.partner',
-            'parent_action_id': self.parent_action.id,
-            'action_id': self.action_1.id,
+            'parent_action_id': cls.parent_action.id,
+            'action_id': cls.action_1.id,
         })
 
     def test_global_filters_with_embedded_action(self):

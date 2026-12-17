@@ -53,7 +53,7 @@
                         />
                         <i
                             t-att-style="background_style"
-                            class="css_attribute_color cursor-pointer d-block"
+                            class="css_attribute_color o_forced_colors_preserve cursor-pointer d-block"
                             t-att-title="ptav.name"
                         />
                     </div>
@@ -132,6 +132,7 @@
             <t t-set="opt_wsale_attributes" t-value="is_view_active('website_sale.products_attributes')"/>
             <t t-set="opt_wsale_filter_price" t-value="is_view_active('website_sale.filter_products_price')"/>
             <t t-set="opt_wsale_filter_tags" t-value="is_view_active('website_sale.filter_products_tags')"/>
+            <t t-set="opt_wsale_filter_ribbons" t-value="is_view_active('website_sale.ribbon_filter_pills')"/>
             <t t-set="opt_wsale_design_grid" t-value="'o_wsale_products_opt_design_grid' in website.shop_opt_products_design_classes"/>
 
             <t t-set="opt_wsale_categories_top" t-value="is_view_active('website_sale.products_categories_top')"/>
@@ -146,14 +147,14 @@
             <t t-set="opt_wsale_category_align" t-value="website.align_category_content"/>
 
             <t t-set="show_price_filter" t-value="opt_wsale_filter_price and opt_wsale_attributes"/>
+            <t t-set="show_ribbon_filters" t-value="opt_wsale_filter_ribbons and opt_wsale_attributes"/>
             <t
                 t-set="hasLeftColumn"
                 t-value="
                     (opt_wsale_categories and categories)
                     or (opt_wsale_attributes and (attributes or all_tags or opt_wsale_filter_price))
                     or show_price_filter
-                    or show_on_sale_filter
-                    or show_in_stock_filter
+                    or show_ribbon_filters
                 "
             />
 
@@ -191,7 +192,7 @@
                             class="d-none d-lg-block position-sticky align-self-start col clearfix pt-2"
                         >
                             <t t-call="website_sale.sidebar_dropzone_at_top"/>
-                            <div class="o_wsale_products_grid_before_rail ms-n2 px-lg-2 ps-2 overflow-y-scroll">
+                            <div class="o_wsale_products_grid_before_rail ms-n2 px-lg-2 ps-2 overflow-y-scroll scrollbar-width-none">
                                 <t
                                     t-set="is_sidebar_collapsible"
                                     t-value="is_view_active('website_sale.products_categories_list_collapsible')"
@@ -208,8 +209,8 @@
                                     t-value="(
                                         attrib_values
                                         or tags
-                                        or (show_on_sale_filter and on_sale_active)
-                                        or (show_in_stock_filter and in_stock_active)
+                                        or on_sale_active
+                                        or in_stock_active
                                         or (show_price_filter and isFilteringByPrice)
                                     )"
                                 />
@@ -223,7 +224,7 @@
                                 >
                                 </t>
                                 <div
-                                    t-if="show_on_sale_filter or show_in_stock_filter"
+                                    t-if="show_ribbon_filters"
                                     class="d-flex flex-wrap gap-2 py-3 border-top"
                                 >
                                     <t t-call="website_sale.ribbon_filter_pills"/>
@@ -235,7 +236,7 @@
                                         title="Clear Filters"
                                     >
                                         <small class="mx-auto"><b>Clear Filters</b></small>
-                                        <i class="oi" data-icon="close_small" role="presentation"/>
+                                        <i class="oi" data-icon="close_small" role="img" aria-hidden="true"/>
                                     </a>
                                 </div>
                                 <t t-call="website_sale.sidebar_dropzone_at_bottom"/>
@@ -270,21 +271,23 @@
                                         <span class="badge text-bg-info fw-normal base-fs">
                                             <t t-out="search"/>
                                             <a
+                                                aria-label="Clear search for this category"
                                                 title="Clear search for this category"
                                                 t-att-href="keep(search=0, **reset_filters)"
                                                 class="link-info"
                                             >
-                                                <i class="oi" data-icon="close_small" role="img"/>
+                                                <i class="oi" data-icon="close_small" role="img" aria-hidden="true"/>
                                             </a>
                                         </span>
                                         <span class="text-muted">in</span>
                                         <span class="badge text-bg-primary fw-normal base-fs">
                                             <t t-out="category.name"/>
                                             <a
+                                                aria-label="Search globally"
                                                 title="Search globally"
                                                 t-att-href="keep(shop_path, search=search, **reset_filters)"
                                             >
-                                                <i class="oi" data-icon="close_small" role="img"/>
+                                                <i class="oi" data-icon="close_small" role="img" aria-hidden="true"/>
                                             </a>
                                         </span>
                                     </t>
@@ -358,11 +361,11 @@
                                             <button
                                                 t-if="wsale_has_filters_btn"
                                                 t-attf-class="btn btn-{{navClass}} position-relative {{not wsale_has_filters_btn_lg and 'd-lg-none'}} {{not is_view_active('website_sale.search') and 'ms-auto'}} text-nowrap"
-                                                title="Filters"
+                                                title="Set filters"
                                                 data-bs-toggle="offcanvas"
                                                 data-bs-target="#o_wsale_offcanvas"
                                             >
-                                                <i class="oi" data-icon="tune" role="img"/>
+                                                <i class="oi" data-icon="tune" role="img" aria-label="Set filters"/>
                                                 <small t-attf-class="ms-1 {{(hasPricelistDropdown and is_view_active('website_sale.search') and is_view_active('website_sale.sort')) and 'd-none d-md-inline-block'}}">Filters</small>
                                                 <span
                                                     t-if="isFilteringByPrice or attrib_set or tags"
@@ -394,48 +397,38 @@
                                     t-attf-style="--o-wsale-ppr: {{ppr}}; --o-wsale-ppg: {{ppg}}; --o-wsale-products-grid-gap: {{gap}};"
                                     t-att-data-name="grid_block_name"
                                 >
-                                    <t t-foreach="bins" t-as="tr_product">
-                                        <t t-foreach="tr_product" t-as="td_product">
-                                            <t t-if="td_product">
-                                                <t t-set="col_height" t-value="td_product['y']"/>
-                                                <t t-set="col_width"
-                                                   t-value="12 // ppr * td_product['x']"/>
-                                                <t t-set="col_class" t-valuef="g-col-6"/>
-                                                <t t-set="col_class_lg"
-                                                   t-value="'g-col-lg-' + str(col_width)"/>
-                                                <t t-set="col_class_md"
-                                                   t-value="grid_md_allow_custom_cols and ('g-col-md-' + str(col_width)) or grid_md_use_3col and 'g-col-md-4' or 'g-col-md-6'"/>
-                                                <t t-set="col_is_stretched"
-                                                   t-value="(td_product['x'] &gt;= td_product['y'] * 2)"/>
-                                                <t t-set="col_is_custom_portrait"
-                                                   t-value="not col_is_stretched and (col_height &gt; td_product['x'])"/>
-                                                <t t-set="product" t-value="td_product['product']"/>
-                                                <t t-set="product_variant" t-value="product_variants[product]"/>
-                                                <t t-set="template_price_vals" t-value="get_product_prices(product)"/>
+                                    <t t-foreach="products" t-as="product">
+                                        <t t-set="col_width" t-value="12 // ppr"/>
+                                        <t t-set="col_class" t-valuef="g-col-6"/>
+                                        <t
+                                            t-set="col_class_lg"
+                                            t-value="'g-col-lg-' + str(col_width)"
+                                        />
+                                        <t
+                                            t-set="col_class_md"
+                                            t-value="grid_md_allow_custom_cols and ('g-col-md-' + str(col_width)) or grid_md_use_3col and 'g-col-md-4' or 'g-col-md-6'"
+                                        />
+                                        <t t-set="product_variant" t-value="product_variants[product]"/>
+                                        <t t-set="template_price_vals" t-value="get_product_prices(product)"/>
+                                        <t
+                                            t-set="ribbon"
+                                            t-value="product._get_ribbon(
+                                                price_vals=template_price_vals,
+                                                auto_assign_ribbons=auto_assign_ribbons,
+                                            )"
+                                        />
+                                        <div
+                                            t-attf-class="oe_product {{col_class}} {{col_class_md}} {{col_class_lg}}"
+                                            t-att-data-name="product_block_name"
+                                        >
+                                            <div class="o_wsale_product_grid_wrapper position-relative h-100">
                                                 <t
-                                                    t-set="ribbon"
-                                                    t-value="product._get_ribbon(
-                                                        price_vals=template_price_vals,
-                                                        auto_assign_ribbons=auto_assign_ribbons,
-                                                    )"
+                                                    t-call="website_sale.products_item"
+                                                    design_field="website.shop_opt_products_design_classes"
+                                                    product_href="product._get_product_url(product_query_params, grouped_attributes_values)"
                                                 />
-                                                <div
-                                                    t-attf-class="oe_product {{col_is_custom_portrait and 'oe_product_custom_portrait'}} {{col_class}} {{col_class_md}} {{col_class_lg}} {{col_is_stretched and 'oe_product_size_stretch'}}"
-                                                    t-attf-style="--o-wsale-products-grid-product-col-height: {{col_height}};"
-                                                    t-att-data-colspan="td_product['x'] != 1 and td_product['x']"
-                                                    t-att-data-rowspan="td_product['y'] != 1 and td_product['y']"
-                                                    t-att-data-name="product_block_name"
-                                                >
-                                                    <div t-attf-class="o_wsale_product_grid_wrapper position-relative h-100 o_wsale_product_grid_wrapper_#{td_product['x']}_#{td_product['y']}">
-                                                        <t
-                                                            t-call="website_sale.products_item"
-                                                            design_field="website.shop_opt_products_design_classes"
-                                                            product_href="product._get_product_url(product_query_params, grouped_attributes_values)"
-                                                        />
-                                                    </div>
-                                                </div>
-                                            </t>
-                                        </t>
+                                            </div>
+                                        </div>
                                     </t>
                                 </section>
                             </div>
@@ -562,7 +555,7 @@
                     <!-- Prevent editing the content in website builder -->
                     <span t-else="" t-out="dict(website_sale_sortable)[website.shop_default_sort]"/>
                 </span>
-                <i t-if="_icon_classes" t-attf-class="oi {{_icon_classes}}" data-icon="swap_vert" role="img"/>
+                <i t-if="_icon_classes" t-attf-class="oi {{_icon_classes}}" data-icon="swap_vert" role="img" aria-hidden="true"/>
             </a>
             <div class="dropdown-menu dropdown-menu-end" role="menu">
                 <t t-foreach="website_sale_sortable" t-as="sortby">
@@ -596,7 +589,7 @@
                t-value="'background: ' + str(v.html_color or v.name if not v.is_custom else '')"
             />
             <label t-attf-style="#{img_style or color_style}"
-                   t-attf-class="css_attribute_color cursor-pointer #{'active' if v.id in attrib_set else ''}"
+                   t-attf-class="css_attribute_color o_forced_colors_preserve cursor-pointer #{'active' if v.id in attrib_set else ''}"
             >
                 <input type="checkbox"
                        name="attribute_value"
@@ -620,7 +613,7 @@
                     t-att-value="'%s/%s' % (slug(a), slug(v))"
                     t-att-checked="'checked' if v.id in attrib_set else None"
                     t-att-title="v.name"
-                    class="w-100 h-100 opacity-0 cursor-pointer"
+                    class="cursor-pointer"
                 />
                 <div
                     class="oe_img_bg o_bg_img_center position-absolute top-0 w-100 h-100 rounded-1"
@@ -948,44 +941,6 @@
         <aside id="o_wsale_offcanvas"
                class="o_website_offcanvas offcanvas offcanvas-end p-0">
             <div id="o_wsale_offcanvas_content" class="accordion accordion-flush flex-grow-1 overflow-auto">
-                <!-- Show sorting only if it's not avavailbe in the topbar already -->
-                <div t-if="not is_view_active('website_sale.sort')" class="accordion-item">
-                    <t t-if="isSortingBy" t-set="isSortingBy" t-value="isSortingBy[0][1]"/>
-                    <t t-else="" t-set="isSortingBy" t-value="website.shop_default_sort"/>
-                    <h2 id="o_wsale_offcanvas_orderby_header" class="accordion-header mb-0">
-                        <button class="o_wsale_offcanvas_title accordion-button rounded-0 collapsed"
-                                type="button"
-                                data-bs-toggle="collapse"
-                                data-bs-target="#o_wsale_offcanvas_orderby"
-                                aria-expanded="false"
-                                aria-controls="o_wsale_offcanvas_orderby">
-                                <b>Sort By</b>
-                        </button>
-                    </h2>
-                    <div id="o_wsale_offcanvas_orderby"
-                         class="accordion-collapse collapse"
-                         aria-labelledby="o_wsale_offcanvas_orderby_header">
-                        <div class="accordion-body pt-0">
-                            <div class="list-group list-group-flush">
-                                <a t-foreach="website_sale_sortable" t-as="sortby"
-                                   role="menuitem"
-                                   rel="noindex,nofollow"
-                                   t-att-href="keep(order=sortby[0])"
-                                   class="list-group-item border-0 ps-0 pb-0">
-                                    <div class="form-check d-inline-block">
-                                        <input type="radio"
-                                               t-attf-onclick="location.href='#{keep(order=sortby[0])}';"
-                                               class="form-check-input o_not_editable"
-                                               name="wsale_sortby_radios_offcanvas"
-                                               t-att-checked="isSortingBy and isSortingBy == sortby[1]">
-                                            <label class="form-check-label fw-normal" t-out="sortby[1]"/>
-                                        </input>
-                                    </div>
-                                </a>
-                            </div>
-                        </div>
-                    </div>
-                </div>
                 <t
                     t-set="show_attribute_filters"
                     t-value="opt_wsale_attributes or opt_wsale_attributes_top"
@@ -1023,7 +978,7 @@
                    _classes_title.f="ms-n1 pt-3 pb-2"
                    isOffcanvas="True"/>
                 <div
-                    t-if="show_on_sale_filter or show_in_stock_filter"
+                    t-if="opt_wsale_filter_ribbons and show_attribute_filters"
                     class="d-flex flex-wrap gap-2 px-4 py-3 border-top"
                 >
                     <t t-call="website_sale.ribbon_filter_pills"/>
@@ -1035,8 +990,8 @@
                     t-value="(
                         attrib_values
                         or tags
-                        or (show_on_sale_filter and on_sale_active)
-                        or (show_in_stock_filter and in_stock_active)
+                        or on_sale_active
+                        or in_stock_active
                         or isFilteringByPrice
                     )"
                 />
@@ -1245,7 +1200,7 @@
                         data-bs-toggle="offcanvas"
                         data-bs-target="#o_wsale_offcanvas"
                     >
-                        <i class="oi" data-icon="tune" role="img"/>
+                        <i class="oi" data-icon="tune" role="img" aria-label="Set filters"/>
                         <span
                             t-if="isFilteringByPrice or attrib_set or tags"
                             t-attf-class="position-absolute top-0 start-100 translate-middle rounded-circle bg-danger p-1"
@@ -1327,7 +1282,7 @@
         <xpath expr="//div[contains(@t-attf-class, 'o_categories_collapse_title')]" position="attributes">
             <attribute name="t-attf-class" add="accordion-header" separator=" "/>
         </xpath>
-        <xpath expr="//div[contains(@t-attf-class, 'o_categories_collapse_title')]/b" position="replace">
+        <xpath expr="//div[contains(@t-attf-class, 'o_categories_collapse_title')]" position="replace" mode="inner">
             <button
                 class="accordion-button px-0 bg-transparent shadow-none"
                 type="button"
@@ -1372,6 +1327,7 @@
                             t-att-aria-expanded="isOpen and 'true' or 'false'"
                             t-attf-aria-controls="o_wsale_cat_accordion_{{c.id}}"
                             data-bs-toggle="collapse"
+                            t-attf-aria-label="Toggle {{c.name}} subcategories"
                             type="button"/>
                 </div>
                 <ul t-attf-id="o_wsale_cat_accordion_{{c.id}}"
@@ -1579,14 +1535,17 @@
         </t>
     </template>
 
-    <template id="website_sale.ribbon_filter_pills" name="Ribbon Filter Pills">
+    <template
+        id="website_sale.ribbon_filter_pills"
+        name="Filter by On Sale / In Stock"
+        active="False"
+    >
         <t
             t-set="active_pill_class"
             t-value="'btn border active bg-primary-subtle border-primary text-primary-emphasis'"
         />
         <t t-set="inactive_pill_class" t-value="'btn border'"/>
         <a
-            t-if="show_on_sale_filter"
             t-att-href="keep(on_sale=0 if on_sale_active else 1)"
             t-att-class="'o_wsale_ribbon_filter ' + (active_pill_class if on_sale_active else inactive_pill_class)"
             aria-label="Filter by on sale products"
@@ -1594,7 +1553,6 @@
             On sale
         </a>
         <a
-            t-if="show_in_stock_filter"
             t-att-href="keep(in_stock=0 if in_stock_active else 1)"
             t-att-class="'o_wsale_ribbon_filter ' + (active_pill_class if in_stock_active else inactive_pill_class)"
             aria-label="Filter by in stock products"

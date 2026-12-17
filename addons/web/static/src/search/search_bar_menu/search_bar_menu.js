@@ -2,12 +2,12 @@ import { Component, proxy, t, useProps, useScope } from "@odoo/owl";
 import { PropertiesGroupByItem } from "@web/search/properties_group_by_item/properties_group_by_item";
 import { SearchBarDropdown } from "../search_bar_dropdown";
 import { dropdownProps } from "@web/core/dropdown/dropdown";
+import { useDropdownState } from "@web/core/dropdown/dropdown_hooks";
 import { DropdownItem } from "@web/core/dropdown/dropdown_item";
 import { registry } from "@web/core/registry";
 import { sortBy } from "@web/core/utils/arrays";
 import { useBus, useService } from "@web/core/utils/hooks";
 import { location } from "@web/core/browser/browser";
-import { hasTouch } from "@web/core/browser/feature_detection";
 import { useCommand } from "@web/core/commands/command_hook";
 import { AccordionItem } from "@web/core/dropdown/accordion_item";
 import { AlertDialog } from "@web/core/confirmation_dialog/confirmation_dialog";
@@ -41,7 +41,7 @@ export class SearchBarMenu extends Component {
 
     setup() {
         this.facet_icons = FACET_ICONS;
-        this.hasTouch = hasTouch();
+        this.dropdownState = this.props.dropdownState ?? useDropdownState();
         // Filter
         this.actionService = useService("action");
         // GroupBy
@@ -57,6 +57,20 @@ export class SearchBarMenu extends Component {
         useBus(this.env.searchModel, "update", () => render(this));
         this.dialogService = useService("dialog");
         this.notificationService = useService("notification");
+        useCommand(
+            _t("Toggle search panel"),
+            () => {
+                if (this.dropdownState.isOpen) {
+                    this.dropdownState.close();
+                } else {
+                    this.dropdownState.open();
+                }
+            },
+            {
+                hotkey: "alt+shift+q",
+                hotkeyOptions: { bypassEditableProtection: true },
+            }
+        );
 
         // Add Share command
         if (this.env.config.actionId && !this.env.inDialog) {
@@ -180,6 +194,9 @@ export class SearchBarMenu extends Component {
      */
     validateField(fieldName, field) {
         const { groupable, type } = field;
+        if (this.env.searchModel.hideDateSearchItems && ["date", "datetime"].includes(type)) {
+            return false;
+        }
         return groupable && fieldName !== "id" && GROUPABLE_TYPES.includes(type);
     }
 
@@ -226,7 +243,7 @@ export class SearchBarMenu extends Component {
     get otherItems() {
         const registryMenus = [];
         for (const item of favoriteMenuRegistry.getAll()) {
-            if ("isDisplayed" in item ? this.scope.run(() => item.isDisplayed(this.env)) : true) {
+            if ("isDisplayed" in item ? this.scope.run(() => item.isDisplayed()) : true) {
                 registryMenus.push({
                     Component: item.Component,
                     groupNumber: item.groupNumber,
@@ -254,12 +271,32 @@ export class SearchBarMenu extends Component {
     }
 
     /**
+     * Encodes search model parameters (domain, groupBys & orderBy) into query string
+     * @return {string} eg. "domain=...,&orderBy=...". Can be empty and never start with "?".
+     */
+    generateQueryString() {
+        const { domain, groupBys, orderBy } = this.env.searchModel.getPreFavoriteValues();
+
+        const queryParts = [];
+        if (domain !== "[]") {
+            queryParts.push(`domain=${encodeURIComponent(domain)}`);
+        }
+        if (groupBys.length > 0) {
+            queryParts.push(`groupBy=${encodeURIComponent(JSON.stringify(groupBys))}`);
+        }
+        if (orderBy.length > 0) {
+            queryParts.push(`orderBy=${encodeURIComponent(JSON.stringify(orderBy))}`);
+        }
+        return queryParts.join("&");
+    }
+
+    /**
      * Adds encoded active filters to the current url and copies it to the user's
      * clipboard if possible. This url is parsed to reactivate filters if in route.
      */
     async shareViewUrl() {
         let shareUrl = location.href;
-        const extra = this.env.searchModel.generateQueryString();
+        const extra = this.generateQueryString();
         if (extra) {
             const [base, hash = ""] = location.href.split("#");
             shareUrl = base + (base.includes("?") ? "&" : "?") + extra + (hash ? "#" + hash : "");
@@ -268,7 +305,7 @@ export class SearchBarMenu extends Component {
         try {
             await navigator.clipboard.writeText(shareUrl);
         } catch {
-            // Can fail in some context like if the browser is unsafe.
+            // Can fail if the clipboard permission is denied or the document is not focused.
             this.dialogService.add(AlertDialog, {
                 title: _t("Share the current view"),
                 body: _t(

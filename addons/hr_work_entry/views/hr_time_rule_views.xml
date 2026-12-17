@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <odoo>
     <record id="hr_time_rule_action" model="ir.actions.act_window">
-        <field name="name">Time Rules</field>
+        <field name="name">Automatic Rules</field>
         <field name="res_model">hr.time.rule</field>
         <field name="view_mode">list,form</field>
         <field name="context">{'default_company_id': context.get('allowed_company_ids', [False])[0]}</field>
@@ -22,7 +22,7 @@
                                    placeholder="All countries"/>
                         </group>
                         <group>
-                            <field name="company_id" placeholder="All companies"/>
+                            <field name="company_id" placeholder="All companies" domain="[('id', 'in', allowed_company_ids)]"/>
                         </group>
                     </group>
 
@@ -32,11 +32,11 @@
                             <group string="Conditions" style="grid-template-columns: max-content 1fr; row-gap: 20px;">
 
                                 <label for="employee_domain" string="Employees" help="The rule will automatically apply to all times entries for matching employees."/>
-                                <field name="employee_domain" widget="domain" options="{'model': 'hr.employee'}" nolabel="1"/>
+                                <field name="employee_domain" widget="domain_company" options="{'model': 'hr.employee'}" nolabel="1"/>
 
                                 <!-- Time Type (input filter) -->
                                 <label for="condition_work_entry_type_ids" string="Time Type" help="If set, only selected types will be considered by this rule."/>
-                                <field name="condition_work_entry_type_ids" widget="many2many_tags"
+                                <field name="condition_work_entry_type_ids" widget="many2many_work_entry_type_tags" options="{'color_field': 'color'}"
                                     nolabel="1"
                                     placeholder="Select the time types considered in the rule's computation"/>
 
@@ -102,12 +102,12 @@
                             <separator string="Effect"/>
                             <group style="grid-template-columns: max-content 1fr; row-gap: 12px;">
                                 <span class="o_form_label" invisible="threshold_operator == 'less_than'">Set Excess to <sup class="d-print-none text-info p-1 ms-1" data-tooltip="You can define a time type that will be created to count the amount of time in excess.">?</sup></span>
-                                <span class="o_form_label" invisible="threshold_operator != 'less_than'">Set Deficit to <sup class="d-print-none text-info p-1 ms-1" data-tooltip="You can define a time type that will be created to count the amount of time missing to fullfill the condition.">?</sup></span>
+                                <span class="o_form_label" invisible="threshold_operator != 'less_than'">Set Deficit to <sup class="d-print-none text-info p-1 ms-1" data-tooltip="You can define a time type that will be created to count the amount of time missing to fulfill the condition.">?</sup></span>
                                 <div>
-                                    <field name="work_entry_type_id" nolabel="1"
+                                    <field name="work_entry_type_id" widget="many2one_work_entry_type" nolabel="1"
                                         options="{'no_create': True}"
                                         placeholder="Leave as it is"/>
-                                    <field name="country_work_entry_type_ids" invisible="1"/>
+                                    <field name="country_work_entry_type_ids" invisible="1"/> <!-- used in the python-declared domain of the work entry type fields of this page -->
                                 </div>
 
                             </group>
@@ -147,6 +147,7 @@
                 <field name="description" optional="hide"/>
                 <field name="amount_rate" string="Salary Rate (%)" optional="hide"/>
                 <field name="country_id" optional="hide"/>
+                <field name="company_id" column_invisible="True"/> <!-- read by the domain_count widget to count the employees of the company of the rule -->
             </list>
         </field>
     </record>

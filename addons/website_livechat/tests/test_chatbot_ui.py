@@ -17,21 +17,22 @@ from odoo.tools.misc import mute_logger
 
 @tests.tagged("is_tour")
 class TestLivechatChatbotUICommon(TestGetOperatorCommon, TestWebsiteLivechatCommon, ChatbotCase):
-    def setUp(self):
-        super().setUp()
-        self.env['im_livechat.channel'].search([
-            ('id', '!=', self.livechat_channel.id)
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.env['im_livechat.channel'].search([
+            ('id', '!=', cls.livechat_channel.id)
         ]).unlink()  # delete other channels to avoid them messing with the URL rules
 
-        self.livechat_channel.write({
+        cls.livechat_channel.write({
             'rule_ids': [(5, 0), (0, 0, {
                 'action': 'auto_popup',
                 'regex_url': '/',
-                'chatbot_script_id': self.chatbot_script.id,
+                'chatbot_script_id': cls.chatbot_script.id,
             })]
         })
 
-        self.env.ref('base.default_website').channel_id = self.livechat_channel.id
+        cls.env.ref('base.default_website').channel_id = cls.livechat_channel.id
 
     def chatbot_redirect_tour(self):
         chatbot_redirect_script = self.env["chatbot.script"].create(
@@ -132,8 +133,12 @@ class TestLivechatChatbotUI(TestLivechatChatbotUICommon):
             ("I want to speak with an operator", False, False),
             ("I will transfer you to a human.", operator, False),
             (
-                'invited <a href="#" data-oe-model="res.partner" data-oe-id="'
-                f'{operator_member.partner_id.id}" class="o_mail_redirect">@El Deboulonnator</a> to the conversation',
+                (
+                    'invited <a href="/mail/view?model=res.partner&amp;res_id='
+                    f'{operator_member.partner_id.id}"'
+                    f' data-oe-model="res.partner" data-oe-id="{operator_member.partner_id.id}"'
+                    ' class="o_mail_redirect">@El Deboulonnator</a> to the conversation'
+                ),
                 self.chatbot_script.operator_partner_id,
                 False,
             ),
@@ -400,7 +405,8 @@ class TestLivechatChatbotUI(TestLivechatChatbotUICommon):
         self.livechat_channel.rule_ids = self.env["im_livechat.channel.rule"].create(
             {"chatbot_script_id": chatbot_script.id},
         )
-        self.start_tour("/", "website_livechat.chatbot_restart_on_feedback_tour")
+        tests.new_test_user(self.env, login="portal_user", groups="base.group_portal")
+        self.start_tour("/", "website_livechat.chatbot_restart_on_feedback_tour", login="portal_user")
 
     @mute_logger("odoo.http")
     def test_chatbot_stop_when_agent_joins(self):

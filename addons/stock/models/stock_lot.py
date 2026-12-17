@@ -39,11 +39,12 @@ class StockLot(models.Model):
         partner_locations = locations.search([('usage', 'in', ('customer', 'supplier'))])
         return partner_locations + locations.warehouse_id.search([]).lot_stock_id
 
-    name = fields.Char('Lot/Serial Number', required=True, compute='_compute_name', store=True, readonly=False, help="Unique Lot/Serial Number", index='trigram', precompute=True)
+    name = fields.Char('Lot/Serial Number', required=True, compute='_compute_name', store=True,
+        readonly=False, help="Unique Lot/Serial Number", index='trigram', precompute=True, tracking=True)
     ref = fields.Char('Internal Reference', help="Internal reference number in case it differs from the manufacturer's lot/serial number")
     product_id = fields.Many2one(
         'product.product', 'Product', index=True,
-        domain=("[('tracking', '!=', False), ('is_storable', '=', True)] +"
+        ui_domain=("[('tracking', '!=', False), ('is_storable', '=', True)] +"
             " ([('product_tmpl_id', '=', context['default_product_tmpl_id'])] if context.get('default_product_tmpl_id') else [])"),
         required=True, check_company=True, tracking=True)
     uom_id = fields.Many2one(
@@ -56,11 +57,11 @@ class StockLot(models.Model):
     company_id = fields.Many2one('res.company', 'Company', index=True, store=True, readonly=False, compute='_compute_company_id')
     delivery_ids = fields.Many2many('stock.picking', compute='_compute_delivery_ids', string='Transfers')
     delivery_count = fields.Integer('Delivery order count', compute='_compute_delivery_ids')
-    partner_ids = fields.Many2many('res.partner', domain="['|', ('company_id', '=', False), ('company_id', '=?', company_id)]")
+    partner_ids = fields.Many2many('res.partner', ui_domain="['|', ('company_id', '=', False), ('company_id', '=?', company_id)]")
     lot_properties = fields.Properties('Properties', definition='product_id.lot_properties_definition', copy=True)
     location_id = fields.Many2one(
         'stock.location', 'Location', compute='_compute_single_location', store=True, readonly=False,
-        inverse='_set_single_location', domain="[('usage', '!=', 'view')]", group_expand='_read_group_location_id')
+        inverse='_set_single_location', ui_domain="[('usage', '!=', 'view')]", group_expand='_read_group_location_id')
     is_scrap = fields.Boolean('Is Scrapped', compute='_compute_is_scrap')
 
     @api.depends('product_id')
@@ -70,12 +71,24 @@ class StockLot(models.Model):
                 lot.name = lot.product_id.lot_sequence_id.next_by_id() if lot.product_id.lot_sequence_id else False
 
     @api.model
-    def generate_lot_names(self, first_lot, count):
+    def generate_lot_names(self, first_lot, count, product_sequence=False):
         """Generate `lot_names` from a string."""
+        # Get the lot sequence in order to extract prefix and suffix
+        seq = product_sequence or self.env.ref('stock.sequence_production_lots', raise_if_not_found=False)
+        sequence_prefix = sequence_suffix = ''
+        if seq:
+            sequence_prefix, sequence_suffix = seq._get_prefix_suffix()
+        # Remove the prefix and suffix before the computation of the number to be incremented
+        if not first_lot.endswith(sequence_suffix):
+            sequence_suffix = ''
+        if not first_lot.startswith(sequence_prefix):
+            sequence_prefix = ''
+        first_lot = first_lot.removesuffix(sequence_suffix)
+        first_lot = first_lot.removeprefix(sequence_prefix)
         # We look if the first lot contains at least one digit.
         caught_initial_number = regex_findall(r"\d+", first_lot)
         if not caught_initial_number:
-            return self.generate_lot_names(first_lot + "0", count)
+            return self.generate_lot_names(sequence_prefix + first_lot + "0" + sequence_suffix, count, product_sequence)
         # We base the series on the last number found in the base lot.
         initial_number = caught_initial_number[-1]
         padding = len(initial_number)
@@ -87,8 +100,8 @@ class StockLot(models.Model):
         initial_number = int(initial_number)
 
         return [{
-            'lot_name': '%s%s%s' % (prefix, str(initial_number + i).zfill(padding), suffix),
-        } for i in range(0, count)]
+            'lot_name': f'{sequence_prefix}{prefix}{str(initial_number + i).zfill(padding)}{suffix}{sequence_suffix}'
+        } for i in range(count)]
 
     @api.model
     def _get_next_serial(self, company, product):
@@ -98,7 +111,7 @@ class StockLot(models.Model):
                 ['|', ('company_id', '=', company.id), ('company_id', '=', False), ('product_id', '=', product.id)],
                 limit=1, order='id DESC')
             if last_serial:
-                return self.env['stock.lot'].generate_lot_names(last_serial.name, 2)[1]['lot_name']
+                return self.env['stock.lot'].generate_lot_names(last_serial.name, 2, product.lot_sequence_id)[1]['lot_name']
         return False
 
     @api.constrains('name', 'product_id', 'company_id')
@@ -212,7 +225,7 @@ class StockLot(models.Model):
         return vals_list
 
     @api.depends('quant_ids', 'quant_ids.quantity')
-    @api.depends_context('owner_id', 'package_id', 'to_date', 'location', 'warehouse_id', 'allowed_company_ids')
+    @api.depends_context('owner_id', 'package_id', 'to_date', 'location', 'warehouse_id', 'allowed_company_ids', 'owners')
     def _product_qty(self):
         domain_quant_loc, _, _, domain_move_in_loc, domain_move_out_loc = self.env['product.product']._get_domain_locations()
         owner_id = self.env.context.get('owner_id')
@@ -224,6 +237,16 @@ class StockLot(models.Model):
             domain_quant &= Domain([('owner_id', '=', owner_id)])
             domain_move_in_loc &= Domain([('owner_id', '=', owner_id)])
             domain_move_out_loc &= Domain([('owner_id', '=', owner_id)])
+        if 'owners' in self.env.context:
+            owners = self.env.context['owners']
+            if owners:
+                domain_quant &= Domain([('owner_id', 'in', owners)])
+                domain_move_in_loc &= Domain([('owner_id', 'in', owners)])
+                domain_move_out_loc &= Domain([('owner_id', 'in', owners)])
+            else:
+                domain_quant &= Domain([('owner_id', '=', False)])
+                domain_move_in_loc &= Domain([('owner_id', '=', False)])
+                domain_move_out_loc &= Domain([('owner_id', '=', False)])
         if package_id is not None:
             domain_quant &= Domain([('package_id', '=', package_id)])
         quant_qty_by_lot = dict(self.env['stock.quant']._read_group(domain_quant, ['lot_id'], ['quantity:sum']))

@@ -1,25 +1,18 @@
 import { BuilderAction } from "@html_builder/core/builder_action";
-import { getContrastingColor } from "@html_builder/utils/utils_css";
+import { normalizeColor } from "@html_builder/utils/utils_css";
 import { COLOR_COMBINATION_CLASSES } from "@html_editor/main/font/color_plugin";
-import { Plugin } from "@html_editor/plugin";
+import { Plugin, shared } from "@html_editor/plugin";
 import { getHtmlStyle } from "@html_editor/utils/formatting";
 import { withSequence } from "@html_editor/utils/resource";
 import { registry } from "@web/core/registry";
 import { _t } from "@web/core/l10n/translation";
 import { localization } from "@web/core/l10n/localization";
-import { convertCSSColorToRgba } from "@web/core/utils/colors";
-
-/**
- * @typedef { Object } NavTabsStyleOptionShared
- * @property { NavTabsStyleOptionPlugin['isNavItem'] } isNavItem
- * @property { NavTabsStyleOptionPlugin['getActiveOverlayButtons'] } getActiveOverlayButtons
- * @property { NavTabsStyleOptionPlugin['moveNavItem'] } moveNavItem
- */
+import { convertCSSColorToRgba, getContrastingColor } from "@web/core/utils/colors";
 
 export class NavTabsStyleOptionPlugin extends Plugin {
     static id = "navTabsOptionStyle";
     static dependencies = ["color"];
-    static shared = ["isNavItem", "getActiveOverlayButtons", "moveNavItem"];
+    static shared = shared(["isNavItem", "getActiveOverlayButtons", "moveNavItem"]);
     /** @type {import("plugins").WebsiteResources} */
     resources = {
         builder_actions: {
@@ -31,10 +24,10 @@ export class NavTabsStyleOptionPlugin extends Plugin {
             getButtons: this.getActiveOverlayButtons.bind(this),
         }),
         is_unremovable_selectors: ".nav-item",
-        is_node_splittable_predicates: (node) => {
-            if (this.isUnsplittable(node)) {
-                return false;
-            }
+        properties: {
+            predicate:
+                ":is(.s_tabs, .s_tabs_images) li.nav-item, :is(.s_tabs, .s_tabs_images) li.nav-item *",
+            splittable: false,
         },
         dropzone_selectors: {
             selector: ".s_tabs, .s_tabs_images",
@@ -118,15 +111,6 @@ export class NavTabsStyleOptionPlugin extends Plugin {
         }
     }
 
-    isUnsplittable(node) {
-        return (
-            node &&
-            node.nodeType === Node.ELEMENT_NODE &&
-            node.closest(".s_tabs, .s_tabs_images") &&
-            node.closest("li")?.classList.contains("nav-item")
-        );
-    }
-
     /**
      * Adapts the active tab background color to contrast with the link color on
      * "buttons" and "tabs" tabs, when the background is not an o_cc.
@@ -141,7 +125,7 @@ export class NavTabsStyleOptionPlugin extends Plugin {
                 .getPropertyValue("--tabs-link-color");
         }
         const contrastColor = convertCSSColorToRgba(
-            getContrastingColor(linksColor, getHtmlStyle(this.document))
+            getContrastingColor(normalizeColor(linksColor, getHtmlStyle(this.document)))
         );
         editingElement.style.setProperty(
             "--tabs-active-bg-color",
@@ -161,7 +145,7 @@ export class NavTabsStyleOptionPlugin extends Plugin {
             if (!value.startsWith("o_cc")) {
                 // Defaults on a link color that contrasts with the background.
                 const contrastColor = convertCSSColorToRgba(
-                    getContrastingColor(bgColor, getHtmlStyle(this.document))
+                    getContrastingColor(normalizeColor(bgColor, getHtmlStyle(this.document)))
                 );
                 const linksColor = `rgba(${contrastColor.red}, ${contrastColor.green}, ${contrastColor.blue})`;
                 for (const tabLinkEl of editingElement.querySelectorAll(".s_tabs_nav .nav-link")) {

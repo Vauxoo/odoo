@@ -115,7 +115,7 @@ class ReportMrpReport_Mo_Overview(models.AbstractModel):
         operation_cost_by_product = defaultdict(float)
         for bp_move in production.move_byproduct_ids:
             # Byproducts without cost share are irrelevant in a cost breakdrown.
-            if bp_move.state == 'cancel' or float_is_zero(bp_move.cost_share, precision_digits=2):
+            if bp_move.quantity <= 0 or float_is_zero(bp_move.cost_share, precision_digits=2):
                 continue
             # As UoMs can vary, we use the default UoM of each product
             quantities_by_product[bp_move.product_id] += bp_move.uom_id._compute_quantity(bp_move.quantity, bp_move.product_id.uom_id, rounding_method='HALF-UP')
@@ -160,6 +160,7 @@ class ReportMrpReport_Mo_Overview(models.AbstractModel):
     def _get_mo_summary(self, production, components, current_mo_cost, remaining_cost_share):
         currency = (production.company_id or self.env.company).currency_id
         mo_cost = current_mo_cost * remaining_cost_share
+        producible_qty, max_producible_qty = self._compute_producible_qty(production, components)
         return {
             'level': 0,
             'model': production._name,
@@ -168,14 +169,17 @@ class ReportMrpReport_Mo_Overview(models.AbstractModel):
             'product_model': production.product_id._name,
             'product_id': production.product_id.id,
             'state': production.state,
-            'formatted_state': self._format_state(production, components),
+            'producible_qty': producible_qty,
+            'max_producible_qty': max_producible_qty,
+            'formatted_state': self._format_state(production, components, producible_qty),
             'has_bom': bool(production.bom_id),
             'quantity': production.product_qty if production.state != 'done' else production.qty_produced,
             'uom_name': production.uom_id.display_name,
             'uom_precision': self._get_uom_precision(),
             'receipt': self._check_planned_start(production.date_deadline, self._get_replenishment_receipt(production, components)),
-            'unit_cost': self._get_unit_cost(production.move_finished_ids.filtered(lambda m: m.product_id == production.product_id)),
+            'unit_cost': self._get_unit_cost(production.move_finished_ids.filtered(lambda m: m.product_id == production.product_id)[:1]),
             'mo_cost': currency.round(mo_cost),
+            'cost_share': remaining_cost_share,
             'currency_id': currency.id,
             'currency': currency,
         }
@@ -187,14 +191,9 @@ class ReportMrpReport_Mo_Overview(models.AbstractModel):
             return 0.0
         return move.product_id.uom_id._compute_price(move.product_id.standard_price, move.uom_id)
 
-    def _format_state(self, record, components=False):
-        """ For MOs, provide a custom state based on the demand vs quantities available for components.
-        All other records types will provide their standard state value.
-        :param dict components: components in the structure provided by `_get_components_data`
-        :return: string to be used as custom state
-        """
+    def _compute_producible_qty(self, record, components):
         if record._name != 'mrp.production' or record.state not in ('draft', 'confirmed') or not components:
-            return dict(record._fields['state']._description_selection(self.env)).get(record.state)
+            return 0, 0
         components_qty_to_produce = defaultdict(float)
         components_qty_reserved = defaultdict(float)
         components_qty_free = defaultdict(float)
@@ -207,7 +206,7 @@ class ReportMrpReport_Mo_Overview(models.AbstractModel):
             components_qty_to_produce[product] += uom._compute_quantity(component["quantity"], product.uom_id)
             components_qty_reserved[product] += uom._compute_quantity(component["quantity_reserved"], product.uom_id)
             components_qty_free[product] = uom._compute_quantity(component["quantity_free"], product.uom_id)
-        producible_qty = record.product_qty
+        producible_qty, max_producible_qty = record.product_qty, float('inf')
         for product, comp_qty_to_produce in components_qty_to_produce.items():
             if product.uom_id.is_zero(comp_qty_to_produce):
                 continue
@@ -215,14 +214,23 @@ class ReportMrpReport_Mo_Overview(models.AbstractModel):
                 record.product_qty * (components_qty_reserved[product] + components_qty_free[product]) / comp_qty_to_produce,
                 rounding_method='DOWN',
             )
-            if record.uom_id.compare(comp_producible_qty, 0) <= 0:
-                return _("Not Ready")
             producible_qty = min(comp_producible_qty, producible_qty)
+            max_producible_qty = min(comp_producible_qty, max_producible_qty)
+        return producible_qty, max_producible_qty
+
+    def _format_state(self, record, components=False, producible_qty=0):
+        """ For MOs, provide a custom state based on the demand vs quantities available for components.
+        All other records types will provide their standard state value.
+        :param dict components: components in the structure provided by `_get_components_data`
+        :return: string to be used as custom state
+        """
+        if record._name != 'mrp.production' or record.state not in ('draft', 'confirmed') or not components:
+            return dict(record._fields['state']._description_selection(self.env)).get(record.state)
         if record.uom_id.compare(producible_qty, 0) <= 0:
             return _("Not Ready")
         elif record.uom_id.compare(producible_qty, record.product_qty) == -1:
             producible_qty = float_repr(producible_qty, self.env['decimal.precision'].precision_get('Product Unit'))
-            return _("%(producible_qty)s Ready", producible_qty=producible_qty)
+            return _("%(producible_qty)s Ready To Produce", producible_qty=producible_qty)
         return _("Ready")
 
     def _get_uom_precision(self):
@@ -236,7 +244,7 @@ class ReportMrpReport_Mo_Overview(models.AbstractModel):
 
     def _get_operations_data(self, production, level=0, current_index=False):
         if production.state == "done":
-            return self._get_finished_operation_data(production, level, current_index)
+            return self._get_finished_operation_data(production.with_context(display_qty_produced=True), level, current_index)
         currency = (production.company_id or self.env.company).currency_id
         operations = []
         total_expected_time = 0.0
@@ -293,7 +301,7 @@ class ReportMrpReport_Mo_Overview(models.AbstractModel):
         for index, workorder in enumerate(production.workorder_ids):
             estimate_cost = workorder._should_estimate_cost()
             hourly_cost = workorder.costs_hour or workorder.workcenter_id.costs_hour
-            duration = (workorder.duration_expected if estimate_cost else workorder.get_duration()) / 60
+            duration = workorder.duration_expected / 60 if estimate_cost else workorder._get_actual_duration()
             operation_cost = duration * hourly_cost
             total_duration += duration
             total_duration_expected += workorder.duration_expected
@@ -333,7 +341,8 @@ class ReportMrpReport_Mo_Overview(models.AbstractModel):
         total_mo_cost = 0
         for index, move_bp in enumerate(production.move_byproduct_ids):
             product = move_bp.product_id
-            cost_share = move_bp.cost_share / 100
+            quantity = move_bp.product_uom_qty if production.state != 'done' else move_bp.quantity
+            cost_share = move_bp.cost_share / 100 if quantity > 0 else 0
             byproducts_cost_portion += cost_share
             mo_cost = current_mo_cost * cost_share
             total_mo_cost += mo_cost
@@ -343,7 +352,7 @@ class ReportMrpReport_Mo_Overview(models.AbstractModel):
                 'model': product._name,
                 'id': product.id,
                 'name': product.display_name,
-                'quantity': move_bp.product_uom_qty if move_bp.state != 'done' else move_bp.quantity,
+                'quantity': quantity,
                 'uom_name': move_bp.uom_id.display_name,
                 'uom_precision': self._get_uom_precision(),
                 'unit_cost': self._get_unit_cost(move_bp),
@@ -537,13 +546,20 @@ class ReportMrpReport_Mo_Overview(models.AbstractModel):
                 remaining_cost_share, byproducts = self._get_byproducts_data(doc_in, initial_mo_cost, level + 2, replenishment_index)
                 replenishment['byproducts'] = byproducts
                 replenishment['summary']['mo_cost'] = initial_mo_cost * remaining_cost_share
+                replenishment['summary']['cost_share'] = remaining_cost_share
 
             if self._is_doc_in_done(doc_in):
                 replenishment['summary']['receipt'] = self._format_receipt_date('available')
             else:
                 replenishment['summary']['receipt'] = self._check_planned_start(production.date_start, self._get_replenishment_receipt(doc_in, replenishment.get('components', [])))
 
-            replenishment['summary']['formatted_state'] = self._format_state(doc_in, replenishment['components']) if doc_in._name == 'mrp.production' else self._format_state(doc_in)
+            if doc_in._name == 'mrp.production':
+                producible_qty, max_producible_qty = self._compute_producible_qty(doc_in, replenishment['components'])
+                replenishment['summary']['producible_qty'] = producible_qty
+                replenishment['summary']['max_producible_qty'] = max_producible_qty
+                replenishment['summary']['formatted_state'] = self._format_state(doc_in, replenishment['components'], producible_qty)
+            else:
+                replenishment['summary']['formatted_state'] = self._format_state(doc_in)
             replenishments.append(replenishment)
             total_ordered += replenishment['summary']['quantity']
 

@@ -26,7 +26,7 @@ class SaleOrderTemplateLine(models.Model):
 
     sale_order_template_id = fields.Many2one(
         comodel_name="sale.order.template",
-        string="Quotation Template Reference",
+        string="Quotation Template",
         index=True,
         required=True,
         ondelete="cascade",
@@ -44,7 +44,7 @@ class SaleOrderTemplateLine(models.Model):
     product_id = fields.Many2one(
         comodel_name="product.product",
         check_company=True,
-        domain=lambda self: self._product_id_domain(),
+        domain=[("sale_ok", "=", True), ("type", "!=", "combo")],
     )
     product_template_id = fields.Many2one(
         string="Product Template",
@@ -52,8 +52,8 @@ class SaleOrderTemplateLine(models.Model):
         compute="_compute_product_template_id",
         readonly=False,
         search="_search_product_template_id",
-        # magic way to make sure the domain integrates the check_company _domain_product_id logics
-        # despite not being a check_company=True field
+        # magic way to make sure the domain integrates the product domain, including the
+        # check_company logic despite not being a check_company=True field
         domain=lambda self: self._fields["product_id"]._description_domain(self.env),
     )
 
@@ -99,7 +99,7 @@ class SaleOrderTemplateLine(models.Model):
     product_uom_id = fields.Many2one(
         comodel_name="uom.uom",
         string="Unit",
-        domain="[('id', 'in', allowed_uom_ids)] if allowed_uom_ids or mandatory_product else []",
+        ui_domain="[('id', 'in', allowed_uom_ids)] if allowed_uom_ids or mandatory_product else []",
         compute="_compute_product_uom_id",
         store=True,
         readonly=False,
@@ -146,6 +146,9 @@ class SaleOrderTemplateLine(models.Model):
         string="Unit Price", digits="Product Price", min_display_digits="Product Price"
     )
     tax_ids = fields.Many2many(string="Taxes", comodel_name="account.tax", check_company=True)
+    purchase_price = fields.Float(
+        string="Unit Cost", min_display_digits="Product Price", copy=False
+    )
 
     mandatory_product = fields.Boolean(
         string="Is Product Mandatory", compute="_compute_mandatory_product"
@@ -347,11 +350,6 @@ class SaleOrderTemplateLine(models.Model):
 
     # === BUSINESS METHODS ===#
 
-    @api.model
-    def _product_id_domain(self):
-        """Return the domain of the products that can be added to the template."""
-        return [("sale_ok", "=", True), ("type", "!=", "combo")]
-
     def _prepare_order_line_values(self, fiscal_position, currency):
         """Prepare values to create a sale order line from a template line.
 
@@ -390,6 +388,9 @@ class SaleOrderTemplateLine(models.Model):
                 "discount": self.discount,
                 "price_unit": self.sale_order_template_id.currency_id._convert(
                     from_amount=self.price_unit, to_currency=currency
+                ),
+                "purchase_price": self.sale_order_template_id.currency_id._convert(
+                    from_amount=self.purchase_price, to_currency=currency
                 ),
             })
         else:

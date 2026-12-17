@@ -1,5 +1,4 @@
 import { Component, useProps, proxy, t } from "@odoo/owl";
-import { _t } from "@web/core/l10n/translation";
 
 
 export class StockValuationReportLine extends Component {
@@ -37,6 +36,9 @@ export class StockValuationReportLine extends Component {
         if (this.props.line?.credit) {
             return this.env.formatMonetary(this.props.line.credit);
         }
+        if (!this.state.displaySublines && this.props.sublines?.length === 1 && this.props.sublines[0].credit) {
+            return this.env.formatMonetary(this.props.sublines[0].credit);
+        }
         return false;
     }
 
@@ -47,14 +49,13 @@ export class StockValuationReportLine extends Component {
     }
 
     get debit() {
-        if (this.props.line?.debit) {
+        if (this.props.line?.debit || (this.props.line?.account_id && !this.props.line.credit)) {
             return this.env.formatMonetary(this.props.line.debit);
         }
+        if (!this.state.displaySublines && this.props.sublines?.length === 1 && this.props.sublines[0].debit) {
+            return this.env.formatMonetary(this.props.sublines[0].debit);
+        }
         return false;
-    }
-
-    get displayTotalOnSeparateLine() {
-        return Boolean(this.props.value && this.state.displaySublines);
     }
 
     get formattedValue() {
@@ -66,19 +67,6 @@ export class StockValuationReportLine extends Component {
 
     get label() {
         return this.props.label || this.props.line.account?.display_name;
-    }
-
-    get totalProps() {
-        const props = {
-            class: "total",
-            label: _t("Total"),
-            level: this.props.level,
-            value: this.props.value,
-        };
-        if (this.props.onClickMethod) {
-            props.onClickMethod = this.props.onClickMethod;
-        }
-        return props;
     }
 
     // On Click Methods --------------------------------------------------------

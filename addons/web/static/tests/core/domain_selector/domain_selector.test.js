@@ -44,10 +44,12 @@ import {
     mountWithCleanup,
     onRpc,
     serverState,
+    patchWithCleanup,
 } from "@web/../tests/web_test_helpers";
 import { SELECTORS } from "./domain_selector_helpers";
 
 import { DomainSelector } from "@web/core/domain_selector/domain_selector";
+import { TreeEditor } from "@web/core/tree_editor/tree_editor";
 
 function addProductIds() {
     Partner._fields.product_ids = fields.Many2many({
@@ -229,7 +231,7 @@ test("building a domain with an invalid path (2)", async () => {
     await makeDomainSelector({
         domain: `[(bloup, "=", "abc")]`,
         update(domain) {
-            expect(domain).toBe(`[("id", "=", 1)]`);
+            expect(domain).toBe(`[("id", "in", [])]`);
         },
     });
 
@@ -240,8 +242,52 @@ test("building a domain with an invalid path (2)", async () => {
 
     await clearNotSupported();
     expect(getCurrentPath()).toBe("Id");
-    expect(getCurrentOperator()).toBe(label("="));
-    expect(getCurrentValue()).toBe("1");
+    expect(getCurrentOperator()).toBe(label("in"));
+    expect(getCurrentValue()).toBe("");
+});
+
+test("id field: record selector with operator '='", async () => {
+    await makeDomainSelector({
+        domain: `[("id", "=", 1)]`,
+    });
+    expect(getCurrentPath()).toBe("Id");
+    expect(getCurrentValue()).toBe("first record");
+});
+
+test("id field: multi-record selector with operator 'in'", async () => {
+    await makeDomainSelector({
+        domain: `[("id", "in", [1, 2])]`,
+        update(domain) {
+            expect.step(domain);
+        },
+    });
+    expect(getCurrentPath()).toBe("Id");
+    expect(getCurrentOperator()).toBe(label("in"));
+    expect(getCurrentValue()).toBe("first record second record");
+
+    await editValue("aa", { confirm: false });
+    await runAllTimers();
+    await contains(".dropdown-menu li").click();
+    expect(getCurrentValue()).toBe("first record second record aaa");
+    expect.verifySteps([`[("id", "in", [1, 2, 4])]`]);
+});
+
+test("id field: display names in readonly mode", async () => {
+    await makeDomainSelector({
+        domain: `[("id", "in", [1, 2, 9999])]`,
+        readonly: true,
+    });
+    expect(".o_tree_editor_condition").toHaveText(
+        "Id\n=\nfirst record\nor\nsecond record\nor\nMissing record"
+    );
+});
+
+test("id field on a related model: record selector on the related model", async () => {
+    await makeDomainSelector({
+        domain: `[("product_id.id", "in", [37])]`,
+    });
+    expect(getCurrentPath()).toBe("Product > Id");
+    expect(getCurrentValue()).toBe("xphone");
 });
 
 test("building a domain with an invalid path (3)", async () => {
@@ -473,6 +519,31 @@ test("cache fields_get", async () => {
     expect.verifySteps(["fields_get"]);
 });
 
+test("re-rendering with the same props does not reload the domain", async () => {
+    patchWithCleanup(DomainSelector.prototype, {
+        async onPropsUpdated() {
+            expect.step("DomainSelector");
+            return super.onPropsUpdated(...arguments);
+        },
+    });
+    patchWithCleanup(TreeEditor.prototype, {
+        async onPropsUpdated() {
+            expect.step("TreeEditor");
+            return super.onPropsUpdated(...arguments);
+        },
+    });
+    const parent = await makeDomainSelector({ domain: `[("foo", "=", "kikou")]` });
+    expect.verifySteps(["DomainSelector", "TreeEditor"]);
+
+    render(parent, true);
+    await animationFrame();
+    expect.verifySteps([]);
+
+    await parent.set(`[("foo", "=", "abc")]`);
+    expect.verifySteps(["DomainSelector", "TreeEditor"]);
+    expect(getCurrentValue()).toBe("abc");
+});
+
 test("selection field with operator change from 'set' to '='", async () => {
     await makeDomainSelector({ domain: `[['state', '!=', False]]` });
     expect(getCurrentPath()).toBe("State");
@@ -543,7 +614,7 @@ test("parse -1", async () => {
             <DomainSelector resModel="'partner'" domain="this.domain" readonly="false"/>
         `;
         setup() {
-            this.domain = `[("id", "=", -1)]`;
+            this.domain = `[("int", "=", -1)]`;
         }
     }
     await mountWithCleanup(Parent);
@@ -648,40 +719,6 @@ test("default condition depends on available fields", async () => {
     expect.verifySteps(['[("user_id", "in", [])]']);
 });
 
-test("debug input in model field selector popover", async () => {
-    class Parent extends Component {
-        static components = { DomainSelector };
-        static template = xml`
-            <DomainSelector
-                resModel="'partner'"
-                domain="this.domain"
-                readonly="false"
-                isDebugMode="true"
-                update.bind="this.update"
-            />
-        `;
-        setup() {
-            this.domain = `[("id", "=", 1)]`;
-        }
-        update(domain) {
-            expect.step(domain);
-            this.domain = domain;
-            render(this);
-        }
-    }
-    await mountWithCleanup(Parent);
-    await openModelFieldSelectorPopover();
-    await contains(".o_model_field_selector_debug").edit("a", { confirm: "tab" });
-    await contains(".o_model_field_selector_popover_close").click();
-    expect.verifySteps([`[("a", "=", 1)]`]);
-    expect(getCurrentPath()).toBe("a");
-    expect(".o_model_field_selector_warning").toHaveCount(1);
-    expect(getOperatorOptions()).toHaveLength(1);
-    expect(getCurrentOperator()).toBe(label("="));
-    expect(getCurrentValue()).toBe("1");
-    expect(SELECTORS.debugArea).toHaveValue(`[("a", "=", 1)]`);
-});
-
 test("between operator", async () => {
     await makeDomainSelector({
         domain: `["&", ("int", ">=", 1), ("int", "<=", 4)]`,
@@ -740,6 +777,25 @@ test("between operator (5)", async () => {
     expect(".o_domain_selector").toHaveText(
         `Match\nany\nof the following rules:\nInt\nbetween\n1\nand\n4\n0\n=\n1`
     );
+});
+
+test("between operator on id field", async () => {
+    await makeDomainSelector({
+        domain: `["&", ("id", ">=", 1), ("id", "<=", 4)]`,
+        update(domain) {
+            expect.step(domain);
+        },
+    });
+    expect(getCurrentPath()).toBe("Id");
+    expect(getCurrentOperator()).toBe("between");
+    expect("input").toHaveCount(2);
+    expect("input:first").toHaveValue("1");
+    expect("input:eq(1)").toHaveValue("4");
+
+    await selectOperator("in");
+    expect(getCurrentOperator()).toBe(label("in"));
+    expect(getCurrentValue()).toBe("");
+    expect.verifySteps([`[("id", "in", [])]`]);
 });
 
 test("expressions in between operator", async () => {
@@ -1955,7 +2011,7 @@ test("Include archived on empty tree", async () => {
 
     await addNewRule();
     expect(SELECTORS.condition).toHaveCount(1);
-    expect.verifySteps(['["&", ("id", "=", 1), ("active", "in", [True, False])]']);
+    expect.verifySteps(['["&", ("id", "in", []), ("active", "in", [True, False])]']);
 });
 
 test("Include archived not shown when model doesn't have the active field", async () => {
@@ -2116,8 +2172,8 @@ test(`any/not any operator in editable mode (add a rule in empty sub domain)`, a
     expect(getCurrentPath()).toBe("Product");
     expect(getCurrentOperator()).toBe("matches");
     expect(getCurrentPath(1)).toBe("Id");
-    expect(getCurrentOperator(1)).toBe(label("="));
-    expect(SELECTORS.debugArea).toHaveValue(`[("product_id", "any", [("id", "=", 1)])]`);
+    expect(getCurrentOperator(1)).toBe(label("in"));
+    expect(SELECTORS.debugArea).toHaveValue(`[("product_id", "any", [("id", "in", [])])]`);
 });
 
 test(`any/not any operator (readonly) with custom domain as value`, async () => {
@@ -2233,11 +2289,11 @@ test(`any/not any operator (readonly)`, async () => {
         },
         {
             domain: `[("product_id", "any", ["&", ("name", "in", ["JD7", "KDB"]), ("team_id", "not any", ["&", ("id", "=", 17), ("name", "ilike", "mancity")])])]`,
-            text: `Match\nall\nof the following rules:\nProduct\n:\nall\nof:\nProduct Name\n=\nJD7\nor\nKDB\nProduct Team\n: not\nall\nof:\nId\n=\n17\nTeam Name\ncontains\nmancity`,
+            text: `Match\nall\nof the following rules:\nProduct\n:\nall\nof:\nProduct Name\n=\nJD7\nor\nKDB\nProduct Team\n: not\nall\nof:\nId\n=\nMissing record\nTeam Name\ncontains\nmancity`,
         },
         {
             domain: `[("product_id", "any", ["|", ("name", "in", ["JD7", "KDB"]), ("team_id", "not any", ["|", ("id", "=", 17), ("name", "ilike", "mancity")])])]`,
-            text: `Match\nall\nof the following rules:\nProduct\n:\nany\nof:\nProduct Name\n=\nJD7\nor\nKDB\nProduct Team\n: not\nany\nof:\nId\n=\n17\nTeam Name\ncontains\nmancity`,
+            text: `Match\nall\nof the following rules:\nProduct\n:\nany\nof:\nProduct Name\n=\nJD7\nor\nKDB\nProduct Team\n: not\nany\nof:\nId\n=\nMissing record\nTeam Name\ncontains\nmancity`,
         },
     ];
     const parent = await makeDomainSelector({ readonly: true });
@@ -2264,7 +2320,7 @@ test("shorten descriptions of long lists", async () => {
         readonly: true,
     });
     expect(".o_tree_editor_condition").toHaveText(
-        `Id\n=\n${values.slice(0, 4).join("\nor\n")}\nor\n...`
+        "Id\n=\nMissing record\nor\nMissing record\nor\nMissing record\nor\nMissing record\nor\n..."
     );
 });
 
@@ -2341,7 +2397,7 @@ test("Any operator supported even if not proposed", async () => {
         "matches",
     ]);
     await addNewRule();
-    expect.verifySteps([`[("product_id", "any", [("id", "=", 1)])]`]);
+    expect.verifySteps([`[("product_id", "any", [("id", "in", [])])]`]);
 });
 
 test("Hierarchical operators", async () => {
@@ -2352,7 +2408,7 @@ test("Hierarchical operators", async () => {
         },
     });
     await addNewRule();
-    expect.verifySteps(['[("id", "=", 1)]']);
+    expect.verifySteps(['[("id", "in", [])]']);
     await openModelFieldSelectorPopover();
     await contains(
         ".o_model_field_selector_popover .o_model_field_selector_popover_item_name:contains(Product)"

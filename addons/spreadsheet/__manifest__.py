@@ -18,7 +18,6 @@
         'spreadsheet.o_spreadsheet_core': [
             'web/static/src/views/graph/graph_model.js',
             'web/static/src/views/pivot/pivot_model.js',
-            'web/static/src/polyfills/clipboard.js',
             ('include', 'web.chartjs_lib'),
             'spreadsheet/static/src/o_spreadsheet/o_spreadsheet.js',
             'spreadsheet/static/src/**/*.js',
@@ -42,12 +41,12 @@
             ('remove', 'spreadsheet/static/src/ir_ui_menu/spreadsheet_link_service.js'),
             ('remove', 'spreadsheet/static/src/chart/odoo_link/components/*'),
             'spreadsheet/static/src/o_spreadsheet/o_spreadsheet.css',
-            'spreadsheet/static/src/**/*.scss',
+            'spreadsheet/static/src/**/*.css',
             'spreadsheet/static/src/public_spreadsheet/**/*',
         ],
         'web.assets_backend': [
             'spreadsheet/static/src/o_spreadsheet/o_spreadsheet.css',
-            'spreadsheet/static/src/**/*.scss',
+            'spreadsheet/static/src/**/*.css',
             'spreadsheet/static/src/assets_backend/**/*',
         ],
         'web.assets_unit_tests': [

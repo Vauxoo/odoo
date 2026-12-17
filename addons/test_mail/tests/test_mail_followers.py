@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 from markupsafe import Markup
 
 from odoo import Command
+from odoo.addons.bus.tests.common import pop_store_version
 from odoo.addons.mail.models.mail_mail import _UNFOLLOW_REGEX
 from odoo.addons.mail.tests.common import MailCommon
 from odoo.exceptions import AccessError
@@ -162,6 +163,26 @@ class BaseFollowersTest(MailCommon):
         document._message_subscribe(partner_ids=(self.partner_portal | customer).ids)
         self.assertEqual(document.message_partner_ids, self.partner_portal, 'No active test: customer not visible')
         self.assertEqual(document.message_follower_ids.partner_id, self.partner_portal | customer)
+
+    def test_followers_public_user_self_added(self):
+        """ The public user cannot subscribe themselves to followers """
+        public_user = self.env.ref('base.public_user')
+        public_partner = public_user.partner_id
+        test_record = self.test_record.with_user(public_user).sudo()
+
+        self.assertNotIn(public_partner, test_record.message_partner_ids)
+        test_record.message_subscribe(partner_ids=public_partner.ids)
+        self.assertNotIn(public_partner, test_record.message_partner_ids)
+
+    def test_followers_public_user_added_by_other_user(self):
+        """ The public user cannot be subscribed by other users """
+        public_user = self.env.ref('base.public_user')
+        public_partner = public_user.partner_id
+        test_record = self.test_record
+
+        self.assertNotEqual(test_record.env.user, public_user)
+        test_record.message_subscribe(partner_ids=public_partner.ids)
+        self.assertNotIn(public_partner, test_record.message_partner_ids)
 
     @users('employee')
     @mute_logger('odoo.models.unlink')
@@ -557,14 +578,15 @@ class AdvancedFollowersTest(MailCommon):
 @tagged('mail_followers')
 class AdvancedResponsibleNotifiedTest(MailCommon):
 
-    def setUp(self):
-        super(AdvancedResponsibleNotifiedTest, self).setUp()
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
 
         # patch registry to simulate a ready environment so that _message_auto_subscribe_notify
         # will be executed with the associated notification
-        old = self.env.registry.ready
-        self.env.registry.ready = True
-        self.addCleanup(setattr, self.env.registry, 'ready', old)
+        old = cls.env.registry.ready
+        cls.env.registry.ready = True
+        cls.addClassCleanup(setattr, cls.env.registry, 'ready', old)
 
     def test_auto_subscribe_notify_email(self):
         """ Responsible is notified when assigned """
@@ -673,6 +695,7 @@ class RecipientsNotificationTest(MailCommon):
                     self.assertEqual(partner_data['groups'], set())
                     self.assertEqual(partner_data['notif'], 'email')
                     self.assertFalse(partner_data['uid'])
+                self.assertEqual(partner_data['uids'], partner.user_ids.sorted(lambda u: (u.share, u.id)).ids)
                 if record:
                     self.assertEqual(partner_data['is_follower'], partner in record.message_partner_ids)
                 else:
@@ -1019,6 +1042,7 @@ class UnfollowLinkTest(MailCommon, HttpCase):
             lambda follower: follower.partner_id == self.env.user.partner_id
         )
         data = self.make_jsonrpc_request("/mail/store", {"fetch_params": [["/mail/messaging_menu/mail.message/load_more", {"tab_id": "notification", "filter_ids": ["notification_unread"], "limit": 20}]]})
+        pop_store_version(data)
         self.assertEqual(data["mail.followers"], [
             {
                 "id": follower.id,

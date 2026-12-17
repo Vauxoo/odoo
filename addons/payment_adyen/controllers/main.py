@@ -4,12 +4,14 @@ import base64
 import binascii
 import hashlib
 import hmac
+import json
 import pprint
 
 from odoo import http, release
 from odoo.exceptions import ValidationError
 from odoo.http import request
 from odoo.tools import py_to_js_locale, urls
+from odoo.tools.misc import hmac as hmac_tool
 
 from odoo.addons.payment import utils as payment_utils
 from odoo.addons.payment.logging import get_payment_logger
@@ -80,13 +82,6 @@ class AdyenController(http.Controller):
         :return: The JSON-formatted content of the response
         :rtype: dict
         """
-        # Check that the transaction details have not been altered. This allows preventing users
-        # from validating transactions by paying less than agreed upon.
-        if not payment_utils.check_access_token(
-            access_token, reference, converted_amount, currency_id, partner_id
-        ):
-            raise ValidationError(self.env._("Received tampered payment request data."))
-
         # Prepare the payment request to Adyen
         provider_sudo = self.env["payment.provider"].sudo().browse(provider_id).exists()
         tx_sudo = (
@@ -95,6 +90,19 @@ class AdyenController(http.Controller):
             .sudo()
             .search([("provider_id", "=", provider_sudo.id), ("reference", "=", reference)])
         )
+
+        # Check that the transaction details have not been altered. This allows preventing users
+        # from validating transactions by paying less than agreed upon.
+        if not payment_utils.check_access_token(
+            access_token,
+            tx_sudo.id,
+            converted_amount,
+            currency_id,
+            partner_id,
+            scope="payment_adyen-payments",
+        ):
+            raise ValidationError(self.env._("Received tampered payment request data."))
+
         partner_country_code = (
             tx_sudo.partner_country_id.code or provider_sudo.company_id.country_id.code or "NL"
         )
@@ -161,29 +169,22 @@ class AdyenController(http.Controller):
         return response_content
 
     @http.route("/payment/adyen/payments/details", type="jsonrpc", auth="public")
-    def adyen_payment_details(self, provider_id, reference, payment_details):
+    def adyen_payment_details(self, provider_id, payment_details):
         """Submit the details of the additional actions and process the payment data.
 
          The additional actions can have been performed both from the inline form or during a
          redirection.
 
         :param int provider_id: The provider handling the transaction, as a `payment.provider` id
-        :param str reference: The reference of the transaction
         :param dict payment_details: The details of the additional actions performed for the payment
         :return: The JSON-formatted content of the response
         :rtype: dict
         """
         # Make the payment details request to Adyen
         provider_sudo = self.env["payment.provider"].browse(provider_id).sudo()
-        tx_sudo = (
-            self
-            .env["payment.transaction"]
-            .sudo()
-            .search([("provider_id", "=", provider_sudo.id), ("reference", "=", reference)])
-        )
 
-        idempotency_key = payment_utils.generate_idempotency_key(
-            tx_sudo, scope="payment_details_request_controller"
+        idempotency_key = hmac_tool(
+            self.env(su=True), "payment_details_request_controller", json.dumps(payment_details)
         )
 
         response_content = provider_sudo._send_api_request(
@@ -191,8 +192,11 @@ class AdyenController(http.Controller):
         )
 
         # Process the payment details request response.
+        tx_sudo = (
+            self.env["payment.transaction"].sudo()._search_by_reference("adyen", response_content)
+        )
         if tx_sudo:
-            tx_sudo._record(dict(response_content, merchantReference=reference))
+            tx_sudo._record(response_content)
 
         return response_content
 
@@ -219,11 +223,11 @@ class AdyenController(http.Controller):
         # Overwrite the operation to force the flow to 'redirect'. This is necessary because even
         # though Adyen is implemented as a direct payment provider, it will redirect the user out
         # of Odoo in some cases. For instance, when a 3DS1 authentication is required, or for
-        # special payment methods that are not handled by the drop-in (e.g. Sofort).
-        tx_sudo.with_context(
+        # special payment methods that are not handled by the drop-in (e.g. Sofort). Only a direct
+        # payment still in progress can have been redirected.
+        if tx_sudo.operation == "online_direct" and tx_sudo.state in ("draft", "pending"):
             # The /payments/details request uses an idempotency key; the handler is safe to replay
-            payment_safe_write=True
-        ).operation = "online_redirect"
+            tx_sudo.with_context(payment_safe_write=True).operation = "online_redirect"
 
         # Query and process the result of the additional actions that have been performed
         _logger.info(
@@ -232,9 +236,7 @@ class AdyenController(http.Controller):
             pprint.pformat(data),
         )
         self.adyen_payment_details(
-            tx_sudo.provider_id.id,
-            data["merchantReference"],
-            {"details": {"redirectResult": data["redirectResult"]}},
+            tx_sudo.provider_id.id, {"details": {"redirectResult": data["redirectResult"]}}
         )
 
         # Redirect the user to the status page

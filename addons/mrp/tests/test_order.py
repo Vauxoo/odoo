@@ -231,8 +231,9 @@ class TestMrpOrder(TestMrpCommon, MailCase):
 
         # test tracking in case of finished date change wo state chage
         self.flush_tracking()
+        new_date_finished = datetime(2022, 6, 28, 18, 0)
         with self.mock_mail_gateway(), self.mock_mail_app():
-            mo.write({'date_finished': datetime(2022, 6, 29, 18, 0)})
+            mo.with_env(self.env).write({'date_finished': new_date_finished})
             self.flush_tracking()
         self.assertMessageFields(self._new_msgs, {
             'body': '',
@@ -240,7 +241,7 @@ class TestMrpOrder(TestMrpCommon, MailCase):
             'subject': False,
             'subtype_id': self.env.ref('mail.mt_note'),
             'tracking_values': [
-                ('date_finished', 'datetime', datetime(2022, 6, 28, 8, 0), datetime(2022, 6, 29, 18, 0)),
+                ('date_finished', 'datetime', datetime(2022, 6, 28, 8, 0), new_date_finished),
             ],
         })
 
@@ -765,10 +766,8 @@ class TestMrpOrder(TestMrpCommon, MailCase):
         mo.button_mark_done()
         self.assertEqual(mo.state, 'done', "Production order should be in done state.")
 
-    def test_product_produce_7(self):
-        """ Plan 2 finished products, reserve and produce 3. Post the current production.
-        Simulate an unlock and edit and, on the opened moves, set the consumed quantity
-        to 5, and to 4. Check the component quantity removed from inventory is correct."""
+    def test_finished_mo_quantity_readonly(self):
+        """The produced quantity cannot be edited through the form of a done MO."""
         mo, _, _, p1, p2 = self.generate_mo(qty_final=1)
         self.assertEqual(len(mo), 1, 'MO should have been created')
 
@@ -786,14 +785,9 @@ class TestMrpOrder(TestMrpCommon, MailCase):
         mo.action_toggle_is_locked()
         self.assertFalse(mo.is_locked)
         mo_form = Form(mo)
-        mo_form.qty_producing = 5
-        mo = mo_form.save()
-        self.assertAlmostEqual(sum(mo.move_finished_ids.move_line_ids.mapped('quantity')), 5)
-
-        mo_form = Form(mo)
-        mo_form.qty_producing = 4
-        mo = mo_form.save()
-        self.assertAlmostEqual(sum(mo.move_finished_ids.move_line_ids.mapped('quantity')), 4)
+        with self.assertRaisesRegex(AssertionError, "can't write on readonly field 'qty_producing'"):
+            mo_form.qty_producing = 5
+        self.assertAlmostEqual(sum(mo.move_finished_ids.move_line_ids.mapped('quantity')), 2)
 
     def test_consumption_warning_1(self):
         """ Checks the constraints of a strict BOM without tracking when playing around
@@ -2209,6 +2203,36 @@ class TestMrpOrder(TestMrpCommon, MailCase):
         self.assertEqual(mo.workorder_ids[1].date_start, tuesday.replace(hour=1))
         self.assertEqual(mo.workorder_ids[1].date_finished, tuesday.replace(hour=2))
 
+    def test_update_duration_expected_ignores_other_workorders(self):
+        """ Changing the expected duration of a planned workorder should not
+        take the other workorders of the same workcenter into account. """
+        workcenter = self.workcenter_1
+        workcenter.tz = 'UTC'
+        (workcenter.resource_calendar_id.global_leave_ids | workcenter.resource_calendar_id.leave_ids).unlink()
+        # Next Monday at 8:00 am UTC
+        date_start = (fields.Datetime.now() + timedelta(days=7 - fields.Datetime.now().weekday())).replace(hour=8, minute=0, second=0)
+        mo = self.env['mrp.production'].create({
+            'product_id': self.product_1.id,
+            'date_start': date_start,
+            'workorder_ids': [
+                Command.create({
+                    'name': f'Operation {i}',
+                    'workcenter_id': workcenter.id,
+                    'uom_id': self.product_1.uom_id.id,
+                    'duration_expected': 60,
+                })
+                for i in range(3)
+            ],
+        })
+        mo.action_confirm()
+        mo.button_plan(as_soon_as_possible=False)
+        self.assertEqual(mo.workorder_ids[0].date_finished, date_start + timedelta(hours=1))
+
+        with Form(mo.workorder_ids[0]) as wo_form:
+            wo_form.duration_expected = 65
+        self.assertEqual(mo.workorder_ids[0].duration_expected, 65)
+        self.assertEqual(mo.workorder_ids[0].date_finished, date_start + timedelta(minutes=65))
+
     def test_backorder_with_overconsumption(self):
         """ Check that the components of the backorder have the correct quantities
         when there is overconsumption in the initial MO
@@ -2281,6 +2305,21 @@ class TestMrpOrder(TestMrpCommon, MailCase):
         finished_moves = sibling_mo.move_finished_ids.filtered(lambda m: m.product_id == product)
         self.assertEqual(sibling_mo.state, 'done')
         self.assertEqual(sum(finished_moves.mapped('quantity')), 15.0)
+
+    def test_qty_change_then_overproduction_no_inflated_production(self):
+        """ Test that producing more than a reduced quantity to produce records exactly the
+        produced quantity when the finished move demand is out of sync with product_qty"""
+        mo = self.env['mrp.production'].create({'bom_id': self.bom_1.id, 'product_qty': 10.0})
+        mo.action_confirm()
+        with Form(mo) as mo_form:
+            mo_form.qty_producing = 10.0
+        mo.product_qty = 2.0
+        finished_move = mo.move_finished_ids.filtered(lambda m: m.product_id == self.product_4)
+        self.assertEqual(finished_move.product_uom_qty, 10.0)
+
+        mo.with_context(skip_consumption=True, skip_backorder=True).button_mark_done()
+        self.assertEqual(mo.state, 'done')
+        self.assertEqual(finished_move.quantity, 10.0)
 
     def test_backorder_with_underconsumption(self):
         """ Check that the components of the backorder have the correct quantities
@@ -3203,6 +3242,7 @@ class TestMrpOrder(TestMrpCommon, MailCase):
 
         wo_02.action_replan()
 
+        (wo_01 + wo_02).invalidate_recordset(['has_conflicts'])  # missing dependencies on field
         self.assertFalse(wo_01.has_conflicts)
         self.assertFalse(wo_02.has_conflicts)
         self.assertEqual(wo_01.date_finished, wo_02.date_start)
@@ -3237,6 +3277,7 @@ class TestMrpOrder(TestMrpCommon, MailCase):
 
         wo_02.action_replan()
 
+        (wo_01 + wo_02).invalidate_recordset(['has_conflicts'])  # missing dependencies on field
         self.assertFalse(wo_01.has_conflicts)
         self.assertFalse(wo_02.has_conflicts)
         self.assertEqual(wo_01.date_finished, wo_02.date_start)
@@ -3607,10 +3648,8 @@ class TestMrpOrder(TestMrpCommon, MailCase):
             ('state', '=', 'draft'),
         ]))
 
-    def test_component_addition_to_finished_mo(self):
-        """Test that adding a new component move to a finished MO works as intended,
-           where the newly added component move's picked/state/date values are consistent
-           with the other component moves that are already consumed."""
+    def test_component_changes_to_finished_mo(self):
+        """Component lines cannot be added or edited through the form of a done MO."""
         with Form(self.env['mrp.production']) as mo_form:
             mo_form.product_id = self.productA
             with mo_form.move_raw_ids.new() as component:
@@ -3621,30 +3660,11 @@ class TestMrpOrder(TestMrpCommon, MailCase):
         mo.button_mark_done()
         mo.action_toggle_is_locked()
 
-        with freeze_time(mo.date_finished + timedelta(minutes=3)):
-            with Form(mo) as mo_form:
-                with mo_form.move_raw_ids.edit(0) as line:
-                    line.quantity = 1
-                with mo_form.move_raw_ids.new() as component:
-                    component.product_id = self.productC
-                    component.quantity = 1
-                mo = mo_form.save()
-
-            self.assertRecordValues(mo.move_raw_ids, [{
-                'picked': True,
-                'state': 'done',
-                'date': mo.date_finished,
-                'quantity': 1,
-                'raw_material_production_id': mo.id,
-            } for move in mo.move_raw_ids])
-
-            self.assertRecordValues(mo.move_raw_ids.move_line_ids, [{
-                'picked': True,
-                'state': 'done',
-                'date': mo.date_finished,
-                'quantity': 1,
-                'production_id': mo.id,
-            } for move in mo.move_raw_ids])
+        mo_form = Form(mo)
+        with self.assertRaisesRegex(AssertionError, "field 'move_raw_ids' is not editable"):
+            mo_form.move_raw_ids.edit(0)
+        with self.assertRaisesRegex(AssertionError, "field 'move_raw_ids' is not editable"):
+            mo_form.move_raw_ids.new()
 
     def test_compute_picking_type_id(self):
         """
@@ -3778,6 +3798,24 @@ class TestMrpOrder(TestMrpCommon, MailCase):
         mo_form.picking_type_id = warehouse02.manu_type_id
         mo_form.bom_id = bom_wh02
         self.assertEqual(mo_form.picking_type_id, warehouse01.manu_type_id, 'Should be adapted because of the default value')
+
+    def test_change_bom_with_other_operation_type(self):
+        """Check that switching a saved draft MO to a BoM of another operation type
+        replaces its components."""
+        picking_type_manu_2 = self.picking_type_manu.copy()
+        bom_2 = self.bom_1.copy()
+        bom_2.picking_type_id = picking_type_manu_2
+        mo = self.env['mrp.production'].with_user(self.user_mrp_user).create({
+            'product_id': self.product_4.id,
+            'bom_id': self.bom_1.id,
+        })
+        self.assertEqual(mo.picking_type_id, self.picking_type_manu)
+
+        with Form(mo) as mo_form:
+            mo_form.bom_id = bom_2
+
+        self.assertEqual(mo.picking_type_id, picking_type_manu_2)
+        self.assertRecordValues(mo.move_raw_ids, [{'picking_type_id': picking_type_manu_2.id}, {'picking_type_id': picking_type_manu_2.id}])
 
     def test_workcenter_specific_capacities(self):
         """ Test that the duraction expected is correctly computed when specific capacities are defined on the workcenter.
@@ -4191,6 +4229,49 @@ class TestMrpOrder(TestMrpCommon, MailCase):
 
         self.assertEqual(production.workorder_ids.duration_expected, round(init_duration_expected + 5, 2))
 
+    def test_workorder_duration_recomputed_after_changing_mo_uom(self):
+        """Ensure that workorder expected duration is recomputed when changing the MO UoM.
+        """
+        # Remove the workcenter capacity so _get_capacity() falls back to the default BoM capacity.
+        self.workcenter_2.capacity_ids.unlink()
+        mo = self.env['mrp.production'].create({
+            'bom_id': self.bom_4.id,
+        })
+        self.assertEqual(mo.workorder_ids.duration_expected, 60, "Initial workorder duration should be 60 minutes.")
+        mo.uom_id = self.uom_dozen
+        self.assertEqual(mo.workorder_ids.duration_expected, 720, "Workorder duration should be 720 minutes after changing the MO UoM.")
+
+    def test_workorder_duration_with_bom_quantity_in_a_smaller_uom(self):
+        """Check that a work order lasts the full number of cycles when the BoM quantity
+        is expressed in a smaller unit than the order.
+        """
+        self.workcenter_2.capacity_ids.unlink()
+        mo = self.env['mrp.production'].create({
+            'bom_id': self.bom_4.id,
+            'uom_id': self.uom_dozen.id,
+            'product_qty': 2.0,
+        })
+        # 2 Dozens is 24 Units, which needs 24 cycles of 1 Unit at 60 minutes each.
+        self.assertEqual(mo.workorder_ids.duration_expected, 1440)
+
+    def test_workorder_duration_with_capacity_in_a_smaller_uom(self):
+        """Check that a work order lasts the full number of cycles when the work center
+        capacity is expressed in a smaller unit than the order.
+        """
+        self.workcenter_2.capacity_ids.unlink()
+        self.env['mrp.workcenter.capacity'].create({
+            'workcenter_id': self.workcenter_2.id,
+            'uom_id': self.uom_unit.id,
+            'capacity': 2.0,
+        })
+        mo = self.env['mrp.production'].create({
+            'bom_id': self.bom_4.id,
+            'uom_id': self.uom_dozen.id,
+            'product_qty': 10.0,
+        })
+        # 10 Dozens is 120 Units, which needs 60 cycles of 2 Units at 60 minutes each.
+        self.assertEqual(mo.workorder_ids.duration_expected, 3600)
+
     def test_multi_edit_start_date_wo(self):
         """
         Test setting the start date for multiple workorders, checking if the finish date
@@ -4198,6 +4279,7 @@ class TestMrpOrder(TestMrpCommon, MailCase):
         be shown in planning gantt view
         """
         self.env.company.sudo().tz = 'Europe/Brussels'
+        (self.workcenter_1 | self.workcenter_2).tz = 'Europe/Brussels'
         mo = self.env['mrp.production'].create({
             'product_id': self.product.id,
             'uom_id': self.bom_1.uom_id.id,
@@ -5573,6 +5655,95 @@ class TestMrpOrder(TestMrpCommon, MailCase):
         mo.button_mark_done()
         self.assertEqual(mo.move_finished_ids.move_line_ids.lot_id, new_sn)
 
+    def test_nested_kit_component_consumed_in_parent_operation(self):
+        """ Check that the components of a kit, including the ones of a kit
+        nested in it, are consumed in the operation of the kit line. """
+        product, kit, sub_kit, component, component_2 = self.env['product.product'].create([
+            {'name': name, 'is_storable': True}
+            for name in ('Product', 'Kit', 'Sub-kit', 'Component', 'Component 2')
+        ])
+        bom = self.env['mrp.bom'].create({
+            'product_tmpl_id': product.product_tmpl_id.id,
+            'operation_ids': [
+                Command.create({'name': 'Operation 1', 'workcenter_id': self.workcenter_1.id}),
+                Command.create({'name': 'Operation 2', 'workcenter_id': self.workcenter_1.id}),
+            ],
+        })
+        bom.bom_line_ids = [Command.create({'product_id': kit.id, 'operation_id': bom.operation_ids[0].id})]
+        self.env['mrp.bom'].create([{
+            'product_tmpl_id': parent.product_tmpl_id.id,
+            'type': 'phantom',
+            'bom_line_ids': [Command.create({'product_id': child.id}) for child in children],
+        } for parent, children in [(kit, sub_kit | component_2), (sub_kit, component)]])
+
+        mo = self.env['mrp.production'].create({'bom_id': bom.id})
+        mo.action_confirm()
+
+        self.assertRecordValues(mo.move_raw_ids, [
+            {'product_id': component.id, 'operation_id': bom.operation_ids[0].id, 'workorder_id': mo.workorder_ids[0].id},
+            {'product_id': component_2.id, 'operation_id': bom.operation_ids[0].id, 'workorder_id': mo.workorder_ids[0].id},
+        ])
+
+    def test_finished_product_label_untracked_product_uses_barcode(self):
+        """ Labels of a finished product that is not tracked must carry the
+        product barcode (one label request for the whole produced quantity). """
+        mo, _bom, product, _comp_1, _comp_2 = self.generate_mo(qty_final=3)
+        product.sudo().barcode = 'FINISHED-123'
+        self.assertFalse(product.tracking)
+        mo.button_mark_done()
+        self.assertEqual(mo.state, 'done')
+
+        wizard = self.env['mrp.finished.product.label.layout'].create({
+            'move_ids': mo.move_finished_ids.ids,
+            'move_quantity': 'move',
+            'print_format': '4x12',
+            'with_price': False,
+        })
+        requests = wizard._get_label_requests()
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0]['barcode_value'], 'FINISHED-123')
+        self.assertEqual(requests[0]['secondary_text'], '3 Units')
+
+    def test_reset_to_progress_packages(self):
+        """Setting a done MO back to progress returns the component to its package, reserved,
+        and takes the finished product out of its package. Producing again reverts both.
+        """
+        Quant = self.env['stock.quant']
+        mo, __, p_final, p1, p2 = self.generate_mo(qty_final=1, qty_base_1=10, qty_base_2=1)
+        comp_package = self.env['stock.package'].create({'name': 'Component Package'})
+        Quant._update_available_quantity(p1, self.stock_location, 10, package_id=comp_package)
+        Quant._update_available_quantity(p2, self.stock_location, 1)
+        mo.action_assign()
+        mo.move_finished_ids.move_line_ids.action_put_in_pack()
+        final_package = mo.move_finished_ids.move_line_ids.result_package_id
+        mo.button_mark_done()
+
+        mo.action_reset_to_progress()
+        self.assertRecordValues(Quant.search([('product_id', '=', p1.id), ('location_id', '=', self.stock_location.id)]), [
+            {'product_id': p1.id, 'package_id': comp_package.id, 'quantity': 10.0, 'reserved_quantity': 10.0},
+        ])
+
+        mo.button_mark_done()
+        self.assertRecordValues(Quant.search([('product_id', '=', p_final.id), ('location_id', '=', self.stock_location.id)]), [
+            {'product_id': p_final.id, 'package_id': final_package.id, 'quantity': 1.0, 'reserved_quantity': 0.0},
+        ])
+
+    def test_mo_manual_deadline_kept_on_plan(self):
+        """ The deadline set manually on a MO must not be reset to the deadline
+        of its finished moves when the MO is rescheduled and planned again. """
+        deadline = fields.Datetime.now() + timedelta(days=10)
+        mo = self.env['mrp.production'].create({
+            'bom_id': self.bom_3.id,
+            'date_deadline': deadline - timedelta(days=5),
+        })
+        mo.action_confirm()
+        mo.button_plan()
+        with Form(mo) as mo_form:
+            mo_form.date_deadline = deadline
+            mo_form.date_start = fields.Datetime.now() + timedelta(days=2)
+        mo.button_plan()
+        self.assertEqual(mo.date_deadline, deadline)
+
 
 class TestMrpOrderPostInstall(TestMrpCommon):
     _test_user_groups = (
@@ -5612,11 +5783,27 @@ class TestMrpOrderPostInstall(TestMrpCommon):
         self.assertRecordValues(mo.lot_producing_ids.sorted('name'), [
             {'name': f"sn#0{13 + i}"} for i in range(20)
         ])
-        Form.from_action(self.env, mo.button_mark_done()).save().action_confirm()
+        mo.button_mark_done()
         self.assertRecordValues(mo.production_group_id.production_ids.sorted('state'), [
             {'state': 'confirmed', 'product_qty': 16.0, 'qty_produced': 0.0},
             {'state': 'done', 'product_qty': 20.0, 'qty_produced': 20.0},
         ])
+
+    def test_mark_done_with_picked_finished_move(self):
+        """ Marking the finished move as picked before closing the MO must not cancel it. """
+        mo, _bom, product_to_build, product_to_use_1, product_to_use_2 = self.generate_mo(qty_final=5)
+        self.env['stock.quant']._update_available_quantity(product_to_use_1, mo.location_src_id, 20)
+        self.env['stock.quant']._update_available_quantity(product_to_use_2, mo.location_src_id, 5)
+        mo.action_assign()
+        with Form(mo) as mo_form:
+            mo_form.qty_producing = 5
+        mo.move_finished_ids.picked = True
+        mo.button_mark_done()
+
+        self.assertEqual(mo.state, 'done')
+        self.assertRecordValues(mo.move_finished_ids, [{'state': 'done', 'quantity': 5}])
+        self.assertEqual(mo.qty_produced, 5)
+        self.assertEqual(product_to_build.qty_available, 5)
 
 
 class TestTourMrpOrder(HttpCase):
@@ -5638,6 +5825,23 @@ class TestTourMrpOrder(HttpCase):
 
         self.start_tour(url, 'test_mrp_production_product_catalog', login='admin')
         self.assertEqual(len(mo.move_raw_ids), 1)
+
+    def test_mo_overview_no_byproducts(self):
+        """ The MO Overview must render for a production with no byproducts,
+        which is the default case since MoOverviewByproductsBlock is always
+        instantiated regardless of whether the BoM has byproduct lines. """
+        product = self.env['product.product'].create({
+            'name': 'MO Overview Test Product',
+            'is_storable': True,
+        })
+        mo = self.env['mrp.production'].create({
+            'product_id': product.id,
+            'product_uom_qty': 1.0,
+        })
+        mo.action_confirm()
+
+        url = f'/odoo/action-mrp.mrp_production_action/{mo.id}'
+        self.start_tour(url, 'mrp_mo_overview_no_byproducts_tour', login='admin')
 
     def test_manufacturing_and_byproduct_sm_to_sml_synchronization(self):
         """ Test the synchronization between stock moves and stock move lines within

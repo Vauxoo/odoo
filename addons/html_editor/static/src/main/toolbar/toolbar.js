@@ -1,7 +1,9 @@
-import { Component, proxy, signal, t, useProps } from "@odoo/owl";
+import { Component, onPatched, proxy, signal, t, useProps } from "@odoo/owl";
 import { omit, pick } from "@web/core/utils/objects";
 import { trapFocus } from "@html_editor/utils/dom_traversal";
+import { isMacOS, isMobileOS } from "@web/core/browser/feature_detection";
 import { useHotkey } from "@web/core/hotkeys/hotkey_hook";
+import { _t } from "@web/core/l10n/translation";
 
 const componentButtonSchema = {
     Component: t.component(),
@@ -18,6 +20,7 @@ const genericButtonSchema = {
     id: t.string(),
     isActive: t.boolean(),
     isDisabled: t.boolean(),
+    opensUi: t.boolean().optional(),
     run: t.function(),
     text: t.string().optional(),
 };
@@ -45,6 +48,7 @@ export class Toolbar extends Component {
 
     setup() {
         this.state = proxy(this.props.state);
+        this.shouldFocusFirstButton = false;
 
         useHotkey("alt+f", () => this.focusFirstToolbarButton(), {
             bypassEditableProtection: true,
@@ -58,6 +62,13 @@ export class Toolbar extends Component {
                 !document.activeElement.closest(
                     ".o-we-toolbar[data-namespace], [data-prevent-closing-overlay]"
                 ),
+        });
+
+        onPatched(() => {
+            if (this.shouldFocusFirstButton) {
+                this.shouldFocusFirstButton = false;
+                this.focusFirstToolbarButton();
+            }
         });
     }
 
@@ -86,8 +97,9 @@ export class Toolbar extends Component {
     onButtonClick(button) {
         button.run();
         if (button.id === "expand_toolbar") {
-            this.focusFirstToolbarButton();
-        } else {
+            // Toolbar update is async, defer focus until after OWL re-renders the DOM.
+            this.shouldFocusFirstButton = true;
+        } else if (!button.opensUi) {
             this.props.focusEditable();
         }
     }
@@ -102,17 +114,43 @@ export const toolbarButtonProps = {
 /** @typedef {import("@html_editor/core/user_command_plugin").UserCommand} UserCommand */
 /** @typedef {import("./toolbar_plugin").ToolbarCommandItem} ToolbarCommandItem */
 /** @typedef {import("./toolbar_plugin").ToolbarCommandButton} ToolbarCommandButton */
+/** @typedef {import("@html_editor/core/shortcut_plugin").Shortcut} Shortcut */
+
+/**
+ * Returns the description followed by the hotkey, with the key names of the
+ * user's OS. Mobile devices have no keyboard shortcuts, so they get the
+ * description alone.
+ *
+ * @param {string} description
+ * @param {string} [hotkey] e.g. "control+b"
+ * @returns {string}
+ */
+export function getShortcutTooltip(description, hotkey) {
+    if (!hotkey || isMobileOS()) {
+        return description;
+    }
+    const keyNames = {
+        control: isMacOS() ? "⌘" : _t("Ctrl"),
+        shift: _t("Shift"),
+        space: _t("Space"),
+    };
+    const keys = hotkey.split("+").map((key) => keyNames[key] || key.toUpperCase());
+    return `${description} (${keys.join(" + ")})`;
+}
 
 /**
  * @param {UserCommand} userCommand
  * @param {ToolbarCommandItem} toolbarItem
+ * @param {Shortcut[]} shortcuts
  * @returns {ToolbarCommandButton}
  */
-export function composeToolbarButton(userCommand, toolbarItem) {
+export function composeToolbarButton(userCommand, toolbarItem, shortcuts) {
     const description = toolbarItem.description || userCommand.description;
+    const shortcut = shortcuts.find(({ commandId }) => commandId === toolbarItem.commandId);
     return {
         ...pick(userCommand, "icon", "iconClass"),
         ...omit(toolbarItem, "commandId", "commandParams"),
+        hotkey: userCommand.hotkey ?? shortcut?.hotkey,
         run: () => userCommand.run(toolbarItem.commandParams),
         isAvailable: (selection) =>
             [userCommand.isAvailable, toolbarItem.isAvailable]

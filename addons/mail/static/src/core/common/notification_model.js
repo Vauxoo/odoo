@@ -5,42 +5,56 @@ import { _t } from "@web/core/l10n/translation";
 export class Notification extends Record {
     static _name = "mail.notification";
 
+    setup() {
+        super.setup(...arguments);
+        this.onChange(
+            () => [this.mail_message_id],
+            (mail_message_id) => {
+                if (!mail_message_id) {
+                    this.delete();
+                }
+            },
+            { immediate: true, initialRun: false }
+        );
+        this.onChange(
+            function computeFailure() {
+                const thread = this.mail_message_id?.thread;
+                if (!this.mail_message_id?.isSelfAuthored) {
+                    return [false];
+                }
+                const failure = this.store.Failure.records
+                    .values()
+                    .find(
+                        (f) =>
+                            f.resModel === thread?.model &&
+                            f.type === this.notification_type &&
+                            (f.resModel !== "discuss.channel" || f.resIds.has(thread?.id))
+                    );
+                return [true, this.isFailure, failure];
+            },
+            function onChangeFailure(isSelfAuthored, isFailure, failure) {
+                if (!isSelfAuthored) {
+                    this.failure = undefined;
+                    return;
+                }
+                this.failure = isFailure
+                    ? failure ??
+                      this.store.Failure.insert({ id: this.store.Failure.nextId.value++ })
+                    : false;
+            },
+            { immediate: true }
+        );
+    }
+
     /** @type {number} */
     id;
-    mail_message_id = fields.One("mail.message", {
-        onDelete() {
-            this.delete();
-        },
-    });
+    mail_message_id = fields.One("mail.message");
     /** @type {string} */
     notification_status;
     /** @type {string} */
     notification_type;
     mail_email_address;
-    failure = fields.One("Failure", {
-        inverse: "notifications",
-        /** @this {import("models").Notification} */
-        compute() {
-            const thread = this.mail_message_id?.thread;
-            if (!this.mail_message_id?.isSelfAuthored) {
-                return;
-            }
-            const failure = this.store.Failure.records
-                .values()
-                .find(
-                    (f) =>
-                        f.resModel === thread?.model &&
-                        f.type === this.notification_type &&
-                        (f.resModel !== "discuss.channel" || f.resIds.has(thread?.id))
-                );
-            return this.isFailure
-                ? {
-                      id: failure ? failure.id : this.store.Failure.nextId.value++,
-                  }
-                : false;
-        },
-        eager: true,
-    });
+    failure = fields.One("Failure", { inverse: "notifications" });
     /** @type {string} */
     failure_type;
     get failureMessage() {

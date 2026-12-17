@@ -22,6 +22,15 @@
         <title t-out="title or 'Odoo'"/>
         <link type="image/x-icon" rel="shortcut icon" t-att-href="x_icon or '/web/static/img/favicon.ico'"/>
         <script id="web.layout.odooscript" type="text/javascript">
+            if (!window.isSecureContext) {
+                window.stop();
+                const pre = document.createElement("pre");
+                pre.textContent = `Odoo is designed to be served over an https:// connection. You are currently running Odoo over
+an http:// connection without SSL/TLS, which is unsupported.
+For more information, please visit: https://developer.mozilla.org/en-US/docs/Web/Security/Defenses/Secure_Contexts`;
+                document.documentElement.replaceChildren(document.createElement("body"));
+                document.body.append(pre);
+            }
             var odoo = {
                 csrf_token: "<t t-out="request.csrf_token(None)"/>",
                 debug: "<t t-out="debug"/>",
@@ -166,26 +175,28 @@
                 <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()"/>
 
                 <div class="mb-3" t-if="databases and len(databases) &gt; 1">
-                    <label for="db" class="col-form-label">Database</label>
                     <div class="input-group">
-                        <input type="text" name="db" t-att-value="request.db" id="db" class="form-control" required="required" readonly="readonly"/>
+                        <div class="form-floating">
+                            <input type="text" name="db" t-att-value="request.db" id="db" class="form-control" required="required" readonly="readonly" placeholder=" "/>
+                            <label for="db" class="col-form-label">Database</label>
+                        </div>
                         <a role="button" href="/web/database/selector" class="btn border border-start-0">Select <i class="oi" data-icon="database" role="img" aria-label="Database" title="Database"></i></a>
                     </div>
                 </div>
 
-                <div class="mb-3 field-login">
-                    <label for="login" class="form-label d-flex justify-content-between">Email</label>
-                    <input type="text" placeholder="Enter your email" name="login" t-att-value="login" id="login" class="form-control" required="required" autocapitalize="off" autocomplete="username"/>
+                <div class="mb-3 field-login form-floating">
+                    <input type="text" name="login" t-att-value="login" id="login" class="form-control" required="required" autocapitalize="off" autocomplete="username" placeholder=" "/>
+                    <label for="login" class="form-label">Email</label>
                 </div>
 
-                <div class="o_caps_lock_warning">
-                    <div class="d-flex justify-content-between align-items-start">
-                        <label for="password" class="form-label">Password</label>
-                    </div>
+                <div class="field-password o_caps_lock_warning">
                     <div class="input-group mb-1">
-                        <input type="password" placeholder="Enter your password" name="password" id="password" class="form-control" required="required" autocomplete="current-password" t-att-autofocus="'autofocus' if login else None" maxlength="4096"/>
-                        <button type="button" class="btn btn-sm border border-start-0 o_show_password">
-                            <i class="oi" data-icon="visibility"/>
+                        <div class="form-floating">
+                            <input type="password" name="password" id="password" class="form-control" required="required" autocomplete="current-password" t-att-autofocus="'autofocus' if login else None" maxlength="4096" placeholder=" "/>
+                            <label for="password" class="form-label">Password</label>
+                        </div>
+                        <button type="button" class="btn btn-sm border border-start-0 o_show_password" aria-label="Show password" tabindex="0">
+                            <i class="oi" data-icon="visibility" aria-hidden="true"/>
                         </button>
                     </div>
                 </div>
@@ -198,7 +209,7 @@
                 </p>
 
                 <div class="oe_login_buttons text-center d-grid mb-1 pt-3">
-                    <button type="submit" class="btn btn-primary">Log in</button>
+                    <button type="submit" class="btn btn-primary" tabindex="0">Log in</button>
                     <t t-if="debug">
                         <button type="submit" name="redirect" value="/web/become" class="btn btn-link btn-sm">Log in as superuser</button>
                     </t>
@@ -210,6 +221,14 @@
             </form>
             <div class="oe_structure" id="oe_structure_login_bottom"/>
         </t>
+    </template>
+
+    <!-- "Choose a user" is added through an inheriting template, so that the login
+    pages edited with the website builder get it too -->
+    <template id="web.login_user_switch_slot" inherit_id="web.login" name="Login: user switch slot">
+        <xpath expr="//div[hasclass('oe_login_buttons')]/button" position="after">
+            <div class="o_login_user_switch d-grid"/>
+        </xpath>
     </template>
 
     <template id="web.login_successful" name="Login successful">
@@ -309,6 +328,7 @@
         </t>
         <t t-call="web.layout"
             head="head"
+            html_data="{'lang': (session_info['user_context'].get('lang') or lang).replace('_', '-')}"
             body_classname.f="o_web_client"/>
     </template>
 

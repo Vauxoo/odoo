@@ -4,7 +4,8 @@ from urllib.parse import urlencode
 
 from odoo import api, fields, models
 from odoo.exceptions import ValidationError
-from odoo.tools import urls
+from odoo.tools import float_repr, urls
+from odoo.tools.barcode import check_barcode_encoding
 
 from odoo.addons.payment import utils as payment_utils
 from odoo.addons.payment.logging import get_payment_logger
@@ -19,14 +20,10 @@ class PaymentTransaction(models.Model):
 
     paypal_setup_token_ref = fields.Char(string="PayPal Setup Token ID")
 
-    # See https://developer.paypal.com/docs/api-basics/notifications/ipn/IPNandPDTVariables/
-    # this field has no use in Odoo except for debugging
-    paypal_type = fields.Char(string="PayPal Transaction Type")
-
     def _get_specific_processing_values(self, processing_values):
         """Override of `payment` to return the Paypal-specific processing values.
 
-        This is used by the Card, Venmo, and PayPal Pay Later payment methods.
+        This is used by the Card, Venmo, PayPal Pay Later, Apple/Google Pay payment methods.
 
         Note: self.ensure_one() from `_get_processing_values`
 
@@ -148,9 +145,7 @@ class PaymentTransaction(models.Model):
         )
 
     def _get_paypal_3ds_policy(self):
-        is_3ds_required = (
-            self.env["ir.config_parameter"].sudo().get_bool("payment_paypal.is_3ds_required")
-        )
+        is_3ds_required = self.provider_id.paypal_is_3ds_required
         return "SCA_ALWAYS" if is_3ds_required else "SCA_WHEN_REQUIRED"
 
     def _send_payment_request(self):
@@ -217,16 +212,75 @@ class PaymentTransaction(models.Model):
         return {
             "reference_id": self.reference,
             "description": f"{self.company_id.name}: {self.reference}",
-            "amount": {"currency_code": self.currency_id.name, "value": str(self.amount)},
             "payee": payee_data,
             **shipping_address_vals,
+            **self._paypal_prepare_line_items_payload(),
         }
+
+    def _paypal_prepare_line_items_payload(self):
+        """Prepare the amount and items payload.
+
+        :return: The amount and items payload
+        :rtype: dict
+        """
+        currency = self.currency_id
+        amount_vals = {"currency_code": currency.name, "value": str(self.amount)}
+        line_items = self._get_line_items().values()
+        total_amount = sum(line_item["total"] for line_item in line_items)
+        has_discounts = any(line_item["total"] < 0 for line_item in line_items)
+        has_nameless_items = any(not line_item["name"] for line_item in line_items)
+        is_partial_payment = currency.compare_amounts(total_amount, self.amount) != 0
+        if has_discounts or has_nameless_items or is_partial_payment:
+            return {"amount": amount_vals}
+        items = []
+        for line_item in line_items:
+            quantity = line_item["quantity"]
+            unit_amount = currency.round(line_item["total"] / quantity) if quantity else 0.0
+            if (
+                quantity < 1
+                or quantity != int(quantity)
+                or currency.compare_amounts(unit_amount * quantity, line_item["total"])
+            ):
+                # Force the quantity to 1, priced at the line total, for non-whole quantities or when
+                # the rounded unit amount does not add up to the total.
+                quantity, unit_amount = 1, line_item["total"]
+            item = {
+                "name": line_item["name"][:3000],
+                "description": line_item["description"][:4000],
+                "quantity": str(int(quantity)),
+                "unit_amount": {
+                    "currency_code": currency.name,
+                    "value": float_repr(unit_amount, currency.decimal_places),
+                },
+            }
+            if sku := line_item.get("sku"):
+                item["sku"] = sku[:127]
+            # Only accepts UPC codes, not other barcode encodings.
+            if (barcode := line_item.get("barcode")) and check_barcode_encoding(barcode, "upca"):
+                item["upc"] = {"type": "UPC-A", "code": barcode}
+            if (url := line_item.get("url")) and len(url) <= 2048:
+                item["url"] = url
+            if (
+                (image_url := line_item.get("image_url"))
+                and image_url.startswith("https://")
+                and len(image_url) <= 2048
+                and image_url.lower().endswith((".jpg", ".jpeg", ".png", ".gif"))
+            ):
+                item["image_url"] = image_url
+            items.append(item)
+
+        if not items:
+            return {"amount": amount_vals}
+        # The item total is required when items are sent.
+        amount_vals["breakdown"] = {"item_total": dict(amount_vals)}
+        return {"amount": amount_vals, "items": items}
 
     def _paypal_prepare_payment_source_payload(self, invoice_address_vals, has_shipping):
         """Prepare the payment source of the create order request payload.
 
-        Card payments send the billing address and the verification requirements, while wallet
-        payments configure the checkout experience on PayPal.
+        Card payments send the billing address and the verification requirements, Google Pay
+        payments send the verification requirements, and PayPal payments configure the checkout
+        experience on PayPal.
 
         :param dict invoice_address_vals: The formatted invoice address
         :param bool has_shipping: Whether a shipping address is sent with the order
@@ -239,6 +293,12 @@ class PaymentTransaction(models.Model):
                 "card": self._paypal_prepare_card_payment_source_payload(
                     return_url, cancel_url, invoice_address_vals
                 )
+            }
+        if self.payment_method_code == "google_pay":
+            return {
+                "google_pay": {
+                    "attributes": {"verification": {"method": self._get_paypal_3ds_policy()}}
+                }
             }
         partner_first_name, partner_last_name = payment_utils.split_partner_name(self.partner_name)
 
@@ -328,7 +388,7 @@ class PaymentTransaction(models.Model):
                     "reference_id": self.reference,
                     "custom_id": self.reference,
                     "description": f"{self.company_id.name}: {self.reference}",
-                    "amount": {"currency_code": self.currency_id.name, "value": str(self.amount)},
+                    **self._paypal_prepare_line_items_payload(),
                 }
             ],
             "payment_source": {
@@ -349,7 +409,9 @@ class PaymentTransaction(models.Model):
         base_url = self.get_base_url()
         params = urlencode({
             "reference": self.reference,
-            "access_token": payment_utils.generate_access_token(self.reference),
+            "access_token": payment_utils.generate_access_token(
+                self.id, scope="payment_paypal-return"
+            ),
         })
         return_url = f"{urls.urljoin(base_url, const.PAYMENT_RETURN_ROUTE)}?{params}"
         cancel_url = f"{urls.urljoin(base_url, const.PAYMENT_CANCEL_ROUTE)}?{params}"
@@ -376,14 +438,12 @@ class PaymentTransaction(models.Model):
             return  # Vault notifications carry no payment state; only the token is created
 
         # Update the provider reference.
-        txn_id = payment_data.get("id")
-        txn_type = payment_data.get("txn_type")
-
-        self.provider_reference = txn_id
-        self.paypal_type = txn_type
+        self.provider_reference = payment_data.get("id")
 
         # Update the payment method
-        # TODO
+        payment_method_code = next(iter(payment_data.get("payment_source", {})), None)
+        payment_method = self.provider_id._get_pm_from_code(payment_method_code)
+        self.payment_method_id = payment_method or self.payment_method_id
 
         # Update the payment state.
         payment_status = payment_data.get("status")

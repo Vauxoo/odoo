@@ -137,11 +137,44 @@ class TestSalePayment(AccountPaymentCommon, MailCase, PaymentHttpCommon, SaleCom
             tx_values = CustomerPortal()._get_payment_values(
                 self.sale_order,
                 is_down_payment=False,
-                payment_amount=self.sale_order._get_prepayment_required_amount(),
             )
         self.assertEqual(tx_values["amount"], self.sale_order.amount_total)
 
-    def test_confirmed_transactions_comfirms_so_with_multiple_transaction(self):
+    def test_amount_to_pay_override(self):
+        """Test that an order charging only part of its total upfront is paid, and confirmed, with
+        that amount."""
+        amount_to_pay = self.currency.round(self.sale_order.amount_total / 4)
+
+        def _compute_amount_to_pay(orders):
+            for order in orders:
+                order.amount_to_pay = amount_to_pay
+
+        with patch.object(
+            self.registry["sale.order"], "_compute_amount_to_pay", _compute_amount_to_pay
+        ):
+            with MockRequest(self.env):
+                tx_values = CustomerPortal()._get_payment_values(
+                    self.sale_order, is_down_payment=False
+                )
+            self.assertEqual(tx_values["amount"], amount_to_pay)
+            self.assertFalse(
+                CustomerPortal()._determine_is_down_payment(self.sale_order, None, amount_to_pay),
+                "Paying the amount to pay is not a down payment.",
+            )
+            self.sale_order.prepayment_percent = 0.5
+            self.assertEqual(
+                self.sale_order._get_prepayment_required_amount(),
+                self.currency.round(amount_to_pay / 2),
+            )
+
+            self.sale_order.prepayment_percent = 1.0
+            self.amount = amount_to_pay
+            self._create_transaction(flow="redirect", sale_order_ids=[self.sale_order.id], state="done")
+            self.assertTrue(self.sale_order._is_paid())
+            self._run_post_processing()
+            self.assertEqual(self.sale_order.state, "sale")
+
+    def test_confirmed_transactions_confirms_so_with_multiple_transaction(self):
         """Test that a confirmed transaction confirms a SO even if one or more non-confirmed
         transactions are linked."""
         # Create the payment
@@ -343,13 +376,23 @@ class TestSalePayment(AccountPaymentCommon, MailCase, PaymentHttpCommon, SaleCom
         self.assertFalse(tx.invoice_ids)
         self.assertFalse(self.sale_order.invoice_ids)
 
-    def test_payment_does_not_confirm_order_pending_signature(self):
-        self.sale_order.require_signature = True
-        tx = self._create_transaction(
-            flow="redirect", sale_order_ids=[self.sale_order.id], state="done"
+    def test_split_payment_without_prepayment_does_not_confirm_order(self):
+        """Test that a partial payment doesn't confirm an order that doesn't require prepayment."""
+        self.sale_order.prepayment_percent = 0.0
+        self.amount = self.sale_order.amount_total / 2
+        self._create_transaction(
+            flow="direct", sale_order_ids=[self.sale_order.id], state="done", reference="Split 1"
         )
-        confirmed_orders = tx._check_amount_and_confirm_order()
-        self.assertFalse(confirmed_orders)
+        with mute_logger("odoo.addons.sale.models.payment_transaction"):
+            self._run_post_processing()
+        self.assertEqual(self.sale_order.state, "draft")
+
+        self._create_transaction(
+            flow="direct", sale_order_ids=[self.sale_order.id], state="done", reference="Split 2"
+        )
+        with mute_logger("odoo.addons.sale.models.payment_transaction"):
+            self._run_post_processing()
+        self.assertEqual(self.sale_order.state, "sale")
 
     def test_already_confirmed_so_payment(self):
         # Set automatic invoice
@@ -621,7 +664,6 @@ class TestSalePayment(AccountPaymentCommon, MailCase, PaymentHttpCommon, SaleCom
                         },
                     )
                 ],
-                "require_signature": False,
             })
         )
 
@@ -689,8 +731,8 @@ class TestSalePayment(AccountPaymentCommon, MailCase, PaymentHttpCommon, SaleCom
         pay, unless they are cancelled."""
         downpayment_wizard = self.env["sale.advance.payment.inv"].create({
             "sale_order_ids": [Command.set(self.sale_order.ids)],
-            "advance_payment_method": "percentage",
-            "amount": 20,
+            "advance_payment_method": "downpayment",
+            "percentage": 0.20,
         })
         downpayment_wizard._create_invoices(self.sale_order)  # Draft
         downpayment_wizard._create_invoices(self.sale_order).action_post()
@@ -769,3 +811,79 @@ class TestSalePayment(AccountPaymentCommon, MailCase, PaymentHttpCommon, SaleCom
         )
         with self.assertRaises(UserError):
             self.sale_order._check_not_partially_paid()
+
+    def test_payment_confirms_and_invoices_order_pending_signature(self):
+        """Test that paying a quotation waiting for a signature confirms and invoices it."""
+        self.env.company.sale_automatic_invoice = True
+        self.sale_order.require_signature = True
+        self.amount = self.sale_order.amount_total
+        tx = self._create_transaction(
+            flow="redirect", sale_order_ids=[self.sale_order.id], state="done"
+        )
+        with mute_logger("odoo.addons.sale.models.payment_transaction"):
+            self._run_post_processing()
+
+        self.assertEqual(self.sale_order.state, "sale")
+        self.assertTrue(tx.invoice_ids)
+        self.assertEqual(tx.invoice_ids, self.sale_order.invoice_ids)
+        self.assertEqual(tx.invoice_ids.state, "posted")
+        self.assertEqual(
+            tx.invoice_ids.payment_state, tx.invoice_ids._get_invoice_in_payment_state()
+        )
+
+    def test_get_line_items(self):
+        """Test that only the accountable lines are returned as line items, with all their
+        details."""
+        product = self.env["product.product"].create({
+            "name": "Desk",
+            "default_code": "DESK",
+            "barcode": "012345678905",
+            "list_price": 100.0,
+            "taxes_id": [Command.create({"name": "Tax 15%", "amount": 15.0})],
+        })
+        order = self._create_so(
+            order_line=[
+                Command.create({"display_type": "line_section", "name": "Section"}),
+                Command.create({"display_type": "line_note", "name": "Note"}),
+                Command.create({
+                    "product_id": product.id,
+                    "name": "Oak desk",
+                    "product_uom_qty": 2.0,
+                }),
+                Command.create({
+                    "name": "Assembly",
+                    "price_unit": 20.0,
+                    "tax_ids": [Command.clear()],
+                }),
+            ]
+        )
+        tx = self._create_transaction(flow="redirect", sale_order_ids=[order.id])
+        product_line, productless_line = order.order_line.filtered(
+            lambda line: not line.display_type
+        )
+
+        line_items = tx._get_line_items()
+
+        self.assertEqual(list(line_items), [product_line, productless_line])
+        self.assertDictEqual(
+            line_items[product_line],
+            {
+                "name": "Desk",
+                "description": "Oak desk",
+                "sku": "DESK",
+                "barcode": "012345678905",
+                "quantity": 2.0,
+                "total": 230.0,
+            },
+        )
+        self.assertDictEqual(
+            line_items[productless_line],
+            {
+                "name": "Assembly",
+                "description": "Assembly",
+                "sku": False,
+                "barcode": False,
+                "quantity": 1.0,
+                "total": 20.0,
+            },
+        )

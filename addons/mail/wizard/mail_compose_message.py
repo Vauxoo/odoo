@@ -102,7 +102,7 @@ class MailComposeMessage(models.TransientModel):
         'mail.message', 'Parent Message', ondelete='set null')
     template_id = fields.Many2one(
         'mail.template', 'Use template',
-        domain="[('model', '=', model), '|', ('user_id','=', False), ('user_id', '=', uid)]"
+        ui_domain="[('model', '=', model), '|', ('user_id','=', False), ('user_id', '=', uid)]"
     )
     attachment_ids = fields.Many2many(
         'ir.attachment', 'mail_compose_message_ir_attachments_rel',
@@ -846,6 +846,7 @@ class MailComposeMessage(models.TransientModel):
 
     def action_send_mail(self):
         """ Used for action button that do not accept arguments. """
+        self.env["mail.canned.response"]._update_last_used(self.env.context.get("canned_response_ids", []))
         self._action_send_mail(auto_commit=False)
         res_ids = self._evaluate_res_ids()
         record_name = False
@@ -1395,7 +1396,8 @@ class MailComposeMessage(models.TransientModel):
                 if self.template_id:
                     new_mail_message_values['email_add_signature'] = False
                 message_inmem = self.env['mail.message'].new(new_mail_message_values)
-                for _lang, render_values, recipients_group_data in record._notify_get_classified_recipients_iterator(
+                layout_record = record if isinstance(record, self.pool['mail.thread']) else self.env['mail.thread']
+                for _lang, render_values, recipients_group_data in layout_record._notify_get_classified_recipients_iterator(
                     message_inmem,
                     [{
                         'active': True,
@@ -1409,12 +1411,13 @@ class MailComposeMessage(models.TransientModel):
                         'share': True,
                         'type': 'customer',
                         'uid': False,
+                        'uids': [],
                         'ushare': False,
                     } for pid in all_recipient_ids],
                     model_description=False,  # force dynamic computation
                     force_email_lang=lang,
                 ):
-                    mail_body = record._notify_by_email_render_layout(
+                    mail_body = layout_record._notify_by_email_render_layout(
                         message_inmem,
                         recipients_group_data,
                         render_values={**render_values, 'email_notification_allow_header': self.email_notification_allow_header},

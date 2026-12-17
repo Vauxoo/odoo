@@ -1,3 +1,4 @@
+import { currencies } from "@web/core/currency";
 import { _t } from "@web/core/l10n/translation";
 import { localeCompare } from "@web/core/l10n/utils";
 import { generateHTMLId } from "@web/core/utils/strings";
@@ -51,9 +52,10 @@ export const isRequiredMark = (el) => el.classList.contains("o_mark_required");
  * @returns {Object}
  */
 export function getDefaultFormat(el) {
+    const fieldEl = el.querySelector(".s_website_form_field:not(.s_website_form_dnone)");
     return {
         labelWidth: el.querySelector(".s_website_form_label")?.style.width,
-        labelPosition: "left",
+        labelPosition: fieldEl ? getLabelPosition(fieldEl) : "left",
         multiPosition: "horizontal",
         requiredMark: isRequiredMark(el),
         optionalMark: isOptionalMark(el),
@@ -165,9 +167,11 @@ export function getLabelPosition(fieldEl) {
     const label = fieldEl.querySelector(".s_website_form_label");
     if (fieldEl.querySelector(".row:not(.s_website_form_multiple)")) {
         return label.classList.contains("text-end") ? "right" : "left";
-    } else {
-        return label.classList.contains("d-none") ? "none" : "top";
     }
+    if (fieldEl.querySelector(".form-floating") || label.classList.contains("d-none")) {
+        return "none";
+    }
+    return "top";
 }
 
 /**
@@ -236,6 +240,20 @@ export function getFieldType(fieldEl) {
 }
 
 /**
+ * Sets the currency displayed next to a monetary field. A readonly currency
+ * is imposed by the server; otherwise, keep the one selected in the form.
+ *
+ * @param {HTMLElement} fieldEl
+ * @param {Object} field
+ */
+export function setFieldCurrency(fieldEl, field) {
+    field.currencyId = field.currency_field_readonly
+        ? field.default_currency_id
+        : fieldEl.querySelector(".hidden-currency-input")?.value || Object.keys(currencies)[0];
+    field.currency = currencies[field.currencyId];
+}
+
+/**
  * Set the active field properties on the field Object
  *
  * @param {HTMLElement} fieldEl
@@ -283,6 +301,10 @@ export function setActiveProperties(fieldEl, field) {
     field.modelRequired = classList.contains("s_website_form_model_required");
     field.hidden = classList.contains("s_website_form_field_hidden");
     field.formatInfo = getFieldFormat(fieldEl);
+    field.showCurrency = !!fieldEl.querySelector(".o_currency_display");
+    if (field.showCurrency) {
+        setFieldCurrency(fieldEl, field);
+    }
     // this is needed to link states to the country
     if (field.name === "state_id") {
         field.linkStateToCountry =
@@ -593,7 +615,8 @@ export function rerenderField(fieldEl, renderToElement, fields) {
  * @param {HTMLElement} fieldEl
  */
 export function getDescriptionPosition(fieldEl) {
-    if (!fieldEl.querySelector(".s_website_form_field_description")) {
+    const descriptionEl = fieldEl.querySelector(".s_website_form_field_description");
+    if (!descriptionEl || descriptionEl.classList.contains("d-none")) {
         return "none";
     } else {
         const descriptionPositionClass = [...fieldEl.classList].find((cls) =>

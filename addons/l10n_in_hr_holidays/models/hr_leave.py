@@ -35,10 +35,7 @@ class HrLeave(models.Model):
         hours = hours if hours is not None else (self.number_of_hours or 0.0)
         if self.work_entry_type_request_unit == 'hour':
             return bool(default_hours) and float_compare(hours, default_hours, precision_digits=2) >= 0
-        if (
-            self.request_date_from_period != self.request_date_to_period
-            and (self.request_date_from_period != "pm" or self.request_date_to_period != "am")
-        ) or not default_hours:
+        if not self._is_half_day() or not default_hours:
             return True
         return float_compare(hours, default_hours, precision_digits=2) >= 0
 
@@ -77,20 +74,20 @@ class HrLeave(models.Model):
             )
 
     def _l10n_in_is_working(self, on_date, public_holiday_dates, resource_calendar):
-        if self.work_entry_type_id.l10n_in_sandwich_policy == "public_holiday":
-            return on_date not in public_holiday_dates
-        elif self.work_entry_type_id.l10n_in_sandwich_policy == "weekend":
-            return resource_calendar._works_on_date(on_date)
         return on_date not in public_holiday_dates and resource_calendar._works_on_date(on_date)
 
     def _l10n_in_count_adjacent_non_working(self, start_date, public_holiday_dates, resource_calendar, reverse=False, include_start=False):
         step = -1 if reverse else 1
-        current = start_date if include_start else start_date + timedelta(days=step)
-        count = 0
-        while not self._l10n_in_is_working(current, public_holiday_dates, resource_calendar) and count < 30:
-            count += 1
+        first_day = start_date if include_start else start_date + timedelta(days=step)
+        current = first_day
+        for _ in range(30):
+            if self._l10n_in_is_working(current, public_holiday_dates, resource_calendar):
+                break
             current += timedelta(days=step)
-        return count
+        if current == first_day:
+            return 0
+        date_from, date_to = sorted((first_day, current - timedelta(days=step)))
+        return self._l10n_in_count_days_by_sandwich_policy(date_from, date_to, public_holiday_dates)
 
     def _l10n_in_find_linked_leave(self, start_date, public_holiday_dates, resource_calendar, leaves_by_date, reverse=False):
         step = -1 if reverse else 1
@@ -269,6 +266,12 @@ class HrLeave(models.Model):
             else:
                 leave.l10n_in_contains_sandwich_leaves = False
         return result
+
+    def _inverse_number_of_hours(self):
+        # the hours of an approved sandwich leave are recounted from its neighbours, they do not tell its end
+        super(HrLeave, self.filtered(
+            lambda leave: leave.state == 'confirm' or not leave.work_entry_type_id.l10n_in_is_sandwich_leave
+        ))._inverse_number_of_hours()
 
     def _l10n_in_get_public_holiday_dates(self, public_holidays_date_by_company):
         if self.work_entry_type_id.include_public_holidays_in_duration:

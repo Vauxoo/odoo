@@ -1,7 +1,6 @@
 # Part of Odoo. See LICENSE file for full copyright and licensing details.
 from __future__ import annotations
 
-import binascii
 import collections
 import contextlib
 import datetime
@@ -9,7 +8,6 @@ import hmac
 import ipaddress
 import json
 import logging
-import os
 import time
 from functools import wraps
 from hashlib import sha256
@@ -27,6 +25,7 @@ from odoo.http import request
 from odoo.http.session import DEFAULT_LANG
 from odoo.tools import (
     SQL,
+    api_key,
     email_domain_extract,
     frozendict,
     is_html_empty,
@@ -35,6 +34,8 @@ from odoo.tools import (
 )
 from odoo.tools.date_utils import all_timezones
 from odoo.tools.sql import escape_like_value
+from odoo.release import documentation_url
+
 
 _logger = logging.getLogger(__name__)
 
@@ -211,7 +212,7 @@ class ResUsers(models.Model):
              "changing the user's password, otherwise leave empty. After "\
              "a change of password, the user has to login again.")
     api_key_ids = fields.One2many('res.users.apikeys', 'user_id', string="API Keys", user_writeable=True)
-    signature = fields.Html(string="Email Signature", compute='_compute_signature', readonly=False, store=True, user_writeable=True)
+    signature = fields.Html(string="Email Signature", compute='_compute_signature', readonly=False, store=True, user_writeable=True, copy=False)
     active = fields.Boolean(default=True)
     active_partner = fields.Boolean(related='partner_id.active', readonly=True, string="Partner is Active")
     action_id = fields.Many2one('ir.actions.actions', string='Home Action',
@@ -325,9 +326,6 @@ class ResUsers(models.Model):
           credentials are still invalid according to their own
           validation method
         * return the ``auth_info``
-
-        When trying to check for credentials validity, call
-        :meth:`_check_credentials` instead.
 
         Credentials are considered to be untrusted user input, for more
         information please check :meth:`authenticate`
@@ -626,6 +624,12 @@ class ResUsers(models.Model):
                         _('The action "%s" cannot be set as the home action because it requires a record to be selected beforehand.', action.name)
                     )
 
+    @api.constrains('email', 'share')
+    def _check_email(self):
+        for user in self:
+            if user.share and len(tools.email_normalize_all(user.email)) > 1:
+                raise ValidationError(_('The user cannot have more than one email address.'))
+
     @api.constrains('group_ids')
     def _check_disjoint_groups(self):
         """We check that no users are both portal and users (same with public).
@@ -721,6 +725,8 @@ class ResUsers(models.Model):
         if 'group_ids' in vals and any(self._ids):
             # clear caches linked to the users
             self.env.invalidate_all()
+            # Record-access results are cached per (uid, companies), not per groups.
+            self.env.transaction.invalidate_access_cache()
             self.env.transaction.invalidate_ormcache()
 
         # per-method / per-model caches have been removed so the various
@@ -786,6 +792,8 @@ class ResUsers(models.Model):
                 vals['name'] = _("%s (copy)", user.name)
             if 'login' not in default:
                 vals['login'] = _("%s (copy)", user.login)
+            # explicitly empty, so that it is not computed from the name
+            vals.setdefault('signature', False)
         return vals_list
 
     @api.model
@@ -871,7 +879,7 @@ class ResUsers(models.Model):
                     # zones, which ZoneInfo resolves to the canonical one
                     with contextlib.suppress(KeyError, ValueError):
                         tz = ZoneInfo(browser_tz).key
-                if tz in all_timezones and (not user.tz or not user.login_date):
+                if tz in all_timezones and (not user.tz or not user.login_date) and user.tz != tz:
                     # first login or missing tz -> set tz to browser tz
                     user.tz = tz
                 user._update_last_login()
@@ -1178,7 +1186,7 @@ class ResUsers(models.Model):
         positives = []
         negatives = []
         for group_ext_id in group_spec.split(','):
-            group_ext_id = group_ext_id.strip()
+            assert group_ext_id == group_ext_id.strip(), "spaces detected in group definition"
             if group_ext_id.startswith('!'):
                 negatives.append(group_ext_id[1:])
             else:
@@ -1372,14 +1380,12 @@ class ResUsers(models.Model):
                 "\"base.login_cooldown_after\" to 0.",
                 source, user or "?", self.env.cr.dbname, failures, previous)
             if ipaddress.ip_address(source).is_private:
-                _logger.warning(
-                    "The rate-limited IP address %s is classified as private "
-                    "and *might* be a proxy. If your Odoo is behind a proxy, "
-                    "it may be mis-configured. Check that you are running "
-                    "Odoo in Proxy Mode and that the proxy is properly configured, see "
-                    "https://www.odoo.com/documentation/latest/administration/install/deploy.html#https for details.",
-                    source
-                )
+                message = ("The rate-limited IP address %s is classified as private "
+                          "and *might* be a proxy. If your Odoo is behind a proxy, "
+                          "it may be mis-configured. Check that you are running "
+                          "Odoo in Proxy Mode and that the proxy is properly configured, see "
+                          f"{documentation_url}/administration/install/deploy.html#https for details.")
+                _logger.warning(message, source)
             raise AccessDenied(_("Too many login failures, please wait a bit before trying again."))
 
         try:
@@ -1581,8 +1587,9 @@ class ChangePasswordOwn(models.TransientModel):
 
     @api.constrains('new_password', 'confirm_password')
     def _check_password_confirmation(self):
-        if self.confirm_password != self.new_password:
-            raise ValidationError(_("The new password and its confirmation must be identical."))
+        for record in self:
+            if record.confirm_password != record.new_password:
+                raise ValidationError(_("The new password and its confirmation must be identical."))
 
     @check_identity
     def change_password(self):
@@ -1592,9 +1599,10 @@ class ChangePasswordOwn(models.TransientModel):
         # would be great to update the session id in-place, but it seems dicey
         return {'type': 'ir.actions.client', 'tag': 'reload'}
 
-# API keys support
-API_KEY_SIZE = 20 # in bytes
-INDEX_SIZE = 8 # in hex digits, so 4 bytes, or 20% of the key
+
+INDEX_SIZE = 8  # in hex digits, so 4 bytes, or 20% of the key
+assert api_key.TOKEN_LENGTH * 8 - INDEX_SIZE * 4 >= 128, \
+    "the hidden part of the API key must have at least 128 bits of entropy"
 KEY_CRYPT_CONTEXT = CryptContext(
     # default is 29000 rounds which is 25~50ms, which is probably unnecessary
     # given in this case all the keys are completely random data: dictionary
@@ -1615,21 +1623,27 @@ class ResUsersApikeys(models.Model):
     scope = fields.Char("Scope", required=True, readonly=True)
     create_date = fields.Datetime("Creation Date", readonly=True)
     expiration_date = fields.Datetime("Expiration Date", readonly=True)
+    index = fields.Char("Identifier", required=True, readonly=True,
+        help="First characters of the key, used to identify it (e.g. in the server logs)")
+    readonly = fields.Boolean("Readonly", compute='_compute_readonly', readonly=True)
 
     def init(self):
         table = SQL.identifier(self._table)
+        big_id = self.pool.id_column_type[0] == 'int8'
         self.env.cr.execute(SQL("""
         CREATE TABLE IF NOT EXISTS %(table)s (
-            id serial primary key,
+            id %(serial_type)s primary key,
             name varchar not null,
-            user_id integer not null REFERENCES res_users(id) ON DELETE CASCADE,
+            user_id %(id_type)s not null REFERENCES res_users(id) ON DELETE CASCADE,
             scope varchar,
             expiration_date timestamp without time zone,
             index varchar(%(index_size)s) not null CHECK (char_length(index) = %(index_size)s),
             key varchar not null,
             create_date timestamp without time zone DEFAULT (now() at time zone 'utc')
         )
-        """, table=table, index_size=INDEX_SIZE))
+        """, table=table, index_size=INDEX_SIZE,
+             serial_type=SQL('bigserial' if big_id else 'serial'),
+             id_type=SQL('bigint' if big_id else 'integer')))
 
         index_name = self._table + "_user_id_index_idx"
         if len(index_name) > 63:
@@ -1650,7 +1664,7 @@ class ResUsersApikeys(models.Model):
         but won't check the identity (mainly used to remove trusted devices)"""
         if not self:
             return {'type': 'ir.actions.act_window_close'}
-        if self.env.is_system() or self.mapped('user_id') == self.env.user:
+        if self.env.su or self.env.user._is_system() or self.mapped('user_id') == self.env.user:
             ip = request.httprequest.environ['REMOTE_ADDR'] if request else 'n/a'
             _logger.info("API key(s) removed: scope: <%s> for '%s' (#%s) from %s",
                self.mapped('scope'), self.env.user.login, self.env.uid, ip)
@@ -1666,7 +1680,7 @@ class ResUsersApikeys(models.Model):
         # To be in a sudoed environment or to be an administrator
         # to create a persistent key (no expiration date) or
         # to exceed the maximum duration determined by the user's privileges.
-        if self.env.is_system():
+        if self.env.su or self.env.user._is_system():
             return
         if not date:
             raise ValidationError(_("The API key must have an expiration date"))
@@ -1676,11 +1690,19 @@ class ResUsersApikeys(models.Model):
         if date <= datetime.datetime.now():
             raise ValidationError(_("You cannot set an expiration date in the past."))
 
-    def _generate(self, scope, name, expiration_date):
+    @api.depends('index')
+    def _compute_readonly(self):
+        for record in self:
+            record.readonly = record.index.startswith(api_key.READONLY_PREFIX)
+
+    def _generate(self, scope, name, expiration_date, readonly=False):
         """Generates an api key.
+
         :param str scope: the scope of the key.
         :param str name: the name of the key, mainly intended to be displayed in the UI.
         :param datetime.datetime expiration_date: the expiration date of the key.
+        :param bool readonly: whether the generated token be granted read/write or
+            read-only accesses.
         :returns: the key.
         :rtype: str
 
@@ -1691,7 +1713,8 @@ class ResUsersApikeys(models.Model):
         """
         self._check_expiration_date(expiration_date)
         # no need to clear the LRU when *adding* a key, only when removing
-        k = binascii.hexlify(os.urandom(API_KEY_SIZE)).decode()
+        k = api_key.new_api_key(readonly=readonly)
+        self.env.user.invalidate_recordset(['api_key_ids'])
         self.env.cr.execute(SQL("""
             INSERT INTO %s (name, user_id, scope, expiration_date, key, index)
             VALUES (%s, %s, %s, %s, %s, %s)
@@ -1720,11 +1743,11 @@ class ResUsersApikeys(models.Model):
         # this exception should be removed, as disabling the feature should be global.
         ICP = self.env['ir.config_parameter'].sudo()
         programmatic_api_keys_enabled = str2bool(ICP.get_bool('base.enable_programmatic_api_keys'), False)
-        if not (self.env.is_system() or programmatic_api_keys_enabled):
+        if not (self.env.su or self.env.user._is_system() or programmatic_api_keys_enabled):
             raise UserError(_("Programmatic API keys are not enabled"))
 
     @api.model
-    def generate(self, key, scope, name, expiration_date):
+    def generate(self, key, scope, name, expiration_date, readonly=False):
         """
         Generate a new API key with an existing API key.
         The provided `key` must be an existing API key that belongs to the current user.
@@ -1739,6 +1762,8 @@ class ResUsersApikeys(models.Model):
         :param str|datetime.datetime expiration_date: the expiration date of the key. String values
             may be either ISO 8601 dates (``"2026-12-30"``) or space-separated datetimes
             (``"2026-12-30 14:30:00"``).
+        :param bool readonly: whether the generated token be granted read/write or
+            read-only accesses.
         :returns: the key.
         :rtype: str
         """
@@ -1767,7 +1792,7 @@ class ResUsersApikeys(models.Model):
             uid = self.env['res.users.apikeys']._check_credentials(scope=scope, key=key)
             if not uid or uid != self.env.uid:
                 raise AccessDenied(_("The provided API key is invalid or does not belong to the current user."))
-            new_key = self._generate(scope, name, expiration_date)
+            new_key = self._generate(scope, name, expiration_date, readonly)
             _logger.info("%s %r generated from %r", self._description, new_key[:INDEX_SIZE], key[:INDEX_SIZE])
 
             return new_key
@@ -1838,6 +1863,7 @@ def _check_apikey_credentials(cr, *, scope, key, table='res_users_apikeys'):
     for user_id, current_key in cr.fetchall():
         if key and KEY_CRYPT_CONTEXT.verify(key, current_key):
             return user_id
+    return None
 
 
 class ResUsersApikeysDescription(models.TransientModel):
@@ -1852,7 +1878,7 @@ class ResUsersApikeysDescription(models.TransientModel):
             ('365', '1 Year'),
         ]
         persistent_duration = ('0', 'Never')  # Magic value to detect an infinite duration
-        if self.env.is_system():
+        if self.env.su or self.env.user._is_system():
             return durations + [persistent_duration]
         max_duration = max(group.api_key_duration for group in self.env.user.all_group_ids) or 1.0
         return list(filter(
@@ -1882,6 +1908,7 @@ class ResUsersApikeysDescription(models.TransientModel):
         default=_default_duration,
     )
     expiration_date = fields.Datetime('Expiration Date', compute='_compute_expiration_date', store=True, readonly=False)
+    readonly = fields.Boolean("Readonly", help="Whether the generated token be granted read/write or read-only accesses.", default=False)
 
     @api.depends('duration')
     def _compute_expiration_date(self):
@@ -1924,7 +1951,12 @@ class ResUsersApikeysDescription(models.TransientModel):
         self.check_access_make_key()
 
         description = self.sudo()
-        k = self.env['res.users.apikeys']._generate(description.scope, description.name, self.expiration_date)
+        k = self.env['res.users.apikeys']._generate(
+            description.scope,
+            description.name,
+            self.expiration_date,
+            self.readonly,
+        )
         scope = description.scope
         base_url = ((request and request.httprequest.url_root) or "<Your URL>").rstrip('/')
         description.unlink()

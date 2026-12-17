@@ -80,9 +80,12 @@
     <!-- Added by another template so that it can be disabled if needed -->
     <template id="footer_language_selector" inherit_id="portal.frontend_layout" name="Footer Language Selector">
         <t id="language_selector_hook" position="replace">
-            <t id="language_selector_call"
+            <t
+                id="language_selector_call"
                 t-call="portal.language_selector"
-                _div_classes="(_div_classes or '') + ' dropup'"/>
+                _div_classes="(_div_classes or '') + ' dropup'"
+                _btn_class.f="btn btn-sm btn-light"
+            />
         </t>
     </template>
 
@@ -426,7 +429,7 @@
                             </div>
                         </t>
                         <input type="search" class="form-control border-0 bg-light" placeholder="Search" t-att-value='search' name="search"/>
-                        <button class="btn btn-light" type="submit">
+                        <button aria-label="Search" class="btn btn-light" type="submit">
                             <span class="oi" data-icon="search"/>
                         </button>
                     </div>
@@ -510,8 +513,8 @@
                             <input type="password" t-attf-class="form-control {{ 'is-invalid' if get_error(errors, 'password.old') else '' }}"
                                    id="current" name="old"
                                    autocomplete="current-password" required="required"/>
-                            <button class="btn border border-start-0 o_show_password rounded-end" type="button">
-                                <i class="oi" data-icon="visibility"/>
+                            <button class="btn border border-start-0 o_show_password rounded-end" type="button" aria-label="Show password">
+                                <i class="oi" data-icon="visibility" aria-hidden="true"/>
                             </button>
                             <div class="invalid-feedback">
                                 <t t-out="get_error(errors, 'password.old')"/>
@@ -525,8 +528,8 @@
                                 t-attf-class="form-control {{ 'is-invalid' if get_error(errors, 'password.new1') else '' }}"
                                 id="new" name="new1"
                                 autocomplete="new-password" required="required"/>
-                            <button type="button" class="btn border border-start-0 o_show_password rounded-end">
-                                <i class="oi" data-icon="visibility"/>
+                            <button type="button" class="btn border border-start-0 o_show_password rounded-end" aria-label="Show password">
+                                <i class="oi" data-icon="visibility" aria-hidden="true"/>
                             </button>
                             <div class="invalid-feedback">
                                 <t t-out="get_error(errors, 'password.new1')"/>
@@ -539,8 +542,8 @@
                             <input type="password" t-attf-class="form-control {{ 'is-invalid' if get_error(errors, 'password.new2') else '' }}"
                                 id="new2" name="new2"
                                 autocomplete="new-password" required="required"/>
-                            <button type="button" class="btn border border-start-0 o_show_password rounded-end">
-                                <i class="oi" data-icon="visibility"/>
+                            <button type="button" class="btn border border-start-0 o_show_password rounded-end" aria-label="Show password">
+                                <i class="oi" data-icon="visibility" aria-hidden="true"/>
                             </button>
                             <div class="invalid-feedback">
                                 <t t-out="get_error(errors, 'password.new2')"/>
@@ -559,7 +562,7 @@
             <section t-if="debug and allow_api_keys">
                 <h4>
                 Developer API Keys
-                    <a href="https://www.odoo.com/documentation/latest/developer/reference/external_api.html#api-key" target="_blank">
+                    <a aria-label="Documentation" href="/web/documentation/developer/reference/external_api.html#api-key" target="_blank">
                         <i title="Documentation" class="oi oi-fw o_button_icon" data-icon="info"></i>
                     </a>
                 </h4>
@@ -622,7 +625,7 @@
                                     </p>
                                     <hr/>
                                     <p>1. Enter your password to confirm you own this account</p>
-                                    <input name="password" type="password" required="1"
+                                    <input name="password" type="password" autocomplete="current-password" required="1"
                                         t-attf-class="form-control #{'is-invalid' if deactivate_error == 'password' else ''}"
                                         placeholder="Password"/>
                                     <div t-if="deactivate_error == 'password'" class="invalid-feedback">
@@ -784,7 +787,7 @@
             <div class="o_portal_my_details">
                 <div t-field="user_id.partner_id" t-options='{"widget": "contact", "fields": ["email", "phone", "address"]}'/>
             </div>
-            <a role="button" href="/my/account" class="btn btn-link p-0 mt-3"><i class="oi oi-filled" data-icon="edit"/> Edit information</a>
+            <a role="button" href="/my/account" class="btn btn-light w-100 mt-3 text-reset"><i class="oi oi-filled" data-icon="edit"/> Edit information</a>
             <div name="portal_contact" class="o_my_contact mt-5" t-if="sales_user">
                 <t t-call="portal.portal_contact"/>
             </div>

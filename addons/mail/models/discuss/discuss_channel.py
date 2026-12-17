@@ -9,7 +9,7 @@ import psycopg2
 from markupsafe import Markup
 
 from odoo import Command, SUPERUSER_ID, _, api, fields, models, tools
-from odoo.exceptions import AccessError, UserError, ValidationError
+from odoo.exceptions import AccessError, ConcurrencyError, UserError, ValidationError
 from odoo.fields import Domain
 from odoo.modules.registry import Registry
 from odoo.tools import BinaryBytes, email_normalize, format_list, html_escape
@@ -19,6 +19,8 @@ from odoo.tools.sql import SQL
 from odoo.addons.base.models.avatar_mixin import generate_text_avatar_svg, get_random_ui_color_from_seed
 from odoo.addons.base.models.ir_mail_server import MailDeliveryException
 from odoo.addons.mail.models.discuss.discuss_channel_member import POST_LEAVE_MESSAGE
+from odoo.addons.mail.models.mail_thread import MailThread
+from odoo.addons.mail.models.mail_track_mixin import MailTrackMixin
 from odoo.addons.mail.tools.discuss import Store
 from odoo.addons.mail.tools.web_push import PUSH_NOTIFICATION_TYPE
 
@@ -88,9 +90,7 @@ class DiscussChannel(models.Model):
     _mail_flat_thread = False
     _mail_post_access = 'read'
     _mail_message_reaction_access = "read"
-    _inherit = ["mail.thread", "bus.sync.mixin"]
-
-    MAX_BOUNCE_LIMIT = 10
+    _inherit = ["bus.listener.mixin", "bus.sync.mixin"]
 
     @api.model
     def _generate_random_token(self):
@@ -145,6 +145,27 @@ class DiscussChannel(models.Model):
     meeting_stop_dt = fields.Datetime("Meeting End", compute="_compute_meeting_dt")
     member_count = fields.Integer(string="Member Count", compute='_compute_member_count', compute_sudo=True)
     message_count = fields.Integer("# Messages", readonly=True, compute="_compute_message_count")
+    message_ids = fields.One2many(
+        "mail.message",
+        "res_id",
+        string="Messages",
+        domain=lambda self: [("message_type", "!=", "user_notification")],
+        bypass_search_access=True,
+    )
+    has_message = fields.Boolean(
+        compute="_compute_has_message", search="_search_has_message", store=False
+    )
+    message_needaction = fields.Boolean(
+        "Action Needed",
+        compute="_compute_message_needaction",
+        search="_search_message_needaction",
+        help="If checked, new messages require your attention.",
+    )
+    message_needaction_counter = fields.Integer(
+        "Number of Actions",
+        compute="_compute_message_needaction",
+        help="Number of messages requiring action",
+    )
     last_interest_dt = fields.Datetime(
         "Last Activity",
         default=lambda self: fields.Datetime.now() - timedelta(seconds=1),
@@ -247,6 +268,7 @@ class DiscussChannel(models.Model):
     # COMPUTE / INVERSE
 
     @api.depends("channel_name_member_ids", "name")
+    @api.depends_context("lang")
     def _compute_display_name(self):
         for channel in self:
             if channel.name:
@@ -477,16 +499,34 @@ class DiscussChannel(models.Model):
 
     @api.depends("message_ids")
     def _compute_message_count(self):
-        read_group_res = self.env["mail.message"]._read_group(
-            domain=[
-                ("model", "=", "discuss.channel"),
-                ("res_id", "in", self.ids),
-                ("message_type", "not in", ["user_notification", "notification"])
-            ], groupby=["res_id"], aggregates=["__count"]
+        domain = (
+            self._get_message_domain()
+            & Domain("message_type", "not in", ("user_notification", "notification"))
+            & self.env["mail.message"]._get_search_domain_share()
+        )
+        # sudo: mail.message - count does not depend on ACLs (public has none), restricted to
+        # shared messages
+        read_group_res = self.env["mail.message"].sudo()._read_group(
+            domain,
+            groupby=["res_id"],
+            aggregates=["__count"],
         )
         message_count_by_channel_id = dict(read_group_res)
         for channel in self:
             channel.message_count = message_count_by_channel_id.get(channel.id, 0)
+
+    def _compute_has_message(self):
+        MailThread._compute_has_message(self)
+
+    def _search_has_message(self, operator, value):
+        return MailThread._search_has_message(self, operator, value)
+
+    def _compute_message_needaction(self):
+        MailThread._compute_message_needaction(self)
+
+    @api.model
+    def _search_message_needaction(self, operator, operand):
+        return MailThread._search_message_needaction(self, operator, operand)
 
     @api.depends("channel_type", "parent_channel_id.group_public_id")
     def _compute_group_public_id(self):
@@ -516,11 +556,14 @@ class DiscussChannel(models.Model):
         member_vals_lists = []
         for vals in vals_list:
             # find partners to add from partner_ids
-            partner_ids_cmd = vals.get('channel_partner_ids') or []
-            if any(cmd[0] not in (4, 6) for cmd in partner_ids_cmd):
-                raise ValidationError(_('Invalid value when creating a channel with members, only 4 or 6 are allowed.'))
-            partner_ids = [cmd[1] for cmd in partner_ids_cmd if cmd[0] == 4]
-            partner_ids += [cmd[2] for cmd in partner_ids_cmd if cmd[0] == 6]
+            partner_ids = []
+            for cmd in vals.get("channel_partner_ids") or []:
+                if cmd[0] == Command.LINK:
+                    partner_ids.append(cmd[1])
+                elif cmd[0] == Command.SET:
+                    partner_ids.extend(cmd[2])
+                else:
+                    raise ValidationError(self.env._("Invalid value when creating a channel with members, only 4 or 6 are allowed."))
 
             # find partners to add from channel_member_ids
             membership_ids_cmd = vals.get('channel_member_ids', [])
@@ -599,9 +642,35 @@ class DiscussChannel(models.Model):
 
     def action_reset_invitation_uuid(self):
         self.ensure_one()
-        if self.self_member_id.channel_role not in ("admin", "owner"):
+        # sudo: discuss.channel.member - anyone can have access to their own role
+        if self.self_member_id.sudo().channel_role not in ("admin", "owner"):
             raise AccessError(self.env._("Only channel owners or administrators can reset the invite link."))
         self.uuid = self._generate_random_token()
+
+    @api.model
+    def _setup_builtin_channels(self):
+        admin_lang = self.env.ref("base.partner_admin").lang
+        translate_env = self.env(context=dict(self.env.context, lang=admin_lang))
+        channel_general = self.env.ref("mail.channel_all_employees", raise_if_not_found=False)
+        if channel_general and not channel_general.name:
+            channel_general.write({
+                "name": translate_env._("General"),
+                "description": translate_env._(
+                    "A place to connect and exchange news with colleagues across the company.",
+                ),
+            })
+        channel_admin = self.env.ref("mail.channel_admin", raise_if_not_found=False)
+        if channel_admin and not channel_admin.name:
+            channel_admin.write({
+                "name": translate_env._("Administrators"),
+                "description": translate_env._("General channel for administrators."),
+            })
+        welcome_message = self.env.ref("mail.module_install_notification", raise_if_not_found=False)
+        if welcome_message and not welcome_message.body:
+            welcome_message.body = Markup("%s<br/>%s") % (
+                translate_env._("Welcome to the #General channel 🎉"),
+                translate_env._("This is a space for the whole team to connect and share updates."),
+            )
 
     @api.ondelete(at_uninstall=False)
     def _unlink_channel(self):
@@ -609,14 +678,20 @@ class DiscussChannel(models.Model):
         for channel in self:
             channel._bus_send("discuss.channel/delete", {"id": channel.id})
 
+    def _delete_extra(self):
+        yield from super()._delete_extra()
+        yield self.env["mail.message"].search(self._get_message_domain())
+
     def write(self, vals):
+        if "name" in vals and not vals["name"] and set(self.mapped("channel_type")) == {"group"}:
+            vals = {**vals, "name": ""}
         if 'channel_type' in vals:
             failing_channels = self.filtered(lambda channel: channel.channel_type != vals.get('channel_type'))
             if failing_channels:
                 raise UserError(_('Cannot change the channel type of: %(channel_names)s', channel_names=', '.join(failing_channels.mapped('name'))))
         if (
             "is_readonly" in vals
-            and not self.env.is_admin()
+            and not (self.env.su or self.env.user._is_admin())
             and (
                 failing_channels := self.filtered(
                     lambda channel: (
@@ -641,6 +716,23 @@ class DiscussChannel(models.Model):
                 self.env._(
                     "Cannot change the member combination of: %(channel_names)s",
                     channel_names=failing_channels.mapped("display_name"),
+                ),
+            )
+        if (
+            {"name", "description", "image_128"} & set(vals)
+            and not (self.env.su or self.env.user._is_admin())
+            and (
+                failing_channels := self.filtered(
+                    lambda channel: (
+                        channel.is_readonly and not channel.can_self_edit_readonly_channel
+                    ),
+                )
+            )
+        ):
+            raise UserError(
+                self.env._(
+                    "You do not have the rights to change the name, description or avatar as a regular member of these read-only channels: %(channels)s.",
+                    channels=failing_channels.mapped("display_name"),
                 ),
             )
         if {"from_message_id", "parent_channel_id"} & set(vals):
@@ -687,24 +779,42 @@ class DiscussChannel(models.Model):
             raise AccessError(
                 self.env._("Only the channel owner or database admins can convert a meeting to a chat."),
             )
+        old_names = {channel: channel.name for channel in self} if "name" in vals else {}
         result = super().write(vals)
         if vals.get('group_ids'):
             self._subscribe_users_automatically()
+        if old_names:
+            for channel in self:
+                if (
+                    channel.name != old_names[channel]
+                    and channel.channel_type in channel._types_notified_on_rename()
+                ):
+                    body = Markup(
+                        '<div data-oe-type="channel_rename" class="o_mail_notification">%s</div>'
+                    ) % (channel.name or channel.display_name)
+                    channel.message_post(body=body, subtype_xmlid="mail.mt_comment")
         return result
 
     def _sync_field_names(self, res):
         # keys are bus subchannel names, values are lists of field names to sync
         super()._sync_field_names(res)
-        res[None].attr("avatar_cache_key")
-        res[None].attr("avatar_128_access_token", lambda c: c._get_avatar_128_access_token())
+        res[None].attr("avatar_cache_key", version=False)
+        res[None].attr(
+            "avatar_128_access_token", lambda c: c._get_avatar_128_access_token(), version=False,
+        )
         # sudo: discuss.category - guests can read categories of accessible channels
         res[None].one("discuss_category_id", "_store_category_fields", sudo=True)
         res[None].extend(["channel_type", "create_uid", "default_display_mode"])
         res[None].attr("description", predicate=is_channel_or_group)
         res[None].many("group_ids", [], predicate=is_channel)
-        res[None].one("group_public_id", ["full_name"], predicate=is_channel)
+        res[None].one(
+            "group_public_id",
+            lambda res: res.attr("full_name", version=False),
+            predicate=is_channel,
+        )
         res[None].attr("is_readonly", predicate=is_channel)
-        res[None].extend(["last_interest_dt", "member_count", "name", "uuid"])
+        res[None].extend(["last_interest_dt", "name", "uuid"])
+        res[None].attr("member_count", version=False)
 
     def _update_last_interest_dt(self, date=None):
         """Update last_interest_dt while avoiding concurrency errors between parallel posters.
@@ -800,17 +910,9 @@ class DiscussChannel(models.Model):
     def _cron_sync_last_interest_dt(self, batch_size=1000):
         """Drain pending appended ``last_interest_dt`` updates (durable fallback for the post-commit
         sync; also recovers updates whose worker died before the post-commit hook ran).
-
-        Sustained backlog and parallel conflicting posters would otherwise pile up ``ir.cron.trigger``
-        rows (each retry queues its own), so this run first collapses every trigger for this cron and
-        recreates at most one: none if the queue is now empty, immediately if it made progress and a
-        drainable row remains, otherwise in a minute (nothing moved, or only locked channels are left)
-        to let the lock holders release.
         """
         LastInterestUpdate = self.env["discuss.channel.last.interest.update"]
         cron = self.env.ref("mail.ir_cron_discuss_channel_sync_last_interest_dt")
-        with tools.mute_logger('odoo.models.unlink'):
-            self.env["ir.cron.trigger"].search([("cron_id", "=", cron.id)]).unlink()
         channel_ids = LastInterestUpdate.search_fetch([], limit=batch_size).channel_id.ids
         if not channel_ids:
             return
@@ -841,7 +943,7 @@ class DiscussChannel(models.Model):
             store.add(member.channel_id, "_store_channel_fields").add(
                 member,
                 lambda res: (
-                    res.from_method("_store_persona_default_fields"),
+                    res.from_method("_store_member_fields"),
                     res.attr("unpin_dt"),
                 ),
             )
@@ -865,7 +967,10 @@ class DiscussChannel(models.Model):
                 for bus_channel in (user.partner_id or guest)._bus_channels():
                     Store(bus_channel=bus_channel).add(
                         self,
-                        {"close_chat_window": True, "isLocallyPinned": False},
+                        lambda res: (
+                            res.attr("close_chat_window", True, version=False),
+                            res.attr("isLocallyPinned", False, version=False),
+                        ),
                     )
         else:
             self.self_member_id.unpin_dt = fields.Datetime.now()
@@ -941,11 +1046,11 @@ class DiscussChannel(models.Model):
                         subtype_xmlid="mail.mt_comment",
                     )
             if new_members:
-                stores[channel].add(channel, ["member_count"])
+                stores[channel].add(channel, lambda res: res.attr("member_count", version=False))
                 stores[channel].add(new_members, "_store_member_fields")
                 if channel.channel_type == "channel":
                     invited_partner_ids = new_members.filtered(lambda m: not m.is_self).partner_id.ids
-                    devices, private_key, public_key = channel._web_push_get_partners_parameters(invited_partner_ids)
+                    devices, private_key, public_key = self.env["mail.push.device"]._web_push_get_partners_parameters(invited_partner_ids)
                     if devices:
                         icon = f"/web/image/discuss.channel/{channel.id}/avatar_128"
                         languages = set(devices.partner_id.mapped("lang"))
@@ -967,12 +1072,12 @@ class DiscussChannel(models.Model):
                                     "icon": icon,
                                 },
                             }
-                        channel._web_push_send_notification(devices, private_key, public_key, payload_by_lang=payload_by_lang)
+                        devices._web_push_send_notification(private_key, public_key, payload_by_lang=payload_by_lang)
             if existing_members and (bus_channel := current_user or current_guest):
                 # If the current user invited these members but they are already present, notify the current user about their existence as well.
                 # In particular this fixes issues where the current user is not aware of its own member in the following case:
                 # create channel from form view, and then join from discuss without refreshing the page.
-                stores[bus_channel].add(channel, ["member_count"])
+                stores[bus_channel].add(channel, lambda res: res.attr("member_count", version=False))
                 stores[bus_channel].add(existing_members, "_store_member_fields")
         if invite_to_rtc_call:
             for channel in self:
@@ -1150,9 +1255,18 @@ class DiscussChannel(models.Model):
         self.ensure_one()
         return f"call_{self.id}"
 
+    def _has_recording_feature(self):
+        """Mail has no media upload destination; cloud_storage enables it when configured."""
+        return False
+
+    def _has_transcription_feature(self):
+        return False
+
     def _get_recording_address(self):
         """Return the recording callback URL for this channel's active call or None."""
         self.ensure_one()
+        if not (self._has_recording_feature() or self._has_transcription_feature()):
+            return None
         # sudo: discuss.call.history - SFU provisioning needs the current call of this accessible channel.
         call_history = (
             self.env["discuss.call.history"]
@@ -1194,11 +1308,12 @@ class DiscussChannel(models.Model):
                     "_store_avatar_card_fields",
                     mode="DELETE",
                     value=members,
+                    version=False,
                 ),
             )
-            devices, private_key, public_key = self._web_push_get_partners_parameters(members.partner_id.ids)
+            devices, private_key, public_key = self.env["mail.push.device"]._web_push_get_partners_parameters(members.partner_id.ids)
             if devices:
-                self._web_push_send_notification(devices, private_key, public_key, payload={
+                devices._web_push_send_notification(private_key, public_key, payload={
                     "title": "",
                     "options": {
                         "data": {
@@ -1243,11 +1358,16 @@ class DiscussChannel(models.Model):
                        partner.name,
                        partner.partner_share,
                        sub_user.uid as uid,
-                       COALESCE(sub_user.share, FALSE) as ushare
+                       COALESCE(sub_user.share, FALSE) as ushare,
+                       sub_user.uids as uids
                   FROM res_partner partner
      LEFT JOIN LATERAL (
                         SELECT users.id AS uid,
-                               users.share AS share
+                               users.share AS share,
+                               ARRAY_AGG(users.id) OVER (
+                                   ORDER BY users.share ASC NULLS FIRST, users.id ASC
+                                   ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+                               ) AS uids
                           FROM res_users users
                          WHERE users.partner_id = partner.id AND users.active
                       ORDER BY users.share ASC NULLS FIRST, users.id ASC
@@ -1256,13 +1376,14 @@ class DiscussChannel(models.Model):
                  WHERE partner.active IS TRUE
                        AND partner.email != %(email)s
                        AND partner.id IN %(partner_ids)s AND partner.id != %(author_id)s
+                       AND partner.partner_share IS NOT TRUE
                 """,
                 email=email_from or "",
                 partner_ids=tuple(pids),
                 author_id=author_id or 0,
             )
             self.env.cr.execute(sql_query)
-            for partner_id, email_normalized, lang, name, partner_share, uid, ushare in self.env.cr.fetchall():
+            for partner_id, email_normalized, lang, name, partner_share, uid, ushare, uids in self.env.cr.fetchall():
                 # ocn_client: will add partners to recipient recipient_data. more ocn notifications. We neeed to filter them maybe
                 recipients_data.append({
                     'active': True,
@@ -1273,10 +1394,11 @@ class DiscussChannel(models.Model):
                     'groups': [],
                     'lang': lang,
                     'name': name,
-                    'notif': "email" if partner_share else "inbox",
+                    'notif': "inbox",
                     'share': partner_share,
-                    'type': 'user' if not partner_share else 'customer',
+                    'type': 'user',
                     'uid': uid,
+                    'uids': uids or [],
                     'ushare': ushare,
                 })
 
@@ -1326,27 +1448,17 @@ class DiscussChannel(models.Model):
                 "share": member.partner_id.partner_share,
                 "type": "customer",
                 "uid": False,
+                "uids": [],
                 "ushare": False,
             })
         return recipients_data
 
-    def _notify_get_recipients_groups(self, message, model_description):
-        # All recipients of a message on a channel are considered as partners.
-        # This means they will receive a minimal email, without a link to access
-        # in the backend. Mailing lists should indeed send minimal emails to avoid
-        # the noise.
-        groups = super()._notify_get_recipients_groups(message, model_description)
-        for (index, (group_name, _group_func, group_data)) in enumerate(groups):
-            if group_name != 'customer':
-                groups[index] = (group_name, lambda partner: False, group_data)
-        return groups
-
     def _get_notify_valid_parameters(self):
-        return super()._get_notify_valid_parameters() | {"silent"}
+        return MailThread._get_notify_valid_parameters(self) | {"silent"}
 
     def _notify_thread(self, message, **kwargs):
         # link message to channel
-        rdata = super()._notify_thread(message, **kwargs)
+        rdata = MailThread._notify_thread(self, message, **kwargs)
         payload = {"id": self.id}
         if temporary_id := self.env.context.get("temporary_id"):
             payload["temporary_id"] = temporary_id
@@ -1358,47 +1470,61 @@ class DiscussChannel(models.Model):
             notification_payload=payload,
         ).add(message, "_store_message_fields")
         if message.channel_id.parent_channel_id:
-            store.add(message.channel_id, ["message_count"])
+            # Counts messages: no write_date reflects it.
+            store.add(message.channel_id, lambda res: res.attr("message_count", version=False))
+        self._bus_send_attachment_ownership(message)
         return rdata
 
-    def _notify_by_web_push_prepare_payload(self, message, force_record_name=False):
-        payload = super()._notify_by_web_push_prepare_payload(message, force_record_name=force_record_name)
-        payload['options']['data']['action'] = 'mail.action_discuss'
-        record_name = force_record_name or message.record_name
+    def _bus_send_attachment_ownership(self, message):
+        if not message.attachment_ids:
+            return
+        users = message.author_id.user_ids
+        if message.author_guest_id or any(not user._is_public() for user in users):
+            for bus_channel in (message.author_guest_id or message.author_id)._bus_channels():
+                Store(bus_channel=bus_channel).add(
+                    message.attachment_ids,
+                    "_store_ownership_fields",
+                )
+
+    def _notify_by_push_get_title(self, message, force_record_name=False):
         author = message.author_id or message.author_guest_id
-        if self.channel_type == 'chat':
-            payload['title'] = author.name
-        elif self.channel_type == 'channel':
-            payload['title'] = "#%s - %s" % (record_name, author.name)
-        elif self.channel_type == 'group':
-            if not record_name:
-                member_names = self.channel_member_ids.mapped(lambda m: m.partner_id.name if m.partner_id else m.guest_id.name)
-                record_name = f"{', '.join(member_names[:-1])} and {member_names[-1]}" if len(member_names) > 1 else member_names[0] if member_names else ""
-            payload['title'] = "%s - %s" % (record_name, author.name)
-        else:
-            payload['title'] = "#%s" % (record_name)
+        if self.channel_type == "chat":
+            # in a DM the conversation is the author
+            return author.name
+        record_name = force_record_name or message.record_name
+        if self.channel_type == "channel":
+            return f"#{record_name}"
+        return record_name or self.display_name
+
+    def _notify_by_push_get_body_prefix(self, message):
+        # in a DM the title is already the author's name
+        if self.channel_type == "chat":
+            return ""
+        return MailThread._notify_by_push_get_body_prefix(self, message)
+
+    def _notify_by_push_get_icon(self, message):
+        if self.channel_type in ["channel", "group"]:
+            return f"/web/image/discuss.channel/{self.id}/avatar_128"
+        author = message.author_id or message.author_guest_id
+        return f"/web/image/{author._name}/{author.id}/avatar_128"
+
+    def _notify_by_web_push_prepare_payload(self, message, force_record_name=False):
+        payload = MailThread._notify_by_web_push_prepare_payload(self, message, force_record_name=force_record_name)
+        payload['options']['data']['action'] = 'mail.action_discuss'
         return payload
+
+    def _notify_thread_by_email(self, message, recipients_data, **kwargs):
+        # MailThread._notify_thread calls it whatever the recipients, and a channel has no email one
+        return True
 
     def _notify_thread_by_web_push(self, message, recipients_data, **kwargs):
         # only notify "web_push" recipients in discuss channels.
         # exclude "inbox" recipients in discuss channels as inbox and web push can be mutually exclusive.
         # the user can turn off the web push but receive notifs via inbox if they want to.
-        super()._notify_thread_by_web_push(message, [r for r in recipients_data if r["notif"] == "web_push"], **kwargs)
-
-    def _message_receive_bounce(self, email, partner):
-        # Override bounce management to unsubscribe bouncing addresses
-        bouncing_partners = partner.filtered(lambda p: p.message_bounce >= self.MAX_BOUNCE_LIMIT)
-        self.env["discuss.channel.member"].search_fetch(
-            [
-                ("channel_id", "in", self.ids),
-                ("channel_id.channel_type", "in", self._types_allowing_unfollow()),
-                ("partner_id", "in", bouncing_partners.ids),
-            ],
-        ).unlink()
-        return super()._message_receive_bounce(email, partner)
+        MailThread._notify_thread_by_web_push(self, message, [r for r in recipients_data if r["notif"] == "web_push"], **kwargs)
 
     def _get_allowed_message_params(self):
-        return super()._get_allowed_message_params() | {"special_mentions", "parent_id"}
+        return MailThread._get_allowed_message_params(self) | {"special_mentions", "parent_id"}
 
     def _get_allowed_message_partner_ids(self, partner_ids):
         """Ensure only partners having access to the channel can be mentioned."""
@@ -1441,10 +1567,11 @@ class DiscussChannel(models.Model):
         # The current client code might be setting the key to True on sending
         # message but it is only useful when targeting customers in chatter.
         # This value should simply be set to False in channels no matter what.
-        return super(
-            DiscussChannel,
+        return MailThread.message_post(
             self.with_context(mail_post_autofollow_author_skip=True, mail_post_autofollow=False),
-        ).message_post(message_type=message_type, **kwargs)
+            message_type=message_type,
+            **kwargs,
+        )
 
     def _message_post_after_hook(self, message):
         # Automatically set the message posted by the current user as seen for themselves.
@@ -1473,12 +1600,138 @@ class DiscussChannel(models.Model):
                     wants_channel_notifications
                 )
             self._add_members(partners=to_invite)
-        return super()._message_post_after_hook(message)
+        return MailThread._message_post_after_hook(self, message)
 
     def _message_update_content(self, message, /, *, partner_ids=None, **kwargs):
         if partner_ids:
             kwargs["partner_ids"] = self._get_allowed_message_partner_ids(partner_ids)
-        super()._message_update_content(message, **kwargs)
+        MailThread._message_update_content(self, message, **kwargs)
+        self._bus_send_attachment_ownership(message)
+
+    # ------------------------------------------------------------
+    # MAIL.THREAD DELEGATION
+    # ------------------------------------------------------------
+    # discuss.channel does not inherit mail.thread: it delegates the necessary
+    # methods only, grouped by the flow that reaches them. Each group gives the
+    # stack from its entry point down to the stubs, so a group goes away with
+    # its entry point.
+
+    # message_post: DiscussChannel.message_post -> MailThread.message_post,
+    # which calls each of these; _message_create also calls the two
+    # _get_message_create_*_field_names and _raise_for_invalid_parameters.
+    def _fallback_lang(self, *args, **kwargs):
+        # first call of message_post and of _notify_thread
+        return MailTrackMixin._fallback_lang(self, *args, **kwargs)
+
+    def _get_message_create_ignore_field_names(self, *args, **kwargs):
+        return MailThread._get_message_create_ignore_field_names(self, *args, **kwargs)
+
+    def _get_message_create_valid_field_names(self, *args, **kwargs):
+        return MailThread._get_message_create_valid_field_names(self, *args, **kwargs)
+
+    def _message_compute_author(self, *args, **kwargs):
+        return MailThread._message_compute_author(self, *args, **kwargs)
+
+    def _message_compute_parent_id(self, *args, **kwargs):
+        return MailThread._message_compute_parent_id(self, *args, **kwargs)
+
+    def _message_create(self, *args, **kwargs):
+        return MailThread._message_create(self, *args, **kwargs)
+
+    def _process_attachments_for_post(self, *args, **kwargs):
+        return MailThread._process_attachments_for_post(self, *args, **kwargs)
+
+    def _raise_for_invalid_parameters(self, *args, **kwargs):
+        # message_post, _message_create, _notify_thread, _message_log_batch and message_post_with_source
+        return MailThread._raise_for_invalid_parameters(self, *args, **kwargs)
+
+    # _message_log: ai_session.post_agent_step (enterprise ai) logs the agent
+    # step on the channel with _message_log when the user is not internal;
+    # _message_log -> _message_log_batch -> _get_log_valid_parameters.
+    def _get_log_valid_parameters(self, *args, **kwargs):
+        return MailThread._get_log_valid_parameters(self, *args, **kwargs)
+
+    def _message_log(self, *args, **kwargs):
+        return MailThread._message_log(self, *args, **kwargs)
+
+    def _message_log_batch(self, *args, **kwargs):
+        return MailThread._message_log_batch(self, *args, **kwargs)
+
+    # pin: DiscussChannel.set_message_pin -> message_post_with_source
+    # -> _get_source_from_ref, _get_message_parameters_updated_for_rendering
+    def _get_message_parameters_updated_for_rendering(self, *args, **kwargs):
+        return MailThread._get_message_parameters_updated_for_rendering(self, *args, **kwargs)
+
+    def _get_source_from_ref(self, *args, **kwargs):
+        return MailThread._get_source_from_ref(self, *args, **kwargs)
+
+    def message_post_with_source(self, *args, **kwargs):
+        return MailThread.message_post_with_source(self, *args, **kwargs)
+
+    # partner_emails: ThreadController.mail_message_post with partner_emails
+    # and /mail/partner/from_email call _partner_find_from_emails_single on the
+    # thread; -> _partner_find_from_emails -> _get_customer_information.
+    def _get_customer_information(self, *args, **kwargs):
+        return MailThread._get_customer_information(self, *args, **kwargs)
+
+    def _partner_find_from_emails(self, *args, **kwargs):
+        return MailThread._partner_find_from_emails(self, *args, **kwargs)
+
+    def _partner_find_from_emails_single(self, *args, **kwargs):
+        return MailThread._partner_find_from_emails_single(self, *args, **kwargs)
+
+    # _notify_thread: DiscussChannel._notify_thread -> MailThread._notify_thread
+    # -> _is_notification_scheduled, then the inbox, out of office and web push
+    # groups below, on the recipients of _notify_get_recipients above.
+    def _is_notification_scheduled(self, *args, **kwargs):
+        return MailThread._is_notification_scheduled(self, *args, **kwargs)
+
+    # inbox: _notify_thread -> _notify_thread_by_inbox, for a mentioned
+    # internal partner (notif "inbox" in _notify_get_recipients).
+    def _notify_thread_by_inbox(self, *args, **kwargs):
+        return MailThread._notify_thread_by_inbox(self, *args, **kwargs)
+
+    # out of office: _notify_thread -> _notify_thread_with_out_of_office for a
+    # comment, -> _message_compute_real_author and
+    # _notify_thread_with_out_of_office_get_additional_users. message_post
+    # also calls _message_compute_real_author, under an author subscription
+    # that the channel disables with mail_post_autofollow_author_skip.
+    def _message_compute_real_author(self, *args, **kwargs):
+        return MailThread._message_compute_real_author(self, *args, **kwargs)
+
+    def _notify_thread_with_out_of_office(self, *args, **kwargs):
+        return MailThread._notify_thread_with_out_of_office(self, *args, **kwargs)
+
+    def _notify_thread_with_out_of_office_get_additional_users(self, *args, **kwargs):
+        return MailThread._notify_thread_with_out_of_office_get_additional_users(self, *args, **kwargs)
+
+    # web push: DiscussChannel._notify_thread_by_web_push
+    # -> MailThread._notify_thread_by_web_push
+    #   -> _notify_get_recipients_for_extra_notifications
+    #   -> DiscussChannel._notify_by_web_push_prepare_payload
+    #     -> MailThread._notify_by_web_push_prepare_payload -> _notify_by_push_get_body
+    # mail_mobile's OCN payload calls _notify_by_push_get_body too.
+    def _notify_by_push_get_body(self, *args, **kwargs):
+        return MailThread._notify_by_push_get_body(self, *args, **kwargs)
+
+    def _notify_get_recipients_for_extra_notifications(self, *args, **kwargs):
+        return MailThread._notify_get_recipients_for_extra_notifications(self, *args, **kwargs)
+
+    # access: ThreadController._get_thread_with_access and
+    # mail.message._get_with_access call _get_thread_with_access on the thread
+    # model, which filters its kwargs with _get_allowed_access_params.
+    def _get_allowed_access_params(self, *args, **kwargs):
+        return MailThread._get_allowed_access_params(self, *args, **kwargs)
+
+    def _get_thread_with_access(self, *args, **kwargs):
+        return MailThread._get_thread_with_access(self, *args, **kwargs)
+
+    # Store: _store_thread_fields is looked up by name and silently skipped when
+    # missing, so a channel without it loses the whole payload of
+    # /mail/thread/data: pinned_messages (fetchPinnedMessages) and the
+    # hasReadAccess, hasWriteAccess and canPostOnReadonly attrs of that call.
+    def _store_thread_fields(self, *args, **kwargs):
+        return MailThread._store_thread_fields(self, *args, **kwargs)
 
     def _check_can_update_message_content(self, message):
         # Don't call super in this override as we want to ignore the mail.thread behavior completely
@@ -1502,7 +1755,7 @@ class DiscussChannel(models.Model):
 
     def _create_attachments_for_post(self, values_list, extra_list):
         # Create voice metadata from meta information
-        attachments = super()._create_attachments_for_post(values_list, extra_list)
+        attachments = MailThread._create_attachments_for_post(self, values_list, extra_list)
         voice = attachments.env['ir.attachment']  # keep env, notably for potential sudo
         for attachment, (_cid, _name, _token, info) in zip(attachments, extra_list):
             if info.get('voice'):
@@ -1531,7 +1784,7 @@ class DiscussChannel(models.Model):
             }
         return {
             "type": "ir.actions.act_url",
-            "url": f"/odoo/action-mail.action_discuss?active_id={self.id}",
+            "url": f"/odoo/discuss?active_id={self.id}",
             "target": "self",
         }
 
@@ -1562,22 +1815,17 @@ class DiscussChannel(models.Model):
     def set_message_pin(self, message_id, pinned):
         if self.is_readonly and not self.can_self_edit_readonly_channel:
             raise UserError(self.env._("You cannot pin messages in a read-only channel."))
-        result = super().set_message_pin(message_id, pinned)
+        result = MailThread.set_message_pin(self, message_id, pinned)
         if pinned and result:
-            notification_text = '''
-                <div data-oe-type="pin" class="o_mail_notification">
-                    %(user_pinned_a_message_to_this_channel)s
-                    <a href="#" data-oe-type="pin-menu">%(see_all_pins)s</a>
-                </div>
-            '''
-            notification = Markup(notification_text) % {
-                'user_pinned_a_message_to_this_channel': Markup('<a href="#" data-oe-type="highlight" data-oe-id="%s">%s</a>') % (
-                    message_id,
-                    _('%(user_name)s pinned a message to this channel.', user_name=self.self_member_id._get_html_link_title()),
-                ),
-                'see_all_pins': _('See all pinned messages.'),
-            }
-            self.message_post(body=notification, message_type="notification", subtype_xmlid="mail.mt_comment")
+            self.message_post_with_source(
+                "mail.message_pin_notification",
+                render_values={
+                    "pinned_message_id": message_id,
+                    "user_name": self.self_member_id._get_html_link_title(),
+                },
+                message_type="notification",
+                subtype_xmlid="mail.mt_comment",
+            )
         return result
 
     def _find_or_create_member_for_self(self):
@@ -1670,8 +1918,8 @@ class DiscussChannel(models.Model):
             all_members,
             "_store_member_fields",
         )._build_result()
-        res.attr("avatar_cache_key")
-        res.attr("avatar_128_access_token", lambda c: c._get_avatar_128_access_token())
+        res.attr("avatar_cache_key", version=False)
+        res.attr("avatar_128_access_token", lambda c: c._get_avatar_128_access_token(), version=False)
         # sudo: discuss.category - guests can read categories of accessible channels
         res.one("discuss_category_id", "_store_category_fields", sudo=True)
         res.attr("channel_type")
@@ -1689,7 +1937,11 @@ class DiscussChannel(models.Model):
         res.one("from_message_id", "_store_message_fields", predicate=is_channel_or_group)
         # sudo: we are reading only the ids (comodel is inaccessible)
         res.many("group_ids", [], predicate=is_channel, sudo=True)
-        res.one("group_public_id", ["full_name"], predicate=is_channel)
+        res.one(
+            "group_public_id",
+            lambda res: res.attr("full_name", version=False),
+            predicate=is_channel,
+        )
         videocalls = self.filtered(is_videocall)
         today_meetings = self.browse()
         if videocalls:
@@ -1697,21 +1949,27 @@ class DiscussChannel(models.Model):
             today_meetings = videocalls.sudo().search(
                 Domain("id", "in", videocalls.ids) & self._get_meeting_today_domain()
             )
-        res.attr("has_meeting_today", lambda channel: channel in today_meetings, predicate=is_videocall)
-        res.many("invited_member_ids", "_store_avatar_card_fields", mode="ADD")
+        res.attr(
+            "has_meeting_today",
+            lambda channel: channel in today_meetings,
+            predicate=is_videocall,
+            version=False,
+        )
+        res.many("invited_member_ids", "_store_avatar_card_fields", mode="ADD", version=False)
         res.attr("is_readonly", predicate=is_channel)
         res.attr("last_interest_dt")
-        res.attr("meeting_start_dt", predicate=is_meeting)
-        res.attr("meeting_stop_dt", predicate=is_meeting)
-        res.attr("member_count")
+        res.attr("meeting_start_dt", predicate=is_meeting, version=False)
+        res.attr("meeting_stop_dt", predicate=is_meeting, version=False)
+        res.attr("member_count", version=False)
         res.attr("member_indices", predicate=lambda c: c.channel_type == "chat")
-        res.attr("message_count", predicate=lambda c: c.parent_channel_id)
+        res.attr("message_count", predicate=lambda c: c.parent_channel_id, version=False)
         res.attr("name")
         res.many(
             "channel_name_member_ids",
             "_store_member_fields",
             sort="id",
             predicate=lambda c: c.channel_type in c._member_based_naming_channel_types(),
+            version=False,
         )
         res.one("parent_channel_id", "_store_channel_fields", predicate=is_channel_or_group)
         # sudo: discuss.channel: reading sessions of accessible channel is acceptable
@@ -1720,23 +1978,26 @@ class DiscussChannel(models.Model):
         if res.is_for_current_user():
             # sudo: bus.bus: reading non-sensitive last id
             bus_last_id = self.env["bus.bus"].sudo()._bus_last_id()
-            res.attr("fetchChannelInfoState", "fetched")
-            res.attr("is_editable")
-            res.attr("message_needaction_counter")
-            res.attr("message_needaction_counter_bus_id", bus_last_id)
+            res.attr("fetchChannelInfoState", "fetched", version=False)
+            res.attr("is_editable", version=False)
+            # Counters are ordered by their bus id instead.
+            res.attr("message_needaction_counter", version=False)
+            res.attr("message_needaction_counter_bus_id", bus_last_id, version=False)
             res.one(
                 "self_member_id",
                 lambda res: (
                     res.from_method("_store_member_fields"),
                     res.extend(["custom_notifications"]),
-                    res.extend(["last_interest_dt", "message_unread_counter"]),
-                    res.attr("message_unread_counter_bus_id", bus_last_id),
+                    res.extend(["last_interest_dt"]),
+                    res.attr("message_unread_counter", version=False),
+                    res.attr("message_unread_counter_bus_id", bus_last_id, version=False),
                     res.extend(["mute_until_dt", "new_message_separator"]),
                     # sudo: discuss.channel.rtc.session - each member can see who is inviting them
                     res.one("rtc_inviting_session_id", "_store_rtc_session_fields", sudo=True),
                     res.attr("unpin_dt"),
                 ),
                 only_data=True,
+                version=False,
             )
 
     # User methods
@@ -1776,7 +2037,7 @@ class DiscussChannel(models.Model):
             raise UserError(_("A chat should not be created with more than 2 persons. Create a group instead."))
         other_partner = partners - self.env.user.partner_id
         # sudo: discuss.channel - a chat of the current user is not readable while its members are gone
-        channel = self.env["discuss.channel"].sudo().search_fetch(
+        channel = self.env["discuss.channel"].with_context(active_test=False).sudo().search_fetch(
             Domain("member_indices", "=", self._member_indices(partners, self.env["mail.guest"]))
             & Domain("channel_type", "=", "chat"),
         )
@@ -1803,24 +2064,26 @@ class DiscussChannel(models.Model):
         if other_partner and other_partner not in channel.channel_member_ids.partner_id:
             create_members.append(other_data)
         if channel:
+            if not channel.active:
+                channel.action_unarchive()
             if create_members:
                 channel.channel_member_ids = [Command.create(data) for data in create_members]
             channel = channel.with_env(self.env)
             channel._broadcast(self.env.user)
             return channel
         try:
-            with self.env.cr.savepoint():
-                channel = self.create(
-                    {
-                        "channel_member_ids": [Command.create(data) for data in create_members],
-                        "channel_type": "chat",
-                        "last_interest_dt": last_interest_dt,
-                        "name": ", ".join(partners.mapped("name")),
-                    },
-                )
-        except psycopg2.errors.UniqueViolation:
-            # the chat was created concurrently, join it rather than failing on its unique index
-            return self._get_or_create_chat(partners_to)
+            channel = self.create(
+                {
+                    "channel_member_ids": [Command.create(data) for data in create_members],
+                    "channel_type": "chat",
+                    "last_interest_dt": last_interest_dt,
+                    "name": ", ".join(partners.mapped("name")),
+                },
+            )
+        except psycopg2.errors.UniqueViolation as e:
+            # the chat was created concurrently, let the request be retried to join
+            # the chat instead.
+            raise ConcurrencyError("chat created concurrently") from e
         channel._broadcast(partners.with_context(active_test=True).user_ids)
         return channel
 
@@ -1833,6 +2096,11 @@ class DiscussChannel(models.Model):
         """ Return the channel types which allow sending seen infos notification
         on the channel """
         return ["chat", "group"]
+
+    def _types_notified_on_rename(self):
+        """ Return the channel types that post a channel rename notification message
+        when renamed """
+        return ["channel", "group"]
 
     def _types_allowing_unfollow(self):
         """ Return the channel types which allow leaving the channel, channel will be unpinned
@@ -1849,11 +2117,13 @@ class DiscussChannel(models.Model):
         """ Return the channel types that load members lazily. """
         return ["channel", "group"]
 
+    def _role_allowed_channel_types(self):
+        """ Return the channel types whose members can have a channel role. """
+        return ["channel", "group"]
+
     def channel_rename(self, name):
         self.ensure_one()
         self.write({'name': name})
-        body = Markup('<div data-oe-type="channel_rename" class="o_mail_notification">%s</div>') % name
-        self.message_post(body=body, message_type="notification", subtype_xmlid="mail.mt_comment")
 
     def channel_change_description(self, description):
         self.ensure_one()
@@ -1947,24 +2217,59 @@ class DiscussChannel(models.Model):
             partners=message.author_id,
             post_joined_message=False,
         )
+        if message:
+            Store(bus_channel=self).add(
+                message,
+                lambda res: res.one(
+                    "linkedSubChannel",
+                    ["last_interest_dt", "name", "parent_channel_id"],
+                    value=sub_channel,
+                    version=sub_channel.create_date,
+                ),
+            )
         notification = Markup('<div class="o_mail_notification" data-oe-type="thread_creation" data-oe-id="%s"></div>') % sub_channel.id
         self.message_post(
             body=notification, message_type="notification", subtype_xmlid="mail.mt_comment"
         )
         return sub_channel
 
+    def _get_message_domain(self):
+        return Domain("model", "=", self._name) & Domain("res_id", "in", self.ids)
+
+    def _get_correlated_message_domain(self, channel_id: SQL):
+        # mail.message._search reads the plain `model` leaf to pick its access path
+        return Domain("model", "=", self._name) & Domain.custom(
+            to_sql=lambda table: SQL("%s = %s", table.res_id, channel_id),
+        )
+
+    def _get_message_sql(self, alias: SQL, channel_id: SQL):
+        return SQL(
+            "%(alias)s.model = %(model)s AND %(alias)s.res_id = %(channel_id)s",
+            alias=alias,
+            channel_id=channel_id,
+            model=self._name,
+        )
+
     def _get_last_messages(self):
         """ Return the last message for each of the given channels."""
-        messages = self.env["mail.message"]
+        # sudo: mail.message - public has no access, restrict to shared messages
+        Message = self.env["mail.message"].sudo() if self.env.user._is_public() else self.env["mail.message"]
         if not self.ids:
-            return messages
+            return Message
         # Build the subquery, we know the model and must inject the same
         # security rules as in the `_search` method. The search is optimized to
         # return a query without executing anything if the model is fixed.
-        domain = Domain('model', '=', self._name) & Domain.custom(
-            to_sql=lambda table: SQL("%s = discuss_channel.id", table.res_id),
+        # ``res_id in`` is copied into the message access rule subquery, which
+        # would otherwise list every readable channel.
+        domain = Domain("res_id", "in", self.ids) & self._get_correlated_message_domain(
+            SQL("discuss_channel.id")
         )
-        messages_query = messages._search(domain, order='id desc', limit=1)
+        if not self.env.user._is_internal():
+            # share users see only shared messages, even when sudo-ed (sudo means channels access is
+            # checked, not messages access); private notifications are visible to their recipients
+            # only, which cannot be checked in sudo
+            domain &= Message._get_search_domain_share() & Domain("message_type", "!=", "user_notification")
+        messages_query = Message._search(domain, order="id desc", limit=1)
         sql = SQL(
             """
                    SELECT last_message_id
@@ -1977,7 +2282,7 @@ class DiscussChannel(models.Model):
             messages_query.subselect(),
             tuple(self.ids),
         )
-        return messages.browse(mid for mid, in self.env.execute_query(sql) if mid)
+        return Message.browse(mid for mid, in self.env.execute_query(sql) if mid)
 
     def _get_last_needaction_messages(self):
         """Return the last needaction message for each of the given channels."""
@@ -1985,11 +2290,9 @@ class DiscussChannel(models.Model):
         if not self.ids:
             return messages
         domain = (
-            Domain("model", "=", self._name)
+            Domain("res_id", "in", self.ids)
+            & self._get_correlated_message_domain(SQL("discuss_channel.id"))
             & Domain("needaction", "=", True)
-            & Domain.custom(
-                to_sql=lambda table: SQL("%s = discuss_channel.id", table.res_id),
-            )
         )
         messages_query = messages._search(domain, order="id desc", limit=1)
         sql = SQL(
@@ -2007,7 +2310,7 @@ class DiscussChannel(models.Model):
         return messages.browse(mid for mid, in self.env.execute_query(sql) if mid)
 
     def _clean_empty_message(self, message):
-        super()._clean_empty_message(message)
+        MailThread._clean_empty_message(self, message)
         message.parent_id = False
 
     def _store_message_update_extra_fields(self, res: Store.FieldList):
@@ -2015,7 +2318,7 @@ class DiscussChannel(models.Model):
 
     def _store_open_chat_window_fields(self, res: Store.FieldList):
         self._store_channel_fields(res)
-        res.attr("open_chat_window", True)
+        res.attr("open_chat_window", True, version=False)
 
     # ------------------------------------------------------------
     # COMMANDS

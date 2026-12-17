@@ -11,7 +11,7 @@ from odoo.tests.common import tagged, TransactionCase
 _logger = logging.getLogger(__name__)
 
 
-@tagged('post_install', '-at_install', 'hr_attendance_perf')
+@tagged('post_install', '-at_install', 'hr_attendance_perf', 'time_rule_pipeline')
 class TestHrTimeRulePerformance(TransactionCase):
     """
     Performance test for the time-rule pipeline.
@@ -28,7 +28,7 @@ class TestHrTimeRulePerformance(TransactionCase):
     def setUpClass(cls):
         super().setUpClass()
 
-        cls.company = cls.env['res.company'].create({'name': 'Flower Corporation', 'tz': 'Europe/Brussels'})
+        cls.company = cls.add_class_company('base.test_company', {'name': 'Flower Corporation', 'tz': 'Europe/Brussels', 'country_id': cls.env.ref('base.us').id})
         cls.env.user.company_id = cls.company
 
         cls.calendar_38h = cls.env['resource.calendar'].create({
@@ -53,7 +53,7 @@ class TestHrTimeRulePerformance(TransactionCase):
         # silence all pre-existing time rules
         cls.env['hr.time.rule'].search([]).write({'active': False})
 
-        cls.overtime_type = cls.env.ref('hr_work_entry.generic_work_entry_type_overtime')
+        cls.overtime_type = cls.env.ref('hr_work_entry.be_work_entry_type_overtime')
         cls.att_type = cls.company._get_default_attendance_work_entry_type()
 
         cls.time_rule = cls.env['hr.time.rule'].create({
@@ -73,7 +73,7 @@ class TestHrTimeRulePerformance(TransactionCase):
             'contract_date_start': date.today() - relativedelta(months=2),
             'contract_date_end': False,
             'resource_calendar_id': cls.calendar_38h.id,
-            'attendance_based': True,
+            'work_entry_source': 'attendance',
             'company_id': cls.company.id,
         } for i in range(100)])
         for employee in employees:
@@ -98,7 +98,7 @@ class TestHrTimeRulePerformance(TransactionCase):
 
         t0 = time.time()
         with self.assertQueryCount(467):
-            self.env['hr.leave']._process_time_rules_for(affected)
+            self.env['hr.attendance']._process_time_rules_for(affected)
         t1 = time.time()
 
         _logger.info(

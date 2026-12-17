@@ -127,7 +127,7 @@
         <xpath expr="//div[hasclass('o_portal_sidebar')]" position="inside">
             <div
                 class="row o_portal_sale_sidebar"
-                t-att-data-order-amount-total="sale_order.amount_total"
+                t-att-data-order-amount-total="sale_order.amount_to_pay"
                 t-att-data-is-partially-paid="'true' if sale_order._is_partially_paid() else 'false'"
             >
                 <t t-set="sidebar_invoices"
@@ -156,7 +156,7 @@
                 <t t-set="subtitle">Tax Included</t>
                 <t t-set="entries">
                     <div
-                        t-if="sale_order.state in ('draft', 'sent') and sale_order.prepayment_percent != 1.0"
+                        t-if="sale_order.state in ('draft', 'sent') and sale_order.prepayment_percent != 1.0 and not payment_amount"
                         class="alert alert-warning mt-3"
                         role="alert"
                     >
@@ -202,7 +202,7 @@
                                 t-elif="sale_order._has_to_be_paid()
                                             or (
                                                 payment_amount
-                                                and sale_order.amount_paid &lt; sale_order.amount_total
+                                                and sale_order.amount_paid &lt; sale_order.amount_to_pay
                                                 and sale_order.state != 'cancel'
                                             )"
                                 id="o_sale_portal_paynow"
@@ -415,7 +415,7 @@
 
                 <!-- Mobile sticky action bar -->
                 <t t-set="mobile_has_to_be_signed" t-value="sale_order._has_to_be_signed() and not payment_amount"/>
-                <t t-set="mobile_has_to_be_paid" t-value="sale_order._has_to_be_paid() or (payment_amount and sale_order.amount_paid &lt; sale_order.amount_total and sale_order.state != 'cancel')"/>
+                <t t-set="mobile_has_to_be_paid" t-value="sale_order._has_to_be_paid() or (payment_amount and sale_order.amount_paid &lt; sale_order.amount_to_pay and sale_order.state != 'cancel')"/>
                 <t t-set="mobile_can_reorder" t-value="'website_id' in env['sale.order']._fields and sale_order.with_user(env.user).sudo()._is_reorder_allowed()"/>
                 <!-- Set by the modules contributing an action to the bar, e.g. `sale_stock` for the returns. -->
                 <t t-set="mobile_additional_action" t-value="False"/>
@@ -430,7 +430,7 @@
                                     <t t-out="sale_order._get_prepayment_required_amount()" t-options="{'widget': 'monetary', 'display_currency': sale_order.currency_id}"/>
                                     <small class="fw-normal text-muted ms-1">(<t t-out="sale_order.prepayment_percent * 100" t-options="{'widget': 'float'}"/>%)</small>
                                 </t>
-                                <span t-else="" t-field="sale_order.amount_total"/>
+                                <span t-else="" t-field="sale_order.amount_to_pay"/>
                             </span>
                             <t t-if="not sale_order.is_expired
                                     and sale_order.state in ['draft', 'sent']
@@ -532,6 +532,7 @@
                 <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"/>
             </header>
             <main class="modal-body" id="sign-dialog">
+                <!-- TODO: remove prepayment_amount var in master and use the portal route variable in the rendering values -->
                 <t
                     t-set="prepayment_amount"
                     t-value="sale_order._get_prepayment_required_amount()"
@@ -541,7 +542,7 @@
                     t-if="sale_order._has_to_be_paid() and prepayment_available"
                     t-call="sale.sale_order_portal_pay_modal_amount_selector"
                 />
-                <div t-if="sale_order._has_to_be_paid() and full_prepayment" class="mb-3">
+                <div t-if="sale_order._has_to_be_paid() and (full_prepayment or from_payment_link)" class="mb-3">
                     <!-- The widget associated with this modal will hide and show spans depending of the selected option. -->
                     <span t-if="prepayment_available">
                         <span id="o_sale_portal_use_amount_prepayment">
@@ -617,7 +618,7 @@
             <button name="o_sale_portal_amount_prepayment_button" class="btn btn-light active">
                 Down payment <br/>
                 <span
-                    t-if="not payment_amount or payment_amount == sale_order.amount_total"
+                    t-if="not payment_amount or payment_amount == sale_order.amount_to_pay"
                     t-out="prepayment_amount"
                     t-options="{
                         'widget': 'monetary',
@@ -638,7 +639,7 @@
             <button name="o_sale_portal_amount_total_button" class="btn btn-light">
                 Full amount <br/>
                 <span
-                    t-out="sale_order.amount_total"
+                    t-out="sale_order.amount_to_pay"
                     t-options="{
                         'widget': 'monetary',
                         'display_currency': sale_order.currency_id,
@@ -716,6 +717,7 @@
             <section id="details" class="p-0 p-lg-3 pt-lg-0 rounded-bottom border-start border-end border-bottom" style="page-break-inside: auto;">
                 <t t-set="lines_to_report" t-value="sale_order._get_order_lines_to_report()"/>
                 <t t-set="display_discount" t-value="any(line.discount > 0 for line in lines_to_report)"/>
+                <t t-set="display_uom" t-value="sale_order.env['res.groups']._is_feature_enabled('uom.group_uom')"/>
                 <t t-set="hide_taxes_details" t-value="False"/>
                 <t t-set="display_taxes" t-value="not hide_taxes_details and any(line._has_taxes() for line in lines_to_report)"/>
                 <t t-if="sale_order.company_id.show_sol_numbers" t-set="line_counter" t-value="1"/>
@@ -746,7 +748,7 @@
                                 <!-- Section / Subsection header -->
                                 <div t-if="is_section_m or is_subsection_m"
                                      t-attf-class="d-flex justify-content-between align-items-center py-2 px-3 fw-bold border-bottom {{ 'bg-200' if is_section_m else 'bg-100' }}">
-                                    <span t-field="line.name"/>
+                                    <span t-field="line.label"/>
                                     <span t-if="is_section_m or not line.parent_id.collapse_prices"
                                           class="text-nowrap ms-2"
                                           t-out="line._get_section_totals(price_field_m)"
@@ -755,16 +757,16 @@
 
                                 <!-- Note -->
                                 <div t-elif="is_note_m" class="fst-italic py-2 px-3 border-bottom text-muted small">
-                                    <span t-field="line.name"/>
+                                    <span t-field="line.label"/>
                                 </div>
 
                                 <!-- Combo header -->
                                 <div t-elif="is_combo_m" class="d-flex justify-content-between align-items-start py-3 px-3 border-bottom fw-bold">
                                     <div>
-                                        <span t-field="line.name"/>
+                                        <span t-field="line.label"/>
                                         <div class="fw-normal text-muted small mt-1">
                                             <span t-field="line.product_uom_qty" t-options="{'min_precision': 0}"/>
-                                            <span class="ms-1" t-field="line.product_uom_id"/>
+                                            <span t-if="display_uom" class="ms-1" t-field="line.product_uom_id"/>
                                         </div>
                                     </div>
                                     <span t-if="not collapse_prices_m"
@@ -798,7 +800,7 @@
                                         <div class="d-flex flex-wrap align-items-baseline gap-1 mt-1 small text-muted">
                                             <span name="span_qty_uom">
                                                 <span t-field="line.product_uom_qty" t-options="{'min_precision': 0}"/>
-                                                <span class="ms-1" t-field="line.product_uom_id"/>
+                                                <span t-if="display_uom" class="ms-1" t-field="line.product_uom_id"/>
                                             </span>
                                             <t t-if="line.price_unit">
                                                 <span>×</span>
@@ -829,7 +831,7 @@
                                 <t t-foreach="line._get_grouped_section_summary(display_taxes)" t-as="section_line">
                                     <div class="py-3 px-3 border-bottom">
                                         <div class="d-flex justify-content-between align-items-start gap-2">
-                                            <span t-field="line.name"/>
+                                            <span t-field="line.label"/>
                                             <span t-out="section_line[price_field_m]"
                                                 t-options="{'widget': 'monetary', 'display_currency': sale_order.currency_id}"
                                                 class="text-nowrap"/>
@@ -838,7 +840,7 @@
                                             <span t-field="line.section_qty" t-options="{'min_precision': 0}"/>
                                             <span t-field="line.section_uom_id"/>
                                             <span>×</span>
-                                            <span t-out="section_line['price_subtotal']/line.section_qty"
+                                            <span t-out="section_line['price_subtotal']/(line.section_qty or 1.0)"
                                                 t-options="{'widget': 'monetary', 'display_currency': sale_order.currency_id}"/>
                                         </div>
                                         <div t-if="display_taxes and section_line.get('tax_labels')"
@@ -861,8 +863,8 @@
                         <thead class="d-none d-lg-contents">
                             <tr>
                                 <th t-if="line_counter" id="line_number_header" class="text-start" style="width: 1%; white-space: nowrap;">#</th>
-                                <th class="text-start" id="product_name_header" aria-label="Description"/>
-                                <th class="text-end" id="product_qty_header" aria-label="Quantity"/>
+                                <th class="text-start" id="product_name_header">Description</th>
+                                <th class="text-end" id="product_qty_header">Quantity</th>
                                 <th t-if="display_discount" class="text-end d-none d-sm-table-cell" id="product_discount_header">
                                     <span>Discount</span>
                                 </th>
@@ -973,7 +975,7 @@
                                             >(<span
                                                 t-field="line.section_qty"
                                                 t-options="{'widget': 'float', 'min_precision': 0}"
-                                            /> <span t-field="line.section_uom_id"/>)</span>
+                                            /><span t-if="display_uom" t-field="line.section_uom_id" class="ms-1"/>)</span>
                                         </td>
                                         <td
                                             name="td_section_name_sm"
@@ -988,7 +990,7 @@
                                             >(<span
                                                 t-field="line.section_qty"
                                                 t-options="{'widget': 'float', 'min_precision': 0}"
-                                                /> <span t-field="line.section_uom_id"/>)</span>
+                                                /><span t-if="display_uom" t-field="line.section_uom_id" class="ms-1"/>)</span>
                                         </td>
                                         <td
                                             name="td_section_name"
@@ -1003,7 +1005,7 @@
                                             >(<span
                                                 t-field="line.section_qty"
                                                 t-options="{'widget': 'float', 'min_precision': 0}"
-                                                /> <span t-field="line.section_uom_id"/>)</span>
+                                                /><span t-if="display_uom" t-field="line.section_uom_id" class="ms-1"/>)</span>
                                         </td>
                                         <td
                                             t-if="show_section_total"
@@ -1056,7 +1058,7 @@
                                         >
                                             <div id="quote_qty">
                                                 <span t-field="line.product_uom_qty" t-options="{'min_precision': 0}"/>
-                                                <span t-field="line.product_uom_id"/>
+                                                <span t-if="display_uom" t-field="line.product_uom_id"/>
                                             </div>
                                         </td>
                                         <td
@@ -1111,7 +1113,7 @@
                                         <td name="td_product_quantity" class="text-end">
                                             <div id="quote_qty">
                                                 <span t-field="line.product_uom_qty" t-options="{'min_precision': 0}"/>
-                                                <span t-field="line.product_uom_id"/>
+                                                <span t-if="display_uom" t-field="line.product_uom_id"/>
                                             </div>
                                         </td>
                                         <td t-if="display_discount" name="td_product_discount"
@@ -1150,7 +1152,7 @@
                                             <t t-if="not collapse_prices">
                                                 <t t-foreach="line.tax_ids" t-as="tax">
                                                     <span class="badge text-bg-secondary me-1"
-                                                        t-out="tax.name" />
+                                                        t-out="tax.tax_label" />
                                                 </t>
                                             </t>
                                         </td>
@@ -1187,13 +1189,13 @@
                                         </td>
                                         <td name="td_section_group_quantity" class="text-end text-nowrap">
                                             <span t-field="line.section_qty" t-options="{'min_precision': 0}"/>
-                                            <span t-field="line.section_uom_id"/>
+                                            <span t-if="display_uom" t-field="line.section_uom_id"/>
                                         </td>
                                         <td t-if="display_discount" name="td_section_group_discount" class="d-none d-sm-table-cell"/>
                                         <td name="td_section_group_priceunit" class="d-none d-sm-table-cell text-end text-nowrap">
                                             <span
                                                 t-if="show_section_total"
-                                                t-out="section_line['price_subtotal']/line.section_qty"
+                                                t-out="section_line['price_subtotal']/(line.section_qty or 1.0)"
                                                 t-options="{'widget': 'monetary', 'display_currency': sale_order.currency_id}"
                                             />
                                         </td>
@@ -1271,7 +1273,7 @@
                         <span class="badge text-bg-info">Delivery &amp; Billing</span>
                         <small
                             t-if="sale_order.partner_id == sale_order.partner_invoice_id == sale_order.env.user.partner_id">
-                            <a class="small"
+                            <a aria-label="Edit" class="small"
                                 t-attf-href="/my/account?redirect={{sale_order.get_portal_url()}}">
                                 <i class="oi oi-fw oi-filled" data-icon="edit"/>
                             </a>
@@ -1287,7 +1289,7 @@
                             <span class="badge text-bg-info">Billing</span>
                             <small
                                 t-if="sale_order.partner_id == sale_order.partner_invoice_id == sale_order.env.user.partner_id">
-                                <a class="small"
+                                <a aria-label="Edit" class="small"
                                     t-attf-href="/my/account?redirect={{sale_order.get_portal_url()}}">
                                     <i class="oi oi-fw oi-filled" data-icon="edit"/>
                                 </a>

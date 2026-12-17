@@ -26,7 +26,7 @@ import { createElement, parseXML } from "@web/core/utils/xml";
 import { extractFieldsFromArchInfo, useRecordObserver } from "@web/model/relational_model/utils";
 import { render, useEnv, useLayoutEffect, useSubEnv } from "@web/owl2/utils";
 import { FormArchParser } from "@web/views/form/form_arch_parser";
-import { loadSubViews, useFormViewInDialog } from "@web/views/form/form_controller";
+import { loadSubViews } from "@web/views/form/form_controller";
 import { FormRenderer } from "@web/views/form/form_renderer";
 import { computeViewClassName, isNull } from "@web/views/utils";
 import { ViewButton } from "@web/views/view_button/view_button";
@@ -292,6 +292,7 @@ export class Many2XAutocomplete extends Component {
             autofocus: this.props.autofocus,
             dropdown: this.props.dropdown,
             id: this.props.id,
+            onBlur: this.onBlur.bind(this),
             onCancel: this.onCancel.bind(this),
             onChange: this.onChange.bind(this),
             onInput: this.onInput.bind(this),
@@ -616,7 +617,25 @@ export class Many2XAutocomplete extends Component {
 
     onChange({ inputValue }) {
         if (!inputValue.length) {
-            this.props.update(false);
+            this.clearValue();
+        }
+    }
+
+    onBlur({ inputValue }) {
+        // The browser doesn't trigger "change" when the input is emptied back to the
+        // value it had when the user started typing, even if a record has been selected
+        // in the meantime (e.g. with the keyboard), so also clear the value on blur.
+        if (!inputValue.length && this.props.value) {
+            this.clearValue();
+        }
+    }
+
+    clearValue() {
+        // "change" and "blur" can both occur when leaving the input: only clear once
+        if (!this.clearPromise) {
+            this.clearPromise = Promise.resolve(this.props.update(false)).finally(() => {
+                this.clearPromise = null;
+            });
         }
     }
 }
@@ -775,7 +794,6 @@ export class X2ManyFieldDialog extends Component {
                 () => [this.record.isInEdition]
             );
         }
-        useFormViewInDialog();
     }
 
     get dialogProps() {
@@ -834,7 +852,7 @@ export class X2ManyFieldDialog extends Component {
                 await this.props.save(this.record);
                 if (saveAndNew) {
                     await this.record.switchMode("readonly");
-                    this.record = await this.props.addNew();
+                    this.record = await this.props.addNew(this.record);
                 }
             } else {
                 return false;
@@ -919,6 +937,8 @@ export function useOpenX2ManyRecord({
     updateRecord,
     saveRecord,
     isMany2Many,
+    getAddContext,
+    position,
 }) {
     const viewService = useService("view");
     const ui = useService("ui");
@@ -965,6 +985,7 @@ export function useOpenX2ManyRecord({
         } else {
             params.context = makeContext([list.context, context]);
             params.withoutParent = isMany2Many;
+            params.position = position;
         }
         record = await list.extendRecord(params, record);
 
@@ -980,7 +1001,11 @@ export function useOpenX2ManyRecord({
                 archInfo,
                 record,
                 controls,
-                addNew: () => getList().extendRecord(params),
+                addNew: (prevRecord) =>
+                    getList().extendRecord({
+                        ...params,
+                        context: { ...params.context, ...getAddContext?.(prevRecord) },
+                    }),
                 save: (rec) => {
                     if (isDuplicate && rec.id === record.id) {
                         return updateRecord(rec);

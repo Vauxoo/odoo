@@ -41,17 +41,17 @@ class StockWarehouse(models.Model):
     partner_id = fields.Many2one('res.partner', 'Address', default=lambda self: self.env.company.partner_id, check_company=True)
     view_location_id = fields.Many2one(
         'stock.location', 'View Location',
-        domain="[('usage', '=', 'view'), ('company_id', '=', company_id)]",
+        ui_domain="[('usage', '=', 'view'), ('company_id', '=', company_id)]",
         required=True, check_company=True, index=True)
     lot_stock_id = fields.Many2one(
-        'stock.location', 'Location Stock',
-        domain="[('usage', '=', 'internal'), ('company_id', '=', company_id)]",
+        'stock.location', 'Inventory Location',
+        ui_domain="[('usage', '=', 'internal'), ('company_id', '=', company_id)]",
         required=True, check_company=True)
     code = fields.Char('Short Name', required=True, help="Short name used to identify your warehouse", copy=lambda self: self.env._('COPY'))
     route_ids = fields.Many2many(
         'stock.route', 'stock_route_warehouse', 'warehouse_id', 'route_id',
         'Routes',
-        domain="[('warehouse_selectable', '=', True), '|', ('company_id', '=', False), ('company_id', '=', company_id)]",
+        ui_domain="[('warehouse_selectable', '=', True), '|', ('company_id', '=', False), ('company_id', '=', company_id)]",
         help='Defaults routes through the warehouse', check_company=True, copy=False)
     reception_steps = fields.Selection([
         ('one_step', 'Receive and Store (1 step)'),
@@ -102,13 +102,18 @@ class StockWarehouse(models.Model):
         group_user = self.env.ref('base.group_user')
         group_stock_multi_warehouses = self.env.ref('stock.group_stock_multi_warehouses')
         group_stock_multi_location = self.env.ref('stock.group_stock_multi_locations')
-        if group_stock_multi_warehouses not in group_user.implied_ids and group_stock_multi_location not in group_user.implied_ids:
+        if (
+            group_stock_multi_warehouses not in group_user.implied_ids
+            and group_stock_multi_location not in group_user.implied_ids
+            and self.with_company(self.company_id).search_count([('company_id', '=', self.company_id.id)], limit=1)
+        ):
             return {
                 'warning': {
-                    'title': _('Warning'),
-                    'message': _('Creating a new warehouse will automatically activate the Storage Locations setting')
-                }
+                    'title': self.env._('Warning'),
+                    'message': self.env._('Creating a new warehouse will automatically activate the Storage Locations setting'),
+                },
             }
+        return None
 
     @api.model_create_multi
     def create(self, vals_list):
@@ -300,10 +305,9 @@ class StockWarehouse(models.Model):
             self._check_multiwarehouse_group()
         return res
 
-    def unlink(self):
-        res = super().unlink()
-        self._check_multiwarehouse_group()
-        return res
+    @api.ondelete(at_uninstall=True)
+    def _unlink_check_multiwarehouse_group(self):
+        return self._check_multiwarehouse_group
 
     def _check_multiwarehouse_group(self):
         cnt_by_company = self.env['stock.warehouse'].sudo()._read_group([('active', '=', True)], ['company_id'], aggregates=['__count'])
@@ -336,7 +340,7 @@ class StockWarehouse(models.Model):
         PickingType = self.env['stock.picking.type']
 
         # choose the next available color for the operation types of this warehouse
-        all_used_colors = [res['color'] for res in PickingType.search_read([('warehouse_id', '!=', False), ('color', '!=', False)], ['color'], order='color')]
+        all_used_colors = {r[0] for r in PickingType._read_group([('warehouse_id', '!=', False), ('color', '!=', False)], ['color'])}
         available_colors = [zef for zef in range(0, 12) if zef not in all_used_colors]
         color = available_colors[0] if available_colors else 0
 
@@ -1014,7 +1018,7 @@ class StockWarehouse(models.Model):
                 'sequence': max_sequence + 1,
                 'company_id': self.company_id.id,
                 'auto_show_allocation_report': True,
-                'auto_batch': self.env.user.has_group('stock.group_stock_picking_batch'),
+                'batch_creation_type': 'auto' if self.env.user.has_group('stock.group_stock_picking_batch') else 'manual',
                 'batch_group_by_partner': self.env.user.has_group('stock.group_stock_picking_batch'),
             }, 'out_type_id': {
                 'name': _('Delivery Orders'),
@@ -1023,7 +1027,7 @@ class StockWarehouse(models.Model):
                 'sequence': max_sequence + 7,
                 'print_label': True,
                 'company_id': self.company_id.id,
-                'auto_batch': self.env.user.has_group('stock.group_stock_picking_batch'),
+                'batch_creation_type': 'auto' if self.env.user.has_group('stock.group_stock_picking_batch') else 'manual',
                 'batch_group_by_partner': self.env.user.has_group('stock.group_stock_picking_batch'),
             }, 'pack_type_id': {
                 'name': _('Pack'),

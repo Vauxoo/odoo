@@ -136,11 +136,11 @@ class MrpWorkorder(models.Model):
     allow_workorder_dependencies = fields.Boolean(related='production_id.allow_workorder_dependencies')
     blocked_by_workorder_ids = fields.Many2many('mrp.workorder', relation="mrp_workorder_dependencies_rel",
                                      column1="workorder_id", column2="blocked_by_id", string="Blocked By",
-                                     domain="[('allow_workorder_dependencies', '=', True), ('id', '!=', id), ('production_id', '=', production_id)]",
+                                     ui_domain="[('allow_workorder_dependencies', '=', True), ('id', '!=', id), ('production_id', '=', production_id)]",
                                      copy=False)
     needed_by_workorder_ids = fields.Many2many('mrp.workorder', relation="mrp_workorder_dependencies_rel",
                                      column1="blocked_by_id", column2="workorder_id", string="Blocks",
-                                     domain="[('allow_workorder_dependencies', '=', True), ('id', '!=', id), ('production_id', '=', production_id)]",
+                                     ui_domain="[('allow_workorder_dependencies', '=', True), ('id', '!=', id), ('production_id', '=', production_id)]",
                                      copy=False)
     remaining_time = fields.Float('Remaining Working Time', compute='_compute_remaining_time',
                                   help="The remaining time to finish this work order.")
@@ -280,13 +280,14 @@ class MrpWorkorder(models.Model):
             wo.barcode = f"{wo.production_id.name}/{wo.id}"
 
     @api.depends('production_id', 'product_id')
-    @api.depends_context('display_complete_name')
+    @api.depends_context('display_complete_name', 'display_qty_produced')
     def _compute_display_name(self):
         for wo in self:
             product_name = wo.product_id.name
             if variant := wo.product_id.product_template_attribute_value_ids._get_combination_name():
                 product_name = f"{product_name} ({variant})"
-            product_name_qty_prefix = f"{product_name} - {wo.qty_remaining:g} {wo.uom_id.name}"
+            quantity = wo.qty_produced if self.env.context.get('display_qty_produced') else wo.qty_to_produce
+            product_name_qty_prefix = f"{product_name} - {quantity:g} {wo.uom_id.name}"
             wo.display_name = product_name_qty_prefix
             if self.env.context.get('display_complete_name'):
                 wo.display_name = f"{product_name_qty_prefix} - {wo.production_id.name} - {wo.name}"
@@ -461,7 +462,7 @@ class MrpWorkorder(models.Model):
             return (date_start or self.date_start) + timedelta(seconds=duration_in_seconds)
         return workcenter.resource_calendar_id.plan_hours(
             self.duration_expected / 60.0, date_start or self.date_start,
-            compute_leaves=True, domain=[('count_as', 'in', ['absence', 'working_time'])]
+            compute_leaves=True, resource=workcenter.resource_id,
         )
 
     @api.onchange('date_finished')
@@ -523,18 +524,26 @@ class MrpWorkorder(models.Model):
                     elif date_start and date_finished:
                         computed_duration = workorder._calculate_duration_expected(date_start=date_start, date_finished=date_finished)
                         values['duration_expected'] = computed_duration
-                # Update MO dates if the start date of the first WO or the
-                # finished date of the last WO is update.
-                if workorder == workorder.production_id.workorder_ids[0] and 'date_start' in values:
-                    if values['date_start']:
-                        workorder.production_id.with_context(force_date=True).write({
-                            'date_start': fields.Datetime.to_datetime(values['date_start'])
-                        })
-                if workorder == workorder.production_id.workorder_ids[-1] and 'date_finished' in values:
-                    if values['date_finished']:
-                        workorder.production_id.with_context(force_date=True).write({
-                            'date_finished': fields.Datetime.to_datetime(values['date_finished'])
-                        })
+            # Update the MO's date_start/date_finished as the min/max of its workorders' dates.
+            written_ids = set(self.ids)
+            new_date_start = fields.Datetime.to_datetime(values.get('date_start'))
+            new_date_finished = fields.Datetime.to_datetime(values.get('date_finished'))
+            for production in self.production_id:
+                # Write date_start before date_finished: on an unplanned MO, changing date_start recomputes date_finished.
+                if new_date_start:
+                    date_start = min(filter(None, (
+                        new_date_start if wo.id in written_ids else wo.date_start
+                        for wo in production.workorder_ids
+                    )))
+                    if date_start != production.date_start:
+                        production.with_context(force_date=True).date_start = date_start
+                if new_date_finished:
+                    date_finished = max(filter(None, (
+                        new_date_finished if wo.id in written_ids else wo.date_finished
+                        for wo in production.workorder_ids
+                    )))
+                    if date_finished != production.date_finished:
+                        production.with_context(force_date=True).date_finished = date_finished
 
         res = super().write(values)
         if values.get('qty_produced'):
@@ -624,8 +633,9 @@ class MrpWorkorder(models.Model):
             if consider_blocked_by:
                 wo.blocked_by_workorder_ids.filtered(lambda wo: wo.id not in done_wo and not wo.is_planned)._action_plan(from_date=from_date, alternative=alternative, leaves_to_ignore=leaves_to_ignore)
             done_wo.update(wo.blocked_by_workorder_ids.ids)
-            if wo.blocked_by_workorder_ids and wo.blocked_by_workorder_ids[-1].date_finished:
-                date_start = wo.blocked_by_workorder_ids[-1].date_finished
+            max_date_finished = max([blocker.date_finished for blocker in wo.blocked_by_workorder_ids if blocker.date_finished], default=None)
+            if max_date_finished:
+                date_start = max_date_finished
             # Consider workcenter and alternatives
             if self.env.context.get('workcenter_to_plan_on'):
                 alternative = False
@@ -641,14 +651,14 @@ class MrpWorkorder(models.Model):
                     duration_expected = wo.duration_expected
                 else:
                     duration_expected = wo._get_duration_expected(alternative_workcenter=workcenter)
-                from_date, to_date = workcenter._get_first_available_slot(date_start, duration_expected, leaves_to_ignore=leaves_to_ignore)
+                slot_start, slot_stop = workcenter._get_first_available_slot(date_start, duration_expected, leaves_to_ignore=leaves_to_ignore)
                 # If the workcenter is unavailable, try planning on the next one
-                if not from_date:
+                if not slot_start:
                     continue
                 # Check if this workcenter is better than the previous ones
-                if to_date and to_date < best_date_finished:
-                    best_date_start = from_date
-                    best_date_finished = to_date
+                if slot_stop and slot_stop < best_date_finished:
+                    best_date_start = slot_start
+                    best_date_finished = slot_stop
                     best_workcenter = workcenter
                     best_duration = duration_expected
             # If none of the workcenter are available, raise
@@ -662,15 +672,26 @@ class MrpWorkorder(models.Model):
                 'date_finished': best_date_finished,
                 'workcenter_id': best_workcenter.id,
                 'duration_expected': best_duration,
-                'leave_id': [Command.create({
+                'leave_id': self.env['resource.calendar.leaves'].create({
                     'name': wo.display_name,
                     'calendar_id': best_workcenter.resource_calendar_id.id,
                     'date_from': best_date_start,
                     'date_to': best_date_finished,
                     'resource_id': best_workcenter.resource_id.id,
                     'count_as': 'working_time',
-                })],
+                }).id,
             })
+
+    def _get_actual_duration(self, date=False):
+        """Return the actual worked duration in hours, merging overlapping intervals.
+
+        :param datetime date: Only account for time_ids that ended before this date
+        """
+        self.ensure_one()
+        return sum_intervals(Intervals([
+            [t.date_start, t.date_end, t]
+            for t in self.time_ids if t.date_end and (not date or t.date_end < date)
+        ]))
 
     def _cal_cost(self, date=False):
         """Returns total cost of time spent on workorder.
@@ -682,11 +703,7 @@ class MrpWorkorder(models.Model):
             if workorder._should_estimate_cost():
                 duration = workorder.duration_expected / 60
             else:
-                intervals = Intervals([
-                    [t.date_start, t.date_end, t]
-                    for t in workorder.time_ids if t.date_end and (not date or t.date_end < date)
-                ])
-                duration = sum_intervals(intervals)
+                duration = workorder._get_actual_duration(date)
             total += duration * (workorder.costs_hour or workorder.workcenter_id.costs_hour)
         return total
 
@@ -821,6 +838,15 @@ class MrpWorkorder(models.Model):
             ])
         date = max(min([wo.date_start for wo in workorders if wo.date_start], default=datetime.min), datetime.now())
         workorders._action_plan(from_date=date, alternative=False)
+
+        # since date_start changes, we need to resequence
+        for mo in workorders.production_id:
+            sorted_wos = mo.workorder_ids.sorted(
+                key=lambda w: (w.date_start or datetime.max, w.sequence, w.id)
+            )
+            for ind, wo in enumerate(sorted_wos):
+                wo.sequence = ind + 1
+
         return True
 
     def action_select_mo_to_plan(self):
@@ -855,8 +881,6 @@ class MrpWorkorder(models.Model):
                     'date_start': dec_workorders[idx - 1].date_start,
                     'sequence': max_seq - idx,
                 }
-                if wo.workcenter_id:
-                    vals['date_finished'] = datetime.max
                 wo.with_context(bypass_duration_calculation=True).write(vals)
                 dec_workorders[idx - 1].sequence = max_seq - idx + 1
         self.production_id.workorder_ids.action_replan()
@@ -874,7 +898,7 @@ class MrpWorkorder(models.Model):
         self.ensure_one()
         if not self.workcenter_id:
             return self.duration_expected
-        capacity, setup, cleanup = self.workcenter_id._get_capacity(self.product_id, self.uom_id, self.production_bom_id.product_qty or 1)
+        capacity, setup, cleanup = self.workcenter_id._get_capacity(self.product_id, self.uom_id, self.production_bom_id)
         if not self.operation_id:
             duration_expected_working = (self.duration_expected - setup - cleanup) * self.workcenter_id.time_efficiency / 100.0
             if duration_expected_working < 0:
@@ -886,7 +910,7 @@ class MrpWorkorder(models.Model):
             duration_expected_working = (self.duration_expected - setup - cleanup) * self.workcenter_id.time_efficiency / (100.0 * cycle_number)
             if duration_expected_working < 0:
                 duration_expected_working = 0
-            capacity, setup, cleanup = alternative_workcenter._get_capacity(self.product_id, self.uom_id, self.production_bom_id.product_qty or 1)
+            capacity, setup, cleanup = alternative_workcenter._get_capacity(self.product_id, self.uom_id, self.production_bom_id)
             cycle_number = float_round(self.qty_to_produce / capacity, precision_digits=0, rounding_method='UP')
             return setup + cleanup + cycle_number * duration_expected_working * ratio * 100.0 / alternative_workcenter.time_efficiency
         time_cycle = self.operation_id.time_cycle
@@ -1021,7 +1045,7 @@ class MrpWorkorder(models.Model):
         return (self.duration_expected / 60.0) * (self.costs_hour or self.workcenter_id.costs_hour)
 
     def _compute_current_operation_cost(self):
-        return (self.get_duration() / 60.0) * (self.costs_hour or self.workcenter_id.costs_hour)
+        return self._get_actual_duration() * (self.costs_hour or self.workcenter_id.costs_hour)
 
     def _compute_decoration_dates(self):
         self.decoration_dates = ''

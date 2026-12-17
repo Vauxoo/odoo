@@ -10,6 +10,7 @@ import logging
 import os
 import pathlib
 import re
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -37,12 +38,22 @@ from odoo.tools.misc import exec_pg_environ, find_pg_tool
 from odoo.tools.sql import quoted_identifier
 
 if typing.TYPE_CHECKING:
-    from odoo.sql_db import BaseCursor, Cursor
+    from odoo.sql_db import Cursor
 
 _logger = logging.getLogger(__name__)
 
 DB_NAME_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_.-]+$')
 RANDOM_SERIAL = any(map(os.getenv, ('ODOO_RUNBOT', 'ODOO_TEST')))
+
+# TODELETE: with --dev=bigint-stress, every "id" sequence starts past the
+# largest 32-bit integer, so the whole instance is built with identifiers that
+# do not fit in an int4. Anything still handling ids as 32-bit fails loudly
+# instead of waiting for the database to grow into the problem.
+INT4_MAX = 2**31 - 1
+
+
+def bigint_stress() -> bool:
+    return 'bigint-stress' in config['dev_mode']
 
 
 def is_initialized(cr: Cursor) -> bool:
@@ -73,6 +84,27 @@ def initialize(cr: Cursor) -> None:
         _logger.info("Initializing tables with random ids")
         with odoo.tools.misc.file_open('base/data/base_data_test.sql') as base_sql_file:
             cr.execute(base_sql_file.read())  # pylint: disable=sql-injection
+
+    if bigint_stress():
+        # TODELETE: the tables of base_data.sql already exist when _auto_init()
+        # runs, so they never reach the sequence bump there; do them here. The
+        # rows already inserted keep their small ids on purpose, which is what a
+        # database that grew past the limit actually looks like.
+        _logger.info("Initializing bootstrap tables with ids above the int4 limit")
+        cr.execute("""
+            SELECT setval(s.oid::regclass,
+                          %s::bigint + (abs(hashtext(t.relname)) %% 1000))
+            FROM pg_class s
+            JOIN pg_depend d ON d.objid = s.oid
+                            AND d.classid = 'pg_class'::regclass
+                            AND d.deptype IN ('a', 'i')
+            JOIN pg_class t ON t.oid = d.refobjid
+            JOIN pg_attribute a ON a.attrelid = t.oid
+                               AND a.attnum = d.refobjsubid
+                               AND a.attname = 'id'
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            WHERE s.relkind = 'S' AND n.nspname = current_schema
+        """, (INT4_MAX,))
 
     categories_memo = {}
     for info in odoo.modules.Manifest.all_addon_manifests():
@@ -199,7 +231,7 @@ class FunctionStatus(IntEnum):
     INDEXABLE = 2  # function is present and indexable (immutable)
 
 
-def has_unaccent(cr: BaseCursor) -> FunctionStatus:
+def has_unaccent(cr: Cursor) -> FunctionStatus:
     """ Test whether the database has function 'unaccent' and return its status.
 
     The unaccent is supposed to be provided by the PostgreSQL unaccent contrib
@@ -223,7 +255,36 @@ def has_unaccent(cr: BaseCursor) -> FunctionStatus:
     return FunctionStatus.INDEXABLE if result[0] == 'i' else FunctionStatus.PRESENT
 
 
-def has_trigram(cr: BaseCursor) -> bool:
+#: table whose "id" tells which width the database uses for identifiers; it is
+#: created by base_data.sql, so it exists in every database from its creation.
+ID_COLUMN_WITNESS_TABLE = 'res_partner'
+
+
+def id_column_type(cr: Cursor) -> tuple[str, str]:
+    """ Return the column type to use for record identifiers in this database.
+
+    Databases created before identifiers became 64-bit keep their existing
+    32-bit columns: converting them means rewriting every table and index of a
+    live database. The width in use is read from the database itself rather
+    than stored, so that restoring a dump or converting a database by hand
+    stays consistent with what the schema actually contains.
+    """
+    cr.execute(SQL(
+        """ SELECT a.atttypid = 'int8'::regtype
+            FROM pg_attribute a
+            JOIN pg_class c ON c.oid = a.attrelid
+            WHERE c.relname = %s AND c.relnamespace = current_schema::regnamespace
+            AND a.attname = 'id' AND a.attnum > 0 """,
+        ID_COLUMN_WITNESS_TABLE,
+    ))
+    row = cr.fetchone()
+    if row is None:
+        # the database has no base tables yet: it is being created
+        return odoo.tools.sql.ID_COLUMN_TYPE_BIG
+    return odoo.tools.sql.ID_COLUMN_TYPE_BIG if row[0] else odoo.tools.sql.ID_COLUMN_TYPE_SMALL
+
+
+def has_trigram(cr: Cursor) -> bool:
     """ Test if the database has the a word_similarity function.
 
     The word_similarity is supposed to be provided by the PostgreSQL built-in
@@ -361,9 +422,12 @@ def _create_empty_database(db_name: str) -> None:
     try:
         db = odoo.sql_db.db_connect(db_name)
         with db.cursor() as cr:
-            cr.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
-            if odoo.tools.config['unaccent']:
-                cr.execute("CREATE EXTENSION IF NOT EXISTS unaccent")
+            try_install_extension(cr, 'pg_trgm')
+            if (
+                odoo.tools.config['unaccent']
+                and has_unaccent(cr) != FunctionStatus.INDEXABLE
+                and try_install_extension(cr, 'unaccent')
+            ):
                 # From PostgreSQL's point of view, making 'unaccent' immutable is incorrect
                 # because it depends on external data - see
                 # https://www.postgresql.org/message-id/flat/201012021544.oB2FiTn1041521@wwwmaster.postgresql.org#201012021544.oB2FiTn1041521@wwwmaster.postgresql.org
@@ -382,6 +446,56 @@ def _create_empty_database(db_name: str) -> None:
             cr.execute("GRANT CREATE ON SCHEMA PUBLIC TO PUBLIC")
     except psycopg2.Error as e:
         _logger.warning("Unable to make public schema public-accessible: %s", e)
+
+
+def try_install_extension(cr: Cursor, extension_name: str) -> bool:
+    """ Create ``extension_name`` in the current database if it is missing.
+
+    Trusted extensions (e.g. unaccent, pg_trgm) can be installed by the
+    database owner directly. If creating it fails, log why (and, when a
+    superuser is needed, the commands to run) instead of raising.
+
+    :return: whether the extension is installed
+    """
+    create_extension = SQL(
+        "CREATE EXTENSION IF NOT EXISTS %s WITH SCHEMA public",
+        SQL.identifier(extension_name),
+    )
+    try:
+        with cr.savepoint(flush=False):
+            cr.execute(create_extension, log_exceptions=False)
+        return True
+    except psycopg2.errors.InsufficientPrivilege:
+        pass
+    except psycopg2.Error as e:
+        _logger.warning(
+            "PostgreSQL extension %r is required but could not be created: %s",
+            extension_name, str(e).strip(),
+        )
+        return False
+
+    create_extension_str = cr.mogrify(create_extension).decode()
+    template = config['db_template']
+    cmds = [(cr.dbname, create_extension_str)]
+    if template == 'template0':
+        # template0 refuses connections by default: open it temporarily so that
+        # future databases inherit the extension, then lock it again. Other
+        # templates accept connections and must not be locked afterwards.
+        cmds += [
+            ('postgres', f"ALTER DATABASE {template} ALLOW_CONNECTIONS true"),
+            (template, create_extension_str),
+            ('postgres', f"ALTER DATABASE {template} ALLOW_CONNECTIONS false"),
+        ]
+    else:
+        cmds.append((template, create_extension_str))
+
+    _logger.warning(
+        "PostgreSQL extension %r is required but not installed, and creating it "
+        "needs a superuser. Enable it as a database administrator:\n%s",
+        extension_name,
+        "\n".join(f"sudo -u postgres psql -d {db} -c '{sql}'" for db, sql in cmds),
+    )
+    return False
 
 
 def _initialize_db(
@@ -641,6 +755,7 @@ def restore(
             [
                 find_pg_tool('psql'),
                 '--dbname', db_name,
+                '--command', f'\\restrict {secrets.token_hex()}',
                 '--file', os.path.join(dump_dir, 'dump.sql'),
                 '--quiet',
             ],

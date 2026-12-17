@@ -8,7 +8,8 @@ import { registry } from "@web/core/registry";
 registry.category("web_tour.tours").add("course_reviews", {
     steps: () => [
         {
-            trigger: "a:contains(Basics of Gardening - Test)",
+            trigger:
+                '.card:has(a:contains("Basics of Gardening - Test")) .card-footer a:contains("Start now"), a:contains("Continue")',
             run: "click",
             expectUnloadPage: true,
         },
@@ -87,11 +88,11 @@ registry.category("web_tour.tours").add("course_reviews", {
         },
         { trigger: '#chatterRoot:shadow .o-mail-Message button:contains("Comment")', run: "click" },
         {
-            trigger: "#chatterRoot:shadow .o-mail-Message .o-mail-Composer textarea",
-            run: "edit Thanks for enjoying my 'mid' course, you mid student",
+            trigger: "#chatterRoot:shadow .o-mail-Message .o-mail-Composer-html",
+            run: "editor Thanks for enjoying my 'mid' course, you mid student",
         },
         {
-            trigger: "#chatterRoot:shadow .o-mail-Message .o-mail-Composer textarea",
+            trigger: "#chatterRoot:shadow .o-mail-Message .o-mail-Composer-html",
             run: "press ctrl+Enter",
         },
         {

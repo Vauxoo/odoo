@@ -1,7 +1,7 @@
 # Part of Odoo. See LICENSE file for full copyright and licensing details.
 
 from odoo import api, fields, models
-from odoo.fields import Command, Domain
+from odoo.fields import Command
 
 from odoo.addons.web.controllers.utils import clean_action
 
@@ -20,7 +20,7 @@ class StockPickingType(models.Model):
     dock_ids = fields.Many2many(
         'stock.location',
         'dock_location_stock_picking_type_rel',
-        domain="[('warehouse_id', '=', warehouse_id), ('usage', '=', 'internal')]",
+        ui_domain="[('warehouse_id', '=', warehouse_id), ('usage', '=', 'internal')]",
         compute='_compute_dock_ids', store=True, readonly=False
     )
 
@@ -34,12 +34,7 @@ class StockPickingType(models.Model):
 class StockPicking(models.Model):
     _inherit = "stock.picking"
 
-    zip = fields.Char(related='partner_id.zip', string='Zip', search="_search_zip")
-
-    def _search_zip(self, operator, value):
-        if operator in Domain.NEGATIVE_OPERATORS:
-            return NotImplemented
-        return [('partner_id.zip', operator, value)]
+    zip = fields.Char(related='partner_id.zip', string='Zip')
 
     def write(self, vals):
         res = super().write(vals)

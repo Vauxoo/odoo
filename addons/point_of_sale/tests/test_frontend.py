@@ -112,6 +112,10 @@ class TestPointOfSaleHttpCommon(AccountTestInvoicingHttpCommon):
         cls.pos_user.partner_id.email = 'pos_user@test.com'
         cls.pos_admin.partner_id.email = 'pos_admin@test.com'
 
+        # drop stray payment methods (e.g. leftover delivery-provider ones), unlink not archive:
+        # archived ones are still loaded client-side and could get picked as "the first" method
+        env['pos.payment.method'].search([('company_id', '=', main_company.id)]).unlink()
+
         cls.bank_journal = journal_obj.create({
             'name': 'Bank Test',
             'type': 'bank',
@@ -605,23 +609,24 @@ class TestPointOfSaleHttpCommon(AccountTestInvoicingHttpCommon):
         })
 
         # Set customers
-        # Unlink some data partners that makes the test crash
-        for xmlid in [
-            "l10n_us_hr_payroll.res_partner_taxation_va",
-            "l10n_us_hr_payroll.res_partner_revenue_dc",
-            "l10n_us_hr_payroll.res_partner_pfl_dc",
-            "l10n_us_hr_payroll.res_partner_revenue_or",
-            "l10n_us_hr_payroll.res_partner_dcbs_or",
-            "l10n_us_hr_payroll.res_partner_employment_or",
-            "l10n_us_hr_payroll.res_partner_revenue_nc",
-            "l10n_us_hr_payroll.res_partner_state_tax_commission_id",
-            "l10n_us_hr_payroll.res_partner_department_taxes_vt",
-            "l10n_us_hr_payroll.res_partner_department_revenue_il",
-            "l10n_us_hr_payroll.res_partner_department_revenue_az",
-        ]:
-            partner = cls.env.ref(xmlid, raise_if_not_found=False)
-            if partner:
-                partner.unlink()
+        # Remove payroll data partners that interfere with the customer tours.
+        cls.env['res.partner'].browse(
+            partner.id
+            for xmlid in [
+                "l10n_us_hr_payroll.res_partner_taxation_va",
+                "l10n_us_hr_payroll.res_partner_revenue_dc",
+                "l10n_us_hr_payroll.res_partner_pfl_dc",
+                "l10n_us_hr_payroll.res_partner_revenue_or",
+                "l10n_us_hr_payroll.res_partner_dcbs_or",
+                "l10n_us_hr_payroll.res_partner_employment_or",
+                "l10n_us_hr_payroll.res_partner_revenue_nc",
+                "l10n_us_hr_payroll.res_partner_state_tax_commission_id",
+                "l10n_us_hr_payroll.res_partner_department_taxes_vt",
+                "l10n_us_hr_payroll.res_partner_department_revenue_il",
+                "l10n_us_hr_payroll.res_partner_department_revenue_az",
+            ]
+            if (partner := cls.env.ref(xmlid, raise_if_not_found=False)) is not None
+        ).unlink()
 
         partners = cls.env['res.partner'].create([
             {'name': 'Partner Test 1'},
@@ -685,7 +690,7 @@ class TestUi(TestPointOfSaleHttpCommon):
             message = self.env['mail.message'].search([('model', '=', 'pos.order'), ('res_id', '=', order.id)], limit=1)
             self.assertEqual(len(message.attachment_ids), 2, "Should have 2 attachments when basic receipt is True")
 
-    @skip('Temporary to fast merge new valuation')
+    @skip('Temporary to fast merge new valuation: out-of-scope point-of-sale chrome tour, undeterministic since the inter-step macro delay was removed.')
     def test_02_pos_with_invoiced(self):
         self.pos_user.write({
             'group_ids': [
@@ -705,7 +710,7 @@ class TestUi(TestPointOfSaleHttpCommon):
         # Check if session name contains config name as prefix
         self.assertEqual(self.main_pos_config.name in last_order.session_id.name, True)
 
-    @skip('Temporary to fast merge new valuation')
+    @skip('Temporary to fast merge new valuation: out-of-scope point-of-sale ticket-screen tour that fails for a non-valuation reason.')
     def test_05_ticket_screen(self):
         self.env['res.lang']._lang_get(self.pos_user.lang).write({'date_format': '%m.%d.%Y', 'time_format': '%I.%M.%S %p'})
         self.pos_user.write({
@@ -909,13 +914,39 @@ class TestUi(TestPointOfSaleHttpCommon):
         self.main_pos_config.write({
             'fallback_nomenclature_id': default_nomenclature_id
         })
-        self.env['product.product'].create({
+        product_1 = self.env['product.product'].create({
             'name': 'Product 1',
             'available_in_pos': True,
             'list_price': 10,
             'taxes_id': False,
             'barcode': '08431673020125',
         })
+
+        pack_of_6, pack_of_12 = self.env['uom.uom'].create([
+            {
+                'name': 'Pack of 6',
+                'relative_factor': 6,
+                'relative_uom_id': self.env.ref('uom.product_uom_unit').id,
+                'is_pos_groupable': True,
+            }, {
+                'name': 'Pack of 12',
+                'relative_factor': 12,
+                'relative_uom_id': self.env.ref('uom.product_uom_unit').id,
+                'is_pos_groupable': True,
+            }
+        ])
+        # Stored with and without leading 0
+        self.env['product.uom'].create([
+            {
+                'barcode': '12345678901200',
+                'product_id': product_1.id,
+                'uom_id': pack_of_6.id,
+            }, {
+                'barcode': '9999999999987',
+                'product_id': product_1.id,
+                'uom_id': pack_of_12.id,
+            }
+        ])
 
         self.env['product.product'].create({
             'name': 'Product 2',
@@ -1411,7 +1442,15 @@ class TestUi(TestPointOfSaleHttpCommon):
 
     def test_customer_popup(self):
         """Verify that the customer popup search & inifnite scroll work properly"""
-        self.env["res.partner"].create([{"name": "Z partner to search"}, {"name": "Z partner to scroll"}])
+        # Fillers make the preloaded list scrollable even without demo data
+        self.env["res.partner"].create([{"name": f"A filler partner {i}"} for i in range(15)])
+        partner_scroll = self.env["res.partner"].create({"name": "Z partner to scroll"})
+        self.env["res.partner"].create({"name": "Z partner to search"})
+        # Preload exactly the partners sorted before the "Z" ones, so they are only loaded on search/scroll
+        icp = self.env['ir.config_parameter'].sudo()
+        icp.set_int('point_of_sale.limited_customer_count', self.env['res.partner'].sudo().search_count([]))
+        ordered_ids = [row[0] for row in self.main_pos_config.get_limited_partners_loading()]
+        icp.set_int('point_of_sale.limited_customer_count', ordered_ids.index(partner_scroll.id))
         self.main_pos_config.with_user(self.pos_user).open_ui()
         self.start_tour("/pos/ui/%d" % self.main_pos_config.id, 'CustomerPopupTour', login="pos_user")
 
@@ -1726,6 +1765,9 @@ class TestUi(TestPointOfSaleHttpCommon):
             'auto_validate_electronic_payment': True
         })
         self.start_tour("/pos/ui?config_id=%d" % self.main_pos_config.id, 'test_auto_validate_force_done', login="pos_user")
+        payment = self.main_pos_config.current_session_id.order_ids.payment_ids
+        self.assertEqual(len(payment), 1)
+        self.assertTrue(payment.is_forced, "The force-done payment should be flagged as forced")
 
     def test_pos_ui_round_globally(self):
         self.main_pos_config.company_id.tax_calculation_rounding_method = 'round_globally'
@@ -2069,7 +2111,6 @@ class TestUi(TestPointOfSaleHttpCommon):
             'use_fast_payment': True,
             'fast_payment_method_ids': [(6, 0, self.bank_payment_method.ids)],
             'iface_print_auto': True,
-            'other_devices': True,
             'receipt_printer_ids': [Command.set(pos_printer.ids)],
         })
         self.main_pos_config.with_user(self.pos_user).open_ui()
@@ -2184,6 +2225,34 @@ class TestUi(TestPointOfSaleHttpCommon):
         })
 
         self.start_tour(f"/pos/ui?config_id={self.main_pos_config.id}", 'test_paid_order_with_archived_product_loads', login="pos_user")
+
+    def test_search_more_skips_archived_variant(self):
+        """ Search more must not load an archived variant matched by its internal reference. """
+        size_attribute = self.env['product.attribute'].create({
+            'name': 'Size',
+            'create_variant': 'always',
+            'value_ids': [
+                Command.create({'name': 'S', 'sequence': 1}),
+                Command.create({'name': 'XL', 'sequence': 2}),
+            ],
+        })
+        product_tmpl = self.env['product.template'].create({
+            'name': 'Archived Variant Shirt',
+            'available_in_pos': True,
+            'list_price': 10,
+            'taxes_id': False,
+            'attribute_line_ids': [Command.create({
+                'attribute_id': size_attribute.id,
+                'value_ids': [Command.set(size_attribute.value_ids.ids)],
+            })],
+        })
+        variant_xl = product_tmpl.product_variant_ids.filtered(
+            lambda v: v.product_template_attribute_value_ids.name == 'XL'
+        )
+        variant_xl.write({'default_code': 'SHIRT-XL-ARCHIVED', 'active': False})
+
+        self.main_pos_config.with_user(self.pos_user).open_ui()
+        self.start_pos_tour('test_search_more_skips_archived_variant')
 
     def test_order_invoice_search(self):
         self.main_pos_config.with_user(self.pos_user).open_ui()

@@ -6,8 +6,12 @@ from unittest.mock import patch
 
 import requests
 
+from odoo.sql_db import db_connect
 from odoo.tests.common import HttpCase, JsonRpcException, new_test_user, tagged
-from odoo.tools import mute_logger
+from odoo.tools import SQL, mute_logger
+
+from odoo.addons.mail.controllers.google_translate import GoogleTranslateController
+from odoo.addons.mail.tests.common import mail_new_test_user
 
 SAMPLE = {
     "text": "<p>Al mal tiempo, buena cara.</p>",
@@ -71,11 +75,12 @@ class TestTranslationController(HttpCase):
         if f"/v2/?key={self.api_key}" in url:
             return {"translations": [{"translatedText": SAMPLE[data.get("target")]}]}
 
-    def _mock_translation_request(self, data, user=None):
+    def _mock_translation_request(self, data, user=None, cookies=None):
         with patch.object(requests, "post", self._patched_post):
             user = user or self.env.user
             return self.make_jsonrpc_request(
-                "/mail/message/translate", data, cookies={"frontend_lang": user.lang}
+                "/mail/message/translate", data,
+                cookies=dict({"frontend_lang": user.lang}, **(cookies or {})),
             )
 
     def test_update_message(self):
@@ -117,6 +122,65 @@ class TestTranslationController(HttpCase):
         # No API request should be sent if a translation value or source already exists.
         self.assertEqual(self.request_count, 3)
 
+    def test_message_in_reader_language(self):
+        """A message already in the reader's language is not translated, and its language is
+        detected once, also when several tabs translate new messages automatically."""
+        self.env["res.lang"]._activate_lang("es_ES")
+        user_es = new_test_user(self.env, "user_test_es", groups="base.group_user", lang="es_ES")
+        self.authenticate("user_test_es", "user_test_es")
+        result = self._mock_translation_request({"message_id": self.message.id}, user=user_es)
+        self.assertIsNone(result)
+        self.assertEqual(self.request_count, 1)
+        result = self._mock_translation_request({"message_id": self.message.id}, user=user_es)
+        self.assertIsNone(result)
+        self.assertEqual(self.request_count, 1)
+
+    def test_translation_regional_lang(self):
+        self.env["res.lang"]._activate_lang("zh_CN")
+        self.env["res.lang"]._activate_lang("zh_TW")
+        alice_user = mail_new_test_user(self.env, "alice_user", lang="zh_CN")
+        user_employee = mail_new_test_user(self.env, "user_employee", lang="zh_TW")
+        simplified, traditional = "<p>天气不好，笑脸相迎。</p>", "<p>天氣不好，笑臉相迎。</p>"
+        with patch.dict(SAMPLE, {"zh": simplified, "zh-CN": simplified, "zh-TW": traditional}):
+            for user, body in [(alice_user, simplified), (user_employee, traditional)]:
+                self.authenticate(user.login, user.login)
+                result = self._mock_translation_request({"message_id": self.message.id}, user=user)
+                self.assertEqual(result["body"], body)
+        self.assertEqual(
+            self.env["mail.message.translation"].search([]).mapped("target_lang"),
+            ["zh-CN", "zh-TW"],
+        )
+
+    def test_translation_website_visitor(self):
+        user_admin = self.env.ref("base.user_admin")
+        user_public = self.env.ref("base.public_user")
+        user_public.write({'lang': 'en_US'})
+
+        guest = self.env["mail.guest"].create({"name": "Guest"})
+        test_group = self.env["discuss.channel"].create({"name": "Group", "channel_type": "group"})
+        test_group._add_members(guests=guest, partners=user_admin.partner_id)
+        message = self.env["mail.message"].with_user(user_admin).create(
+            {
+                "body": SAMPLE["text"],
+                "model": "discuss.channel",
+                "res_id": test_group.id,
+                "message_type": "comment",
+                "subtype_id": self.env.ref("mail.mt_comment").id,
+            }
+        )
+
+        result = self._mock_translation_request(
+            {"message_id": message.id},
+            user=user_public,
+            cookies={
+                'frontend_lang': 'fr_FR',
+                guest._cookie_name: guest._format_auth_cookie(),
+            }
+        )
+        self.assertFalse(result.get("error"))
+        self.assertEqual(result["body"], SAMPLE["fr"])
+        self.assertEqual(result["lang_name"], SAMPLE["lang"]["fr"])
+
     def test_invalid_api_key(self):
         self.env["ir.config_parameter"].set_str("mail.google_translate_api_key", "INVALIDKEY")
         test_user = new_test_user(self.env, login="test_user", password="test_user")
@@ -137,13 +201,73 @@ class TestTranslationController(HttpCase):
         self.assertEqual(len(translation), 1)
         self.assertHTMLEqual(translation.body, "<p>Bij slecht weer, goed gezicht.</p>")
 
+    def test_translation_in_progress(self):
+        """A message that another request is translating, such as another tab translating new
+        messages automatically, is not translated again: the request waits for the translation
+        and reads it."""
+        self.env["res.lang"]._activate_lang("nl_NL")
+        user_nl = new_test_user(self.env, "user_test_nl", groups="base.group_user", lang="nl_NL")
+        stored = self.env["mail.message.translation"].create(
+            {
+                "body": "<p>Bij slecht weer, een goed gezicht.</p>",
+                "message_id": self.message.id,
+                "source_lang": SAMPLE["src"],
+                "target_lang": "nl",
+            }
+        )
+        self.authenticate("user_test_nl", "user_test_nl")
+        get_committed_translation = GoogleTranslateController._get_committed_translation
+        lock_available = []
+
+        def get_committed_translation_under_lock(controller, message, target_lang):
+            other_cr.execute(SQL(
+                "SELECT pg_try_advisory_xact_lock(hashtext(%s))",
+                f"mail.message.translation({self.message.id}, nl)",
+            ))
+            lock_available.append(other_cr.fetchone()[0])
+            return get_committed_translation(controller, message, target_lang)
+
+        with (
+            # Searches in the request's transaction miss a translation stored after it started.
+            patch.object(
+                self.registry["mail.message.translation"], "search", lambda records, *args, **kwargs: records.browse(),
+            ),
+            # The new cursor of the request shares the test transaction, which sees the translation
+            # with or without the lock: another transaction checks that the request holds it.
+            patch.object(GoogleTranslateController, "_get_committed_translation", get_committed_translation_under_lock),
+            db_connect(self.env.cr.dbname).cursor() as other_cr,
+            self.assertNoLogs("odoo.sql_db", "ERROR"),
+        ):
+            result = self._mock_translation_request({"message_id": self.message.id}, user=user_nl)
+        self.assertEqual(lock_available, [False])
+        self.assertFalse(result.get("error"))
+        self.assertEqual(result["body"], stored.body)
+        self.assertEqual(self.request_count, 0)
+        self.assertEqual(self.env["mail.message.translation"].search_count([]), 1)
+
     def test_access_right(self):
-        with self.assertRaises(JsonRpcException, msg="odoo.http.session.SessionExpiredException"):
-            self._mock_translation_request({"message_id": self.message.id})
+        """ Public translates messages it can read (public channel comment), not
+        internal notes nor messages of documents it cannot read. """
+        channel = self.env["discuss.channel"]._create_channel(group_id=None, name="Public Channel")
+        comment = channel.message_post(body=SAMPLE["text"], subtype_xmlid="mail.mt_comment")
+        note = channel.message_post(body=SAMPLE["text"], subtype_xmlid="mail.mt_note")
+        result = self._mock_translation_request({"message_id": comment.id})
+        self.assertEqual(result["body"], SAMPLE["en"])
+        for message in note + self.message:
+            with self.assertRaisesRegex(JsonRpcException, "NotFound"), mute_logger("odoo.http"):
+                self._mock_translation_request({"message_id": message.id})
         new_test_user(self.env, "user_test_portal", groups="base.group_portal", lang="fr_FR")
         self.authenticate("user_test_portal", "user_test_portal")
-        with self.assertRaises(JsonRpcException, msg="odoo.exceptions.AccessError"), mute_logger("odoo.http"):
+        with self.assertRaisesRegex(JsonRpcException, "NotFound"), mute_logger("odoo.http"):
             self._mock_translation_request({"message_id": self.message.id})
+        # user notifications are private to their recipients, even on readable documents
+        notification = self.env.ref("base.partner_admin").message_notify(
+            body=SAMPLE["text"], partner_ids=self.env.ref("base.partner_admin").ids,
+        )
+        new_test_user(self.env, "user_test_internal", groups="base.group_user", lang="fr_FR")
+        self.authenticate("user_test_internal", "user_test_internal")
+        with self.assertRaisesRegex(JsonRpcException, "NotFound"), mute_logger("odoo.http"):
+            self._mock_translation_request({"message_id": notification.id})
 
     def test_unknown_language(self):
         self.authenticate("admin", "admin")

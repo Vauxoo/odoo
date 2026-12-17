@@ -1,7 +1,8 @@
 import { proxy } from "@odoo/owl";
 import { registry } from "@web/core/registry";
+import { currencies } from "@web/core/currency";
 import { Cache } from "@web/core/utils/cache";
-import { Plugin } from "@html_editor/plugin";
+import { Plugin, shared } from "@html_editor/plugin";
 import { ConfirmationDialog } from "@web/core/confirmation_dialog/confirmation_dialog";
 import { redirect } from "@web/core/utils/urls";
 import { FormOptionAddFieldButton } from "./form_option_add_field_button";
@@ -30,6 +31,7 @@ import {
     renderField,
     replaceFieldElement,
     setActiveProperties,
+    setFieldCurrency,
     setVisibilityDependency,
     rerenderField,
     getFormCacheKey,
@@ -50,20 +52,8 @@ import { isZWS } from "@html_editor/utils/dom_info";
 import { withSequence } from "@html_editor/utils/resource";
 
 /**
- * @typedef { Object } FormOptionShared
- * @property { FormOptionPlugin['prepareFormModel'] } prepareFormModel
- * @property { FormOptionPlugin['getModelsCache'] } getModelsCache
- * @property { FormOptionPlugin['applyFormModel'] } applyFormModel
- * @property { FormOptionPlugin['addHiddenField'] } addHiddenField
- * @property { FormOptionPlugin['fetchAuthorizedFields'] } fetchAuthorizedFields
- * @property { FormOptionPlugin['fetchFieldRecords'] } fetchFieldRecords
- * @property { FormOptionPlugin['loadFieldOptionData'] } loadFieldOptionData
- * @property { FormOptionPlugin['prepareFields'] } prepareFields
- * @property { FormOptionPlugin['replaceField'] } replaceField
- * @property { FormOptionPlugin['prepareConditionInputs'] } prepareConditionInputs
- * @property { FormOptionPlugin['setLabelsMark'] } setLabelsMark
- * @property { FormOptionPlugin['clearValidationDataset'] } clearValidationDataset
- * @property { FormOptionPlugin['fetchModels'] } fetchModels
+ * @typedef {import("plugins").CSSSelector[]} form_field_anchor_selectors
+ * Elements of a form before which new fields are inserted.
  */
 
 export const INNER_SNIPPETS_EXCLUDED_FROM_FORMS = [
@@ -86,7 +76,7 @@ export class FormOptionPlugin extends Plugin {
         "websiteBridge",
         "history",
     ];
-    static shared = [
+    static shared = shared([
         "prepareFormModel",
         "getModelsCache",
         "getVisibilityConditionCache",
@@ -101,7 +91,7 @@ export class FormOptionPlugin extends Plugin {
         "setLabelsMark",
         "clearValidationDataset",
         "fetchModels",
-    ];
+    ]);
     /** @type {import("plugins").WebsiteResources} */
     resources = {
         builder_header_middle_buttons: [
@@ -192,6 +182,8 @@ export class FormOptionPlugin extends Plugin {
             ToggleCharacterLimitAction,
             SetAllowedFileTypesAction,
             ToggleRestrictFileTypesAction,
+            DisplayCurrencyAction,
+            SetCurrencyAction,
         },
         content_not_editable_selectors: ".s_website_form form",
         content_editable_selectors: [
@@ -201,6 +193,7 @@ export class FormOptionPlugin extends Plugin {
             ".row > div:not(.s_website_form_field, .s_website_form_submit, .s_website_form_field *, .s_website_form_submit *)",
             ".s_website_form_label_content",
         ].map((selector) => `.s_website_form form ${selector}`),
+        form_field_anchor_selectors: [".s_website_form_submit", ".s_website_form_recaptcha"],
         clean_for_save_processors: [
             this.removeSuccessMessagePreviews.bind(this),
             this.removeIncompleteRequirements.bind(this),
@@ -236,7 +229,7 @@ export class FormOptionPlugin extends Plugin {
             this.clearEmptyWrappersAfterDrag(dragState),
         on_cloned_handlers: this.onCloned.bind(this),
         is_unremovable_selectors: ".s_website_form_send, .s_website_form_submit",
-        immutable_link_selectors: [".s_website_form_send"],
+        properties: { predicate: ".s_website_form_send", immutableLink: true },
         normalize_processors: this.normalizeFieldName.bind(this),
     };
     setup() {
@@ -355,17 +348,10 @@ export class FormOptionPlugin extends Plugin {
             formInfo.formFields = await this.fetchModelRequiredFields(activeForm.model);
         }
         if (formInfo.formFields) {
-            const formatInfo = getDefaultFormat(el);
             await Promise.all(
-                formInfo.formFields.map((field) => {
-                    field.formatInfo = formatInfo;
-                    return this.fetchFieldRecords(field, formEl);
-                })
+                formInfo.formFields.map((field) => this.fetchFieldRecords(field, formEl))
             );
-            await this.fetchFormInfoFields(formInfo);
-            return formInfo;
         }
-        await this.fetchFormInfoFields(formInfo);
         return formInfo;
     }
     /**
@@ -421,7 +407,7 @@ export class FormOptionPlugin extends Plugin {
     async applyFormModel(el, activeForm, modelId, formInfo) {
         let oldFormInfo;
         if (modelId) {
-            const oldFormKey = activeForm.website_form_key;
+            const oldFormKey = activeForm?.website_form_key;
             if (oldFormKey) {
                 oldFormInfo = this.getRegistryFormInfo(oldFormKey);
             }
@@ -458,7 +444,7 @@ export class FormOptionPlugin extends Plugin {
                 const _field = { ...field, formatInfo };
                 _field.type = getDefaultFieldType(_field);
                 const locationEl = el.querySelector(
-                    ".s_website_form_submit, .s_website_form_recaptcha"
+                    this.getResource("form_field_anchor_selectors").join(", ")
                 );
                 locationEl.insertAdjacentElement(
                     "beforebegin",
@@ -499,15 +485,6 @@ export class FormOptionPlugin extends Plugin {
             }
         }
         await Promise.all(promises);
-    }
-    /**
-     * Ensures formInfo fields are fetched.
-     */
-    async fetchFormInfoFields(formInfo) {
-        if (formInfo.fields) {
-            const proms = formInfo.fields.map((field) => this.fetchFieldRecords(field));
-            await Promise.all(proms);
-        }
     }
     async fetchAuthorizedFields(formEl) {
         const { cacheKey, model, propertyOrigins } = getFormCacheKey(formEl);
@@ -570,7 +547,7 @@ export class FormOptionPlugin extends Plugin {
         const fieldEl = renderField(field, this.dependencies.websiteBridge.renderToElement);
         if (editingElement === formEl) {
             const locationEl = formEl.querySelector(
-                ".s_website_form_submit, .s_website_form_recaptcha"
+                this.getResource("form_field_anchor_selectors").join(", ")
             );
             if (locationEl) {
                 locationEl.insertAdjacentElement("beforebegin", fieldEl);
@@ -851,6 +828,9 @@ export class FormOptionPlugin extends Plugin {
             }
             valueList = proxy({
                 title: optionText,
+                tooltip: field.records?.length
+                    ? _t("Options are based on existing data and can't be edited here.")
+                    : undefined,
                 addItemTitle: _t("Add New Option"),
                 checkType,
                 defaultItemName: _t("Item"),
@@ -1202,7 +1182,7 @@ export class SelectAction extends BuilderAction {
         const models = this.dependencies.websiteFormOption.getModelsCache(el);
         const targetModelName = getModelName(el);
         const activeForm = models.find((m) => m.model === targetModelName);
-        return parseInt(modelId) === activeForm.id;
+        return parseInt(modelId) === activeForm?.id;
     }
 }
 // Select the value of a field (hidden) that will be used on the model as a preset.
@@ -1210,6 +1190,7 @@ export class SelectAction extends BuilderAction {
 export class AddActionFieldAction extends BuilderAction {
     static id = "addActionField";
     static dependencies = ["websiteFormOption"];
+    loadOnClean = true;
     async load({ editingElement: el }) {
         return this.dependencies.websiteFormOption.fetchAuthorizedFields(el);
     }
@@ -1223,25 +1204,20 @@ export class AddActionFieldAction extends BuilderAction {
             }
         }
         const fieldName = params.fieldName;
-        if (params.isSelect === "true") {
-            value = parseInt(value);
+        if (value && params.isSelect) {
+            value = JSON.parse(value).id;
         }
         this.dependencies.websiteFormOption.addHiddenField(el, value, fieldName);
     }
     // TODO clear ? if field is a boolean ?
     getValue({ editingElement: el, params }) {
-        const value = el.querySelector(
-            `.s_website_form_dnone input[name="${params.fieldName}"]`
-        )?.value;
-        const dataForValue = getParsedDataFor(el.id, el.ownerDocument)?.[params.fieldName];
-        if (dataForValue) {
-            return value || dataForValue;
+        const value =
+            el.querySelector(`.s_website_form_dnone input[name="${params.fieldName}"]`)?.value ||
+            getParsedDataFor(el.id, el.ownerDocument)?.[params.fieldName];
+        if (!value) {
+            return "";
         }
-        if (value) {
-            return value;
-        } else {
-            return params.isSelect ? "0" : "";
-        }
+        return params.isSelect ? JSON.stringify({ id: parseInt(value) }) : value;
     }
     isApplied({ editingElement, params, value }) {
         const currentValue = this.getValue({
@@ -1249,6 +1225,9 @@ export class AddActionFieldAction extends BuilderAction {
             params,
         });
         return currentValue === value;
+    }
+    clean(context) {
+        this.apply(context);
     }
 }
 export class PromptSaveRedirectAction extends BuilderAction {
@@ -1568,18 +1547,24 @@ export class SetDescriptionAction extends BuilderAction {
         // This action is used for two scenarios:
         // 1. The target field is a checkbox: The field description will be set
         // with the position specified in the `value`.
-        // 2. Otherwise, the field description will be simply toggled.
-        const toggleMode = !value || value === "none" || !field.description;
+        // 2. Otherwise, the field description will be visibly toggled
+        // Non-visible descriptions will be removed on save
         field.formatInfo.textPosition = value;
-        if (toggleMode) {
-            // If enabled, the field description will be changed to the
-            // default one in qweb.
-            field.description = !field.description;
+        if (!field.description) {
+            if (value !== "none") {
+                // Will be changed to default description in qweb
+                field.description = true;
+            }
+        } else if (!value) {
+            // The description field is not a checkbox
+            field.description.classList.toggle("d-none");
+        } else {
+            field.description.classList.toggle("d-none", value === "none");
         }
         this.dependencies.websiteFormOption.replaceField(fieldEl, field, fields);
         const description = fieldEl.querySelector(".s_website_form_field_description")
             ?.childNodes[0];
-        if (description) {
+        if (description && !description.parentElement.classList.contains("d-none")) {
             if (!isPreviewing) {
                 this.editable.focus();
             }
@@ -1595,7 +1580,7 @@ export class SetDescriptionAction extends BuilderAction {
     isApplied({ editingElement: fieldEl, value }) {
         const description = fieldEl.querySelector(".s_website_form_field_description");
         if (getFieldType(fieldEl) !== "boolean") {
-            return !!description;
+            return !!description && !description.classList.contains("d-none");
         } else {
             return getDescriptionPosition(fieldEl) === value;
         }
@@ -1982,6 +1967,44 @@ export class ToggleCheckboxLabel extends BuilderAction {
     isApplied({ editingElement: fieldEl }) {
         const formatInfo = getFieldFormat(fieldEl);
         return formatInfo.labelInvisible;
+    }
+}
+
+export class DisplayCurrencyAction extends BuilderAction {
+    static id = "displayCurrency";
+    static dependencies = ["websiteFormOption"];
+
+    load(context) {
+        return this.dependencies.websiteFormOption.prepareFields(context);
+    }
+    apply({ editingElement: fieldEl, loadResult: fields }) {
+        const field = getActiveField(fieldEl, { fields });
+        field.showCurrency = !field.showCurrency;
+        if (field.showCurrency) {
+            setFieldCurrency(fieldEl, field);
+        }
+        this.dependencies.websiteFormOption.replaceField(fieldEl, field, fields);
+    }
+    isApplied({ editingElement: fieldEl }) {
+        return Boolean(fieldEl.querySelector(".o_currency_display"));
+    }
+}
+
+export class SetCurrencyAction extends BuilderAction {
+    static id = "setCurrency";
+    static dependencies = ["websiteFormOption"];
+
+    load(context) {
+        return this.dependencies.websiteFormOption.prepareFields(context);
+    }
+    apply({ editingElement: fieldEl, loadResult: fields, value: currencyId }) {
+        const field = getActiveField(fieldEl, { fields });
+        field.currencyId = currencyId;
+        field.currency = currencies[currencyId];
+        this.dependencies.websiteFormOption.replaceField(fieldEl, field, fields);
+    }
+    isApplied({ editingElement: fieldEl, value: currencyId }) {
+        return fieldEl.querySelector(".hidden-currency-input")?.value === String(currencyId);
     }
 }
 

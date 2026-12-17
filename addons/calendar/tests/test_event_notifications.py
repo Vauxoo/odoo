@@ -88,6 +88,31 @@ class TestCalendarMail(CalendarMailCommon):
         self.assertEqual(self.event.partner_ids, self.user_employee_2.partner_id + self.customers)
         self.assertEqual(self.event.user_id, self.user_root)
 
+    def test_event_date_updated_attendee_timezone(self):
+        """The "Date updated" email shows the new time of the meeting in the
+        timezone of the attendee, not in the one of the user who moved it."""
+        self.user_admin.write({'email': 'admin@test.example.com', 'tz': 'Europe/Brussels'})
+        customer = self.customers[0]
+        customer.tz = 'America/New_York'
+        with freeze_time('2022-07-01 10:00:00'), self.mock_mail_gateway(mail_unlink_sent=False):
+            event = self.env['calendar.event'].with_user(self.user_admin).create({
+                'name': 'Late call',
+                'start': datetime(2022, 7, 6, 14, 0),
+                'stop': datetime(2022, 7, 6, 15, 0),
+                'partner_ids': [(4, customer.id)],
+            })
+            # 02:00 UTC: 10:00 PM on July 6th in New York, 04:00 AM on July 7th in Brussels
+            event.write({
+                'start': datetime(2022, 7, 7, 2, 0),
+                'stop': datetime(2022, 7, 7, 3, 0),
+            })
+        self.assertMailMail(
+            customer, 'sent',
+            author=self.user_admin.partner_id,
+            content='07/06/2022 at (10:00 PM To 11:00 PM) (America/New_York)',
+            fields_values={'subject': 'Late call: Date updated'},
+        )
+
     def test_event_get_default_recipients(self):
         event = self.event.with_user(self.user_employee)
         defaults = event._message_get_default_recipients()
@@ -401,7 +426,7 @@ class TestEventNotifications(CalendarMailCommon):
                 'partner_ids': [fields.Command.link(self.partner.id)],
                 'alarm_ids': [fields.Command.link(alarm.id)],
             })
-            self.env.flush_all()  # flush is required to make partner_ids be present in the event
+            self.env.cr.flush()  # flush is required to make partner_ids be present in the event and create the triggers
 
         self.assertEqual(len(capt.records), 1)
         self.assertLessEqual(capt.records.call_at, now)
@@ -433,7 +458,7 @@ class TestEventNotifications(CalendarMailCommon):
                     'stop': now + relativedelta(minutes=20),
                     'alarm_ids': [fields.Command.link(alarm.id)],
                 })
-                self.env.flush_all()
+                self.env.cr.flush()
                 self.assertEqual(len(capt.records), 1)
         with self.capture_triggers('calendar.ir_cron_scheduler_alarm') as capt:
             with freeze_time('2022-04-13 10:00+0000'):
@@ -448,16 +473,18 @@ class TestEventNotifications(CalendarMailCommon):
                     'count': 5,
                     'alarm_ids': [fields.Command.link(alarm.id)],
                 })
-                self.env.flush_all()
+                self.env.cr.flush()
                 self.assertEqual(len(capt.records), 1, "1 trigger should have been created for the whole recurrence")
                 self.assertEqual(capt.records.call_at, datetime(2022, 4, 13, 10, 14))
                 self.env['calendar.alarm_manager']._send_reminder()
+                self.env.cr.flush()
                 self.assertEqual(len(capt.records), 1)
 
             self.env['ir.cron.trigger'].search([('cron_id', '=', cron.id)]).unlink()
 
             with freeze_time('2022-05-16 10:00+0000'):
                 self.env['calendar.alarm_manager']._send_reminder()
+                self.env.cr.flush()
                 self.assertEqual(capt.records.mapped('call_at'), [datetime(2022, 6, 13, 10, 14)])
                 self.assertEqual(len(capt.records), 1, "1 more trigger should have been created")
 
@@ -471,7 +498,7 @@ class TestEventNotifications(CalendarMailCommon):
                     'allday': True,
                     'alarm_ids': [fields.Command.link(alarm.id)],
                 })
-                self.env.flush_all()
+                self.env.cr.flush()
                 self.assertEqual(len(capt.records), 1)
 
         with self.capture_triggers('calendar.ir_cron_scheduler_alarm') as capt:
@@ -489,7 +516,7 @@ class TestEventNotifications(CalendarMailCommon):
                     'count': 5,
                     'alarm_ids': [fields.Command.link(alarm.id)],
                 })
-                self.env.flush_all()
+                self.env.cr.flush()
                 self.assertEqual(len(capt.records), 1)
 
         with self.capture_triggers('calendar.ir_cron_scheduler_alarm') as capt:
@@ -514,7 +541,7 @@ class TestEventNotifications(CalendarMailCommon):
                     'day': 16,
                     'alarm_ids': [fields.Command.link(alarm_hour.id)],
                 })
-                self.env.flush_all()
+                self.env.cr.flush()
                 # Ensure that there is only one alarm set, exactly for one hour previous the event.
                 self.assertEqual(len(capt.records), 1, "Only one trigger must be created for the entire recurrence.")
                 self.assertEqual(capt.records.mapped('call_at'), [datetime(2024, 4, 16, 11, 0)], "Alarm must be one hour before the first event.")
@@ -525,6 +552,7 @@ class TestEventNotifications(CalendarMailCommon):
                 # The next alarm will be set through the next_date selection for the next event.
                 # Ensure that there is only one alarm set, exactly for one hour previous the event.
                 self.env['calendar.alarm_manager']._send_reminder()
+                self.env.cr.flush()
                 self.assertEqual(len(capt.records), 1, "Only one trigger must be created for the entire recurrence.")
                 self.assertEqual(capt.records.mapped('call_at'), [datetime(2024, 5, 16, 11, 0)], "Alarm must be one hour before the second event.")
 
@@ -550,20 +578,73 @@ class TestEventNotifications(CalendarMailCommon):
                     'count': 3,
                     'alarm_ids': [fields.Command.link(alarm.id)],
                 })
-                self.env.flush_all()
+                self.env.cr.flush()
                 self.assertEqual(len(capt.records), 1, "1 trigger should have been created for the whole recurrence (1)")
                 self.assertEqual(capt.records.call_at, datetime(2022, 4, 13, 10, 10))
 
         with self.capture_triggers('calendar.ir_cron_scheduler_alarm') as capt:
             with freeze_time('2022-04-13 10:11+0000'):
                 self.env['calendar.alarm_manager']._send_reminder()
+                self.env.cr.flush()
                 self.assertEqual(len(capt.records), 1)
 
         with self.capture_triggers('calendar.ir_cron_scheduler_alarm') as capt:
             with freeze_time('2022-04-14 10:11+0000'):
-                self.env['calendar.alarm_manager']._send_reminder()
+                # as done by the cron, only process the alarms since the last call
+                self.env['calendar.alarm_manager'].with_context(lastcall=datetime(2022, 4, 13, 10, 11))._send_reminder()
+                self.env.cr.flush()
                 self.assertEqual(len(capt.records), 1, "1 trigger should have been created for the whole recurrence (2)")
                 self.assertEqual(capt.records.call_at, datetime(2022, 4, 15, 10, 10))
+
+    def test_email_alarm_recurrence_rescheduled_by_cron(self):
+        """The reminder cron schedules the alarms of the next occurrence of the recurrence."""
+        alarm, alarm_15 = self.env['calendar.alarm'].create([{
+            'name': 'Alarm',
+            'alarm_type': 'email',
+            'interval': 'minutes',
+            'duration': 5,
+        }, {
+            'name': 'Alarm 15',
+            'alarm_type': 'email',
+            'interval': 'minutes',
+            'duration': 15,
+        }])
+        cron = self.env.ref('calendar.ir_cron_scheduler_alarm')
+        cron.lastcall = False
+        with freeze_time('2022-04-13 10:00+0000'):
+            now = fields.Datetime.now()
+            self.env['calendar.event'].create({
+                'name': "Recurring Event",
+                'start': now + relativedelta(minutes=20),
+                'stop': now + relativedelta(minutes=25),
+                'partner_ids': [fields.Command.link(self.customers[0].id)],
+                'recurrency': True,
+                'rrule_type': 'daily',
+                'count': 3,
+                'alarm_ids': (alarm + alarm_15).ids,
+            })
+
+        with self.capture_triggers('calendar.ir_cron_scheduler_alarm') as capt, \
+                self.mock_mail_gateway(mail_unlink_sent=False), \
+                self.enter_registry_test_mode(), \
+                freeze_time('2022-04-13 10:06+0000'):
+            cron.method_direct_trigger()
+        self.assertMailMail(self.customers[0], 'sent', author=self.user_root.partner_id)
+        self.assertEqual(capt.records.mapped('call_at'), [datetime(2022, 4, 14, 10, 5), datetime(2022, 4, 14, 10, 15)],
+            "The alarms of the next occurrence should be scheduled")
+
+        # the runner sets lastcall with the real database time, set it back in the frozen timeline
+        cron.lastcall = datetime(2022, 4, 13, 10, 6)
+        with self.capture_triggers('calendar.ir_cron_scheduler_alarm') as capt, \
+                self.mock_mail_gateway(mail_unlink_sent=False), \
+                self.enter_registry_test_mode(), \
+                freeze_time('2022-04-13 10:16+0000'):
+            cron.method_direct_trigger()
+        self.assertEqual(len(self._new_mails), 1, "Only the 5 minutes alarm should be sent")
+        self.assertMailMail(self.customers[0], 'sent', author=self.user_root.partner_id)
+        # each alarm of an occurrence schedules the alarms of the next one again
+        # this is accepted as a limitation for now as it has no functional impact
+        self.assertEqual(capt.records.mapped('call_at'), [datetime(2022, 4, 14, 10, 5), datetime(2022, 4, 14, 10, 15)])
 
     def test_notification_event_timezone(self):
         """
@@ -725,6 +806,7 @@ class TestEventNotifications(CalendarMailCommon):
         wizard = self.env['calendar.event.archive.or.unlink.wizard'].create({'calendar_event_id': event.id})
         form = Form(wizard)
         form.body = f'{form.body} (edited)'
+        form.recipient_ids.remove(id=self.user_employee_2.partner_id.id)
         form.recipient_ids.add(self.user_admin.partner_id)
         form.recurrence_choice = 'future_events'
         form.subject = f'{form.subject} (edited)'
@@ -738,7 +820,14 @@ class TestEventNotifications(CalendarMailCommon):
         self.assertIn('Event canceled', self._new_mails.body)
         self.assertIn('(edited)', self._new_mails.body)
         self.assertEqual(self._new_mails.subject, 'Canceled event: Test Event Delete Notification (edited)')
-        self.assertEqual(self._new_mails.partner_ids, self.user_admin.partner_id + self.user_employee_2.partner_id)
+        # Check that the mail is sent only to the recipients set in the wizard.
+        self.assertMailMail(
+            self.user_admin.partner_id, 'outgoing',
+            fields_values={
+                'partner_ids': self.user_admin.partner_id,
+                'recipient_ids': self.user_admin.partner_id,
+            },
+        )
 
     def test_get_next_potential_limit_alarm(self):
         """

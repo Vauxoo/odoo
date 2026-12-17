@@ -66,7 +66,7 @@
         </xpath>
 
         <xpath expr="//div[@id='qrcode_info']" position="after">
-            <t t-if="o.company_id.account_fiscal_country_id.code == 'IN' and o.company_id.l10n_in_upi_id">
+            <t t-if="qr_code_url and o.company_id.account_fiscal_country_id.code == 'IN' and o.company_id.l10n_in_upi_id">
                 <div style="display:-webkit-flex;" class="flex-column">
                     <strong>PAYMENT QR CODE</strong>
                     <div class="mt-1 mb-1">
@@ -82,25 +82,6 @@
                 </div>
             </t>
         </xpath>
-
-        <t name="invoice_title" position="replace">
-            <t name="invoice_title">
-                <span t-out="o._get_l10n_in_invoice_label()"/>
-            </t>
-        </t>
-
-        <t name="vendor_bill_title" position="replace">
-            <t name="vendor_bill_title">
-                <span t-if="o.l10n_in_is_self_invoice">Tax Invoice</span>
-                <span t-else="">Vendor Bill</span>
-            </t>
-        </t>
-
-        <t name="proforma_invoice_title" position="replace">
-            <t name="proforma_invoice_title">
-                Proforma <span t-out="o._get_l10n_in_invoice_label()"/>
-            </t>
-        </t>
 
         <xpath expr="//t[@t-call='account.document_tax_totals']" position="attributes">
             <attribute name="tax_totals">

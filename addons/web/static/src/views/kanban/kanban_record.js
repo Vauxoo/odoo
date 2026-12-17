@@ -41,7 +41,7 @@ export function getColorIndex(value) {
 
 export const kanbanRecordProps = {
     archInfo: t.any(),
-    archiveRecord: t.function().optional(() => () => {}),
+    archiveRecord: t.function().optional(),
     canOpenRecords: t.any().optional(),
     canResequence: t.any().optional(),
     cardColorField: t.any().optional(),
@@ -77,7 +77,7 @@ export class KanbanRecord extends CardRenderer {
     static MENU_ATTRIBUTE = MENU_ATTRIBUTE;
     static CANCEL_GLOBAL_CLICK = CANCEL_GLOBAL_CLICK;
     static PROGRESS_COLOR_PREFIX = "oe_kanban_card_";
-    static HIGHLIGHT_COLOR_PREFIX = "o_kanban_color_";
+    static HIGHLIGHT_COLOR_PREFIX = "o_colorlist_color_";
     static CoverImageDialog = KanbanCoverImageDialog;
 
     setup() {
@@ -96,6 +96,9 @@ export class KanbanRecord extends CardRenderer {
     }
 
     async archiveRecord(record, active) {
+        if (this.props.archiveRecord) {
+            return this.props.archiveRecord(record, active);
+        }
         if (active) {
             this.dialog.add(ConfirmationDialog, {
                 body: _t("Are you sure that you want to archive this record?"),
@@ -118,7 +121,7 @@ export class KanbanRecord extends CardRenderer {
     getCardClasses() {
         const classes = super.getCardClasses().split(" ");
 
-        classes.push("o_kanban_record");
+        classes.push("o_kanban_record", "o_sample_data_disabled");
 
         const {
             canOpenRecords,

@@ -34,13 +34,17 @@ function getMeetingViewTourSteps({ isPublicPage = false } = {}) {
                 ".o-mail-Meeting .o-mail-ActionPanel .o-mail-Thread:contains('Meeting, Jan 1')",
         },
         {
-            trigger: ".o-mail-Meeting .o-mail-ActionPanel .o-mail-Composer-input",
+            trigger: ".o-mail-Meeting .o-mail-ActionPanel .o-mail-Composer-html",
             run: "click",
         },
         { trigger: ".o-mail-Meeting [title='Chat']:not(:has(.badge))" },
         {
-            trigger: ".o-mail-Message[data-persistent]:contains('Hello everyone!')",
-            run: "hover && click .o-mail-Meeting .o-mail-Message-actions button[title='Expand']",
+            trigger: ".o-mail-Meeting .o-mail-Message[data-persistent]:contains('Hello everyone!')",
+            run: "hover",
+        },
+        {
+            trigger: ".o-mail-Meeting .o-mail-Message-actions button[title='Expand']",
+            run: "click",
         },
         {
             trigger: ".o-dropdown-item:contains('Mark as Unread')",

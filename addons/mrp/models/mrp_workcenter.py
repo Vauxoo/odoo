@@ -76,7 +76,7 @@ class MrpWorkcenter(models.Model):
         'mrp_workcenter_alternative_rel',
         'workcenter_id',
         'alternative_workcenter_id',
-        domain="[('id', '!=', id), '|', ('company_id', '=', company_id), ('company_id', '=', False)]",
+        ui_domain="[('id', '!=', id), '|', ('company_id', '=', company_id), ('company_id', '=', False)]",
         string="Alternative Workcenters", check_company=True,
         help="Alternative workcenters that can be substituted to this one in order to dispatch production"
     )
@@ -148,7 +148,7 @@ class MrpWorkcenter(models.Model):
             return load_data
 
         result = self.env['mrp.workorder']._read_group(
-            [('workcenter_id', 'in', self.ids), ('state', 'in', ('pending', 'waiting', 'ready', 'progress')),
+            [('workcenter_id', 'in', self.ids), ('state', 'in', ('blocked', 'ready', 'progress')),
              ('production_date', '>=', date_start), ('production_date', '<=', date_stop)],
             ['workcenter_id', 'production_date:week'], ['duration_expected:sum'])
         for r in result:
@@ -393,7 +393,7 @@ class MrpWorkcenter(models.Model):
                         interval_minutes = (stop - start).total_seconds() / 60
                         start_interval, remaining = start if interval_minutes else None, duration
                     if float_compare(interval_minutes, remaining, precision_digits=3) >= 0:
-                        return revert(start_interval), revert(start + timedelta(minutes=remaining))
+                        return revert(start_interval), revert(start) + timedelta(minutes=remaining)
                     remaining -= interval_minutes
             else:
                 # same process but starting from end on reversed intervals
@@ -411,7 +411,7 @@ class MrpWorkcenter(models.Model):
                         interval_minutes = (stop - start).total_seconds() / 60
                         stop_interval, remaining = stop if interval_minutes else None, duration
                     if float_compare(interval_minutes, remaining, precision_digits=3) >= 0:
-                        return revert(stop - timedelta(minutes=remaining)), revert(stop_interval)
+                        return revert(stop) - timedelta(minutes=remaining), revert(stop_interval)
                     remaining -= interval_minutes
                 if date_start <= now:
                     break
@@ -434,7 +434,27 @@ class MrpWorkcenter(models.Model):
             }
         return res
 
-    def _get_capacity(self, product, unit, default_capacity=1):
+    def can_load_samples(self):
+        return self.sudo().env['mrp.workcenter'].search_count([]) == 0
+
+    def action_load_samples(self):
+        if not self.can_load_samples():
+            raise UserError(_('Unable to load samples when you already have existing work centers'))
+        self._load_sample_workcenter()
+
+    def _load_sample_workcenter(self):
+        calendar = self.env.ref('mrp.mrp_workcenter_calendar')
+        return self.env['mrp.workcenter']._load_records([{'xml_id': xmlid, 'noupdate': True, 'values': {
+            'name': name,
+            'barcode': barcode,
+            'resource_calendar_id': calendar.id,
+        }} for (xmlid, name, barcode) in (
+            ('mrp.mrp_workcenter_3', 'Assembly 1', 'assembly1'),
+            ('mrp.mrp_workcenter_1', 'Drill 1', 'drill1'),
+        )], True)
+
+    def _get_capacity(self, product, unit, bom):
+        default_capacity = bom.uom_id._compute_quantity(bom.product_qty, unit, round=False) or 1
         capacity = self.capacity_ids.sorted(lambda c: (
             not (c.product_id == product and c.uom_id == product.uom_id),
             not (not c.product_id and c.uom_id == unit),
@@ -443,7 +463,7 @@ class MrpWorkcenter(models.Model):
         if capacity and capacity.product_id in [product, self.env['product.product']] and capacity.uom_id in [product.uom_id, unit]:
             if float_is_zero(capacity.capacity, 0):
                 return (default_capacity, capacity.time_start, capacity.time_stop)
-            return (capacity.uom_id._compute_quantity(capacity.capacity, unit), capacity.time_start, capacity.time_stop)
+            return (capacity.uom_id._compute_quantity(capacity.capacity, unit, round=False), capacity.time_start, capacity.time_stop)
         return (default_capacity, self.time_start, self.time_stop)
 
 

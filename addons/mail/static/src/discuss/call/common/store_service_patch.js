@@ -1,5 +1,5 @@
 import { fields } from "@mail/model/export";
-import { Store } from "@mail/core/common/store_service";
+import { Store } from "@mail/core/common/store_plugin";
 import { router } from "@web/core/browser/router";
 
 import { patch } from "@web/core/utils/patch";
@@ -32,19 +32,14 @@ patch(router, {
 const StorePatch = {
     setup() {
         super.setup(...arguments);
-        this.rtc = fields.One("Rtc", {
-            compute() {
-                return {};
-            },
-        });
+        this.rtc = this.computed(() => this.Rtc.insert({}));
         this.ringingChannels = fields.Many("discuss.channel");
         this.onChange(
             () => [this.ringingChannels.length > 0],
             function onChangeRingingChannels(hasRingingChannels) {
                 if (hasRingingChannels) {
-                    const soundEffects = this.env.services["mail.sound_effects"];
-                    soundEffects.play("call-invitation", { loop: true });
-                    return () => soundEffects.stop("call-invitation");
+                    this.soundEffects.play("call-invitation", { loop: true });
+                    return () => this.soundEffects.stop("call-invitation");
                 }
             },
             { immediate: true }
@@ -90,7 +85,7 @@ const StorePatch = {
         this.meetingViewOpened = false;
     },
     get shareUrl() {
-        return this.self_user && this.rtc.isFullscreen
+        return this.self_user && this.rtc?.isFullscreen
             ? this.rtc.localChannel?.invitationLink
             : undefined;
     },

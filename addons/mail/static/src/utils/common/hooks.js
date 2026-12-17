@@ -4,24 +4,26 @@ import {
     onPatched,
     onWillUnmount,
     proxy,
+    shallowEqual,
     signal,
     t,
     untrack,
     useEffect,
     useListener,
+    useOnChange,
     usePlugin,
     useProps,
     useScope,
 } from "@odoo/owl";
 
-import { Reactive } from "@web/core/utils/reactive";
-import { useLayoutEffect } from "@web/owl2/utils";
-
 import { CallPermissionDeniedDialog } from "@mail/discuss/call/common/call_permission_denied_dialog";
 import { monitorAudio } from "@mail/utils/common/media_monitoring";
+import { OVERLAY_SYMBOL } from "@web/core/overlay/overlay_container";
+import { useEnv } from "@web/owl2/utils";
 import { makeDraggableHook } from "@web/core/utils/draggable_hook_builder_owl";
 import { useService } from "@web/core/utils/hooks";
 import { useDropdownState } from "@web/core/dropdown/dropdown_hooks";
+import { UIPlugin } from "@web/core/ui/ui_plugin";
 
 /**
  * Version of usePlugin() where the plugin is allowed to not be provided by any parented component.
@@ -194,7 +196,7 @@ export function useHover(refs, { onHover, onAway, stateObserver } = {}) {
     }
 
     if (stateObserver) {
-        useLayoutEffect((open) => {
+        useOnChange(stateObserver, (open) => {
             // Note: stateObserver is essentially used with useDropdownState()?.isOpen.
             // While isOpen can become false, the ref() can still be there for a short period of time.
             // Relying on isOpen becoming false forces good syncing of isHover state on dropdown close.
@@ -202,9 +204,28 @@ export function useHover(refs, { onHover, onAway, stateObserver } = {}) {
                 setHover(false);
                 lastHoveredRef = null;
             }
-        }, stateObserver);
+        });
     }
     return state;
+}
+
+export const PEEK_DELAY = 150;
+
+/**
+ * Calls `onIntent` when the element is about to be left clicked, on pointer down. Useful
+ * to start loading what the click opens.
+ *
+ * @param {import("@odoo/owl").Signal<Element>} ref
+ * @param {(ev: PointerEvent) => void} onIntent
+ * @param {Object} [options]
+ * @param {string} [options.ignoreSelector] events from matching targets are ignored
+ */
+export function onClickIntent(ref, onIntent, { ignoreSelector } = {}) {
+    useListener(ref, "pointerdown", (ev) => {
+        if (ev.button === 0 && !(ignoreSelector && ev.target.closest?.(ignoreSelector))) {
+            onIntent(ev);
+        }
+    });
 }
 
 /**
@@ -262,31 +283,35 @@ export function useScrollState(ref) {
  * Hook that execute the callback function each time the scrollable element hit
  * the bottom minus the threshold.
  *
- * @param {string|import("@odoo/owl").Signal<HTMLElement|null>} refOrName scrollable t-ref name or signal ref to observe
+ * @param {import("@odoo/owl").Signal<HTMLElement|null>} ref signal ref of the scrollable element
  * @param {function} callback function to execute when scroll hit the bottom minus the threshold
  * @param {number} threshold number of threshold pixel to trigger the callback
  */
 export function useOnBottomScrolled(ref, callback, threshold = 1) {
-    function onScroll() {
+    useListener(ref, "scroll", () => {
         const el = ref();
-        if (el && Math.abs(el.scrollTop + el.clientHeight - el.scrollHeight) < threshold) {
+        if (Math.abs(el.scrollTop + el.clientHeight - el.scrollHeight) < threshold) {
             callback();
         }
-    }
-    onMounted(() => {
-        ref()?.addEventListener("scroll", onScroll);
-    });
-    onWillUnmount(() => {
-        ref()?.removeEventListener("scroll", onScroll);
     });
 }
 
 /**
- * @param {string} refName
- * @param {function} [cb]
+ * Observes the visibility of the element of `ref` while `ready`. The element is
+ * observed from the mount/patch following a change of `ref`, or of `ready` to
+ * true, i.e. once the patched DOM is scrolled in place: observed from the
+ * change itself, it could be reported visible before the patch scrolls it away
+ * (e.g. to a highlighted message). The rendering of the component must read
+ * `ready` so that a patch follows its change. A change of `ref` is also
+ * followed when the element is patched by another component (e.g. in a slot).
+ * The observation stops as soon as `ready` turns false.
+ *
+ * @param {import("@odoo/owl").Signal<HTMLElement>} ref
+ * @param {function} [cb] called with the visibility on each change
+ * @param {Object} [options]
+ * @param {boolean} [options.ready=true] whether the element can be observed
  */
 export function useVisible(ref, cb, { ready = true } = {}) {
-    const getEl = () => untrack(ref);
     const state = proxy({
         isVisible: undefined,
         ready,
@@ -298,120 +323,57 @@ export function useVisible(ref, cb, { ready = true } = {}) {
     const observer = new IntersectionObserver((entries) => {
         setValue(entries.at(-1).isIntersecting);
     });
-    useLayoutEffect(
-        (el, ready) => {
-            if (el && ready) {
-                observer.observe(el);
-                return () => {
-                    setValue(undefined);
-                    observer.unobserve(el);
-                };
+    let observedEl;
+    const unobserve = () => {
+        if (observedEl) {
+            setValue(undefined);
+            observer.unobserve(observedEl);
+            observedEl = undefined;
+        }
+    };
+    const observe = () => {
+        const el = state.ready ? ref() : undefined;
+        if (el === observedEl) {
+            return;
+        }
+        unobserve();
+        if (el) {
+            observer.observe(el);
+            observedEl = el;
+        }
+    };
+    /**
+     * Reads the current layout, as the observer can report a scroll after its "scrollend".
+     *
+     * @returns {Promise<boolean|undefined>} undefined when not observed
+     */
+    state.readVisibility = () => {
+        const el = observedEl;
+        if (!el) {
+            return Promise.resolve(undefined);
+        }
+        const { promise, resolve } = Promise.withResolvers();
+        const readObserver = new IntersectionObserver((entries) => {
+            readObserver.disconnect();
+            resolve(el === observedEl ? entries.at(-1).isIntersecting : undefined);
+        });
+        readObserver.observe(el);
+        return promise;
+    };
+    onMounted(observe);
+    onPatched(observe);
+    // the ref can be patched by another component (e.g. in a slot)
+    useOnChange(() => [ref()], observe);
+    useOnChange(
+        () => [state.ready],
+        (ready) => {
+            if (!ready) {
+                unobserve();
             }
         },
-        () => [getEl(), state.ready]
+        { initialRun: false }
     );
-    return state;
-}
-
-/**
- * @typedef {Object} MessageScrolling
- * @property {function} clear
- * @property {function} highlightMessage
- * @property {number|null} highlightedMessageId
- */
-
-/**
- * @param {Object} params
- * @param {function(): import("models").Thread|null} params.thread
- * @param {function(): Object} [params.messageFetchRouteParams]
- * @param {number} [params.duration=1500]
- * @returns {MessageScrolling}
- */
-export function useMessageScrolling({
-    thread: threadFn,
-    messageFetchRouteParams = () => ({}),
-    duration = 1500,
-}) {
-    let timeout;
-    const state = proxy({
-        clear() {
-            if (this.highlightedMessageId) {
-                window.clearTimeout(timeout);
-                timeout = null;
-                this.highlightedMessageId = null;
-            }
-        },
-        /**
-         * @param {import("models").Message} message
-         */
-        async highlightMessage(message) {
-            const thread = threadFn();
-            if (!thread) {
-                return;
-            }
-            state.initiated = true;
-            let messageScrollDirection;
-            if (message.notIn(thread.messages)) {
-                messageScrollDirection = message.id < thread.messages[0]?.id ? "top" : "bottom";
-                await thread.loadAround({
-                    messageId: message.id,
-                    routeParams: messageFetchRouteParams(),
-                });
-            }
-            const lastHighlightedMessageId = state.highlightedMessageId;
-            this.clear();
-            if (lastHighlightedMessageId === message.id) {
-                // Give some time for the state to update.
-                await new Promise(setTimeout);
-            }
-            thread.scrollTop = messageScrollDirection === "top" ? "bottom" : undefined;
-            if (thread.scrollTop === "bottom") {
-                state.startupPromise = new Promise((resolve) => (state.resolveStartup = resolve));
-                await state.startupPromise;
-                state.startupPromise = null;
-                state.resolveStartup = null;
-            }
-            state.highlightedMessageId = message.id;
-            state.initiated = false;
-            timeout = window.setTimeout(() => this.clear(), duration);
-        },
-        initiated: false,
-        /**
-         * Promise during highlight startup, i.e. highlight is initiated but isn't scrolling yet
-         * Useful to set correct starting condition to initiate scroll to highlight, like scroll to bottom.
-         */
-        startupPromise: null,
-        /** @type {(value?: void) => void | null}  */
-        resolveStartup: null,
-        /** @type {?Promise<void>} Promise during scrolling to highlight */
-        scrollPromise: null,
-        /** @type {(value?: void) => void | null}  */
-        resolveScroll: null,
-        /**
-         * Scroll the element into view and expose a promise that will resolved
-         * once the scroll is done.
-         *
-         * @param {Element} el
-         */
-        scrollTo(el) {
-            state.resolveScroll?.();
-            const { promise: scrollPromise, resolve: resolveScroll } = Promise.withResolvers();
-            state.scrollPromise = scrollPromise;
-            state.resolveScroll = resolveScroll;
-            if ("onscrollend" in window) {
-                document.addEventListener("scrollend", resolveScroll, {
-                    capture: true,
-                    once: true,
-                });
-            } else {
-                // To remove when safari will support the "scrollend" event.
-                setTimeout(resolveScroll, 250);
-            }
-            el.scrollIntoView({ behavior: "smooth", block: "center" });
-            return scrollPromise;
-        },
-        highlightedMessageId: null,
-    });
+    onWillUnmount(unobserve);
     return state;
 }
 
@@ -477,7 +439,7 @@ export function useMicrophoneVolume() {
                 });
                 track = audioStream.getAudioTracks()[0];
             } catch {
-                store.env.services.dialog.add(CallPermissionDeniedDialog, {
+                store.dialog.add(CallPermissionDeniedDialog, {
                     permissionType: "microphone",
                 });
                 return;
@@ -508,7 +470,7 @@ export function useMicrophoneVolume() {
 }
 
 export function useSelection({ ref, model, preserveOnClickAwayPredicate = () => false }) {
-    const ui = useService("ui");
+    const ui = usePlugin(UIPlugin);
     const elRef = ref;
     const getEl = () => untrack(elRef);
     function onSelectionChange() {
@@ -536,14 +498,11 @@ export function useSelection({ ref, model, preserveOnClickAwayPredicate = () => 
             direction: el.selectionDirection,
         });
     });
-    onMounted(() => {
-        document.addEventListener("selectionchange", onSelectionChange);
-        document.addEventListener("input", onSelectionChange);
-    });
-    onWillUnmount(() => {
-        document.removeEventListener("selectionchange", onSelectionChange);
-        document.removeEventListener("input", onSelectionChange);
-    });
+    onMounted(() => document.addEventListener("selectionchange", onSelectionChange));
+    onWillUnmount(() => document.removeEventListener("selectionchange", onSelectionChange));
+    // on the element, like `t-model`: the selection is synced with the text, even from an
+    // `input` event that does not bubble (`selectionchange` only follows asynchronously)
+    useListener(elRef, "input", onSelectionChange);
     return {
         restore() {
             getEl()?.setSelectionRange(model.start, model.end, model.direction);
@@ -551,7 +510,7 @@ export function useSelection({ ref, model, preserveOnClickAwayPredicate = () => 
         moveCursor(position) {
             model.start = model.end = position;
             const el = getEl();
-            if (el && !ui.isSmall) {
+            if (el && !ui.isSmall()) {
                 // In mobile, selection seems to adjust correctly.
                 // Don't programmatically adjust, otherwise it shows soft keyboard!
                 el.selectionStart = el.selectionEnd = position;
@@ -561,175 +520,12 @@ export function useSelection({ ref, model, preserveOnClickAwayPredicate = () => 
 }
 
 /**
- * Shared search state machine for components that combine an optional async
- * fetch (typically an RPC) with an optional sync local lookup. Exposes reactive
- * fields (`searchTerm`, `searching`, `loading`, `results`) and methods (`run`,
- * `reset`). Subclass to add domain-specific fields while sharing the base logic.
- *
- * Narrow-dedup: if `fetch` resolves to `false` for some term, the next term
- * that starts with it skips the fetch (a narrower query cannot have results
- * when the broader one had none). Resolve to anything else to disable this for
- * the current bookmark; call `reset()` to drop it (e.g. on context change).
+ * Runs the calls one after the other, skipping the queued call a newer one replaces. The
+ * signal given to a call is aborted as soon as a newer call is made.
  */
-export class SearchState extends Reactive {
-    /**
-     * Backing store of {@link searchTerm}, a local signal unless the parent
-     * passed one through the `searchTerm` option.
-     *
-     * @type {import("@odoo/owl").Signal<string>}
-     */
-    _searchTerm = signal("");
-    /** Whether {@link _searchTerm} is ours to clear, i.e. not the parent's. */
-    ownsSearchTerm = true;
-    searching = false;
-    loading = false;
-    /** @type {any} */
-    results;
-    /** @type {string | undefined} */
-    lastEmptyTerm;
-    /** @type {Function | undefined} */
-    sequential;
-    initialResults;
-    /** @type {((term: string) => Promise<boolean | void>) | null} */
-    fetch = null;
-    /** @type {((term: string) => any) | null} */
-    filter = null;
-    /** @type {(() => boolean) | null} */
-    isActiveGetter = null;
-    /** @type {(() => any[]) | null} */
-    depsGetter = null;
-
-    /**
-     * @param {Object} [options]
-     * @param {(term: string) => Promise<boolean | void>} [options.fetch] Async
-     *  server call. Resolving to `false` signals "no results" for narrow-dedup.
-     * @param {(term: string) => any} [options.filter] Sync local lookup that
-     *  produces `results`. Runs immediately on term/deps change and again after
-     *  `fetch` resolves (to pick up server-loaded data).
-     * @param {any} [options.initialResults] Value assigned to `results` on
-     *  reset. Defaults to an empty array.
-     * @param {() => any[]} [options.deps] Extra reactive values read inside
-     *  `fetch`/`filter`. Re-runs the search when they change.
-     * @param {() => boolean} [options.isActive] Predicate deciding whether a
-     *  search is active. Defaults to "term is non-empty". Override when a
-     *  non-empty term is not the right signal (e.g. a mention popover stays
-     *  active for an empty term as long as a delimiter is set).
-     * @param {import("@odoo/owl").Signal<string>} [options.searchTerm] Signal
-     *  holding the term when it is owned elsewhere (e.g. a field of a record
-     *  the rest of the UI reads). Reads and writes go straight through to it,
-     *  so there is no second copy to keep in sync. Defaults to a local signal.
-     */
-    constructor({ initialResults = [], fetch, filter, isActive, deps, searchTerm } = {}) {
-        super();
-        if (searchTerm) {
-            this._searchTerm = searchTerm;
-            this.ownsSearchTerm = false;
-        }
-        this.initialResults = initialResults;
-        this.results = initialResults;
-        if (fetch) {
-            this.fetch = fetch;
-        }
-        if (filter) {
-            this.filter = filter;
-        }
-        if (isActive) {
-            this.isActiveGetter = isActive;
-        }
-        if (deps) {
-            this.depsGetter = deps;
-        }
-        this.sequential = useSequential();
-        useLayoutEffect(
-            () => {
-                if (!this.isActive) {
-                    this.reset();
-                    return;
-                }
-                if (this.filter) {
-                    this.results = this.filter(this.searchTerm);
-                }
-                this.run();
-            },
-            () => [this.searchTerm, ...this.deps]
-        );
-        onWillUnmount(() => this.reset());
-    }
-
-    get searchTerm() {
-        return this._searchTerm();
-    }
-
-    set searchTerm(value) {
-        this._searchTerm.set(value);
-    }
-
-    get isActive() {
-        return this.isActiveGetter ? this.isActiveGetter() : !!this.searchTerm;
-    }
-
-    get deps() {
-        return this.depsGetter?.() ?? [];
-    }
-
-    reset() {
-        if (this.ownsSearchTerm) {
-            this.searchTerm = "";
-        }
-        this.searching = false;
-        this.loading = false;
-        this.results = this.initialResults;
-        this.lastEmptyTerm = undefined;
-    }
-
-    async run({ skipFetch = false } = {}) {
-        if (!this.isActive) {
-            this.reset();
-            return;
-        }
-        const term = this.searchTerm;
-        this.searching = true;
-        if (this.lastEmptyTerm !== undefined && term.startsWith(this.lastEmptyTerm)) {
-            // Broader term already had no results, so the narrower term
-            // can't either — skip both the fetch and the local filter.
-            return;
-        }
-        if (this.fetch && !skipFetch) {
-            await this.sequential(async () => {
-                this.loading = true;
-                let result;
-                try {
-                    result = await this.fetch(term);
-                } finally {
-                    if (this.searchTerm === term) {
-                        this.loading = false;
-                    }
-                }
-                if (this.searchTerm === term) {
-                    if (this.filter) {
-                        this.results = this.filter(term);
-                    }
-                    this.lastEmptyTerm = result === false ? term : undefined;
-                }
-            });
-        } else if (this.filter) {
-            this.results = this.filter(term);
-        }
-    }
-}
-
-/**
- * `run({ skipFetch: true })` re-applies the filter without re-fetching,
- * e.g. after the upstream data was mutated locally.
- *
- * @param {ConstructorParameters<typeof SearchState>[0]} [options]
- * @returns {SearchState}
- */
-export function useSearch(options = {}) {
-    return proxy(new SearchState(options));
-}
-
 export function useSequential() {
+    /** @type {AbortController|undefined} */
+    let abortController;
     let inProgress = false;
     let nextFunction;
     let nextResolve;
@@ -742,8 +538,9 @@ export function useSequential() {
         nextReject = undefined;
         nextFunction = undefined;
         inProgress = true;
+        abortController = new AbortController();
         try {
-            const data = await func();
+            const data = await func(abortController.signal);
             resolve(data);
         } catch (e) {
             reject(e);
@@ -753,7 +550,9 @@ export function useSequential() {
             call();
         }
     }
+    /** @param {(abortSignal: AbortSignal) => Promise<any>} func */
     return (func) => {
+        abortController?.abort();
         nextResolve?.();
         const prom = new Promise((resolve, reject) => {
             nextResolve = resolve;
@@ -769,7 +568,7 @@ export function useSequential() {
 
 /** @param {import("@web/core/dropdown/dropdown_hooks").DropdownState} [dropdownState] */
 export function useDiscussSystray(dropdownState) {
-    const ui = useService("ui");
+    const ui = usePlugin(UIPlugin);
     if (dropdownState) {
         useEffect(() => {
             if (dropdownState.isOpen) {
@@ -783,12 +582,12 @@ export function useDiscussSystray(dropdownState) {
         class: "o-mail-DiscussSystray-class",
         get contentClass() {
             return `d-flex flex-column flex-grow-1 ${
-                ui.isSmall ? "overflow-auto o-scrollbar-thin w-100 mh-100" : ""
+                ui.isSmall() ? "overflow-auto o-scrollbar-thin w-100 mh-100" : ""
             }`;
         },
         get menuClass() {
             return `p-0 o-mail-DiscussSystray ${
-                ui.isSmall
+                ui.isSmall()
                     ? "o-mail-systrayFullscreenDropdownMenu start-0 w-100 mh-100 d-flex flex-column mt-0 border-0 shadow-lg"
                     : ""
             }`;
@@ -918,17 +717,27 @@ export class UseForwardRefsToParent {
     constructor(propName, getRefIdFn, ref) {
         const compProps = useProps();
         this.ref = ref;
-        // Note: The `useChildRefs()` Map is shared with all children, using useLayoutEffect/willUnmount to ensure proper on/off life cycle hook calls for given child.
+        // Note: The `useChildRefs()` Map is shared with all children, using mounted/patched/willUnmount to ensure proper on/off life cycle hook calls for given child.
         // If we use setup/willDestroy we can have 2 fiber nodes of same child component with one finalizing with willDestroy from cancelling duplicated fiber node.
-        useLayoutEffect(
-            (map, key) => {
-                if (map) {
-                    this.registerRef(map, key);
-                    return () => map.delete(key);
-                }
-            },
-            () => [compProps[propName], getRefIdFn(compProps)]
-        );
+        let registered;
+        const unregister = () => {
+            registered?.map.delete(registered.key);
+            registered = undefined;
+        };
+        const register = () => {
+            const current = { map: compProps[propName], key: getRefIdFn(compProps) };
+            if (shallowEqual(current, registered)) {
+                return;
+            }
+            unregister();
+            if (current.map) {
+                this.registerRef(current.map, current.key);
+                registered = current;
+            }
+        };
+        onMounted(register);
+        onPatched(register);
+        onWillUnmount(unregister);
     }
 
     registerRef(map, key) {
@@ -948,38 +757,69 @@ export function useForwardRefsToParent(propName, getRefIdFn, ref) {
     new UseForwardRefsToParent(propName, getRefIdFn, ref);
 }
 
+const PROP_COMPUTED_SYM = Symbol("propComputed");
+const PROP_STATIC_SYM = Symbol("propStatic");
+
 /**
- * Single read-only signal derived from one plain-value prop. The result is a signal tracking prop
- * changes, but it is less efficient than `propSignal` as a prop change always triggers an
- * unnecessary render of the parent. To be used only when the parent does not pass a signal and it
- * is not possible to update all parents to pass signals.
+ * Plain-value prop of a `usePropsPlus({...})` shape, read as a read-only signal that always exists,
+ * even when the prop is optional. A prop change still renders the parent: prefer a signal prop.
  *
  * @template S
- * @param {string} name
- * @param {S} shape shape of the final value (e.g. `t.number()`)
- * @returns {import("@odoo/owl").ReactiveValue<import("@odoo/owl").StripBrands<S>>} the resulting
- *   (read-only) signal, which always exists (never `undefined`), even when the prop is optional.
+ * @param {S} shape shape of the plain value (e.g. `t.number()`)
+ * @returns {import("@odoo/owl").Type<import("@odoo/owl").ReactiveValue<import("@odoo/owl").StripBrands<S>>>}
  */
-export function propComputed(name, shape) {
-    const rawProps = useProps({ [name]: shape });
-    return computed(() => rawProps[name]);
+export function propComputed(shape) {
+    return /** @type {any} */ ({ [PROP_COMPUTED_SYM]: true, shape });
 }
 
 /**
- * Single signal for one prop that is itself a signal: a thin wrapper over `useProps.static` that adds
- * the `t.signal(...)` typing. The parent must pass a stable signal reference (but its inner value
- * may change).
+ * Static prop of a `usePropsPlus({...})` shape, read with `useProps.static`: the parent must pass
+ * the same value on every render (checked in dev mode), e.g. a signal whose inner value may change.
  *
  * @template S
- * @param {string} name
- * @param {S} shape shape of the final value (e.g. `t.number()`)
- * @param {object} [options]
- * @param {boolean} [options.optional]
- * @returns {import("@odoo/owl").ReactiveValue<import("@odoo/owl").StripBrands<S>>}
+ * @param {S} shape shape of the prop (e.g. `t.signal(t.number())`)
+ * @returns {S}
  */
-export function propSignal(name, shape, { optional = false } = {}) {
-    const type = t.signal(shape);
-    return useProps.static(name, optional ? type.optional() : type);
+export function propStatic(shape) {
+    return /** @type {S} */ ({ [PROP_STATIC_SYM]: true, shape });
+}
+
+/** @type {import("@odoo/owl").PropsFunction} */
+export const usePropsPlus = (shape) => {
+    const usePropsShape = {};
+    const computedShape = {};
+    const staticShape = {};
+    for (const [key, shapeItem] of Object.entries(shape)) {
+        if (shapeItem?.[PROP_COMPUTED_SYM]) {
+            computedShape[key] = shapeItem.shape;
+        } else if (shapeItem?.[PROP_STATIC_SYM]) {
+            staticShape[key] = shapeItem.shape;
+        } else {
+            usePropsShape[key] = shapeItem;
+        }
+    }
+    const result = useProps(usePropsShape);
+    if (Object.keys(computedShape).length) {
+        // separate call: the computed keys are not getters of `result`, so they can be assigned on it
+        const computedProps = useProps(computedShape);
+        for (const key of Object.keys(computedShape)) {
+            result[key] = computed(() => computedProps[key]);
+        }
+    }
+    for (const [key, shapeItem] of Object.entries(staticShape)) {
+        result[key] = useProps.static(key, shapeItem);
+    }
+    return result;
+};
+
+/**
+ * Copies the getters of the props, which `Object.assign` would read once.
+ *
+ * @param {Object} props
+ * @param {Object} otherProps
+ */
+export function mergeProps(props, otherProps) {
+    Object.defineProperties(props, Object.getOwnPropertyDescriptors(otherProps));
 }
 
 /**
@@ -1016,13 +856,33 @@ export function useRightClickMenu(
                 return; // onClose can be called more than once. Limiting to a single onClose to prevent race-condition in tests.
             }
             onCloseParam?.();
+            pendingPosition = undefined;
             isOngoingClose = true;
             await new Promise((resolve) => setTimeout(() => requestAnimationFrame(resolve)));
             isOngoingClose = false;
             delete rootRef()?.dataset.rightClicking;
         },
     });
+    const shouldRender = signal(false);
+    let pendingPosition;
+    const openAt = (el, { left, top }) => {
+        Object.assign(el.style, { left, top });
+        dropdownState.open();
+    };
+    useOnChange(
+        () => [anchor()],
+        (el) => {
+            if (el && pendingPosition) {
+                const position = pendingPosition;
+                pendingPosition = undefined;
+                openAt(el, position);
+            }
+        }
+    );
     const res = {
+        get shouldRender() {
+            return shouldRender();
+        },
         get menuProps() {
             return {
                 anchorRef: anchor,
@@ -1044,10 +904,13 @@ export function useRightClickMenu(
                 return false;
             }
             rootRef().dataset.rightClicking = true;
-            const el = anchor();
-            el.style.left = ev.clientX + "px";
-            el.style.top = ev.clientY + "px";
-            dropdownState.open();
+            const position = { left: ev.clientX + "px", top: ev.clientY + "px" };
+            if (anchor()) {
+                openAt(anchor(), position);
+            } else {
+                pendingPosition = position;
+                shouldRender.set(true);
+            }
             ev.preventDefault();
             return true;
         },
@@ -1063,4 +926,36 @@ export function useRightClickMenu(
         }
     });
     return res;
+}
+
+/**
+ * Hook to add a click away feature on a custom Dialog.
+ *
+ * @param {import("@odoo/owl").Signal<HTMLElement>} modalRef the signal passed to Dialog.props.modalRef.
+ * @param {() => void} closeFn a function that triggers the close of the dialog.
+ */
+export function useDialogCloseOnClickAway(modalRef, closeFn) {
+    const env = useEnv();
+    useListener(
+        window,
+        "mousedown",
+        (ev) => {
+            if (!env.dialogData.isActive) {
+                return;
+            }
+            const modalContent = modalRef()?.querySelector(".modal-content");
+            if (!modalContent) {
+                return;
+            }
+            const target = ev.composedPath()[0];
+            if (
+                target &&
+                !modalContent.contains(target) &&
+                (!env[OVERLAY_SYMBOL]?.contains(target) || modalRef() === target)
+            ) {
+                closeFn();
+            }
+        },
+        true
+    );
 }

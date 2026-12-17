@@ -1,6 +1,3 @@
-/* Media */
-$o-webclient-media: print !default;
-
 /* Color-scheme */
 $o-webclient-color-scheme: bright !default;
 
@@ -15,18 +12,6 @@ $o-gray-700: #495057 !default;
 $o-gray-800: #343a40 !default;
 $o-gray-900: #212529 !default;
 
-$o-grays: (
-    100: $o-gray-100,
-    200: $o-gray-200,
-    300: $o-gray-300,
-    400: $o-gray-400,
-    500: $o-gray-500,
-    600: $o-gray-600,
-    700: $o-gray-700,
-    800: $o-gray-800,
-    900: $o-gray-900,
-) !default;
-
 /* Grid System */
 $grid-breakpoints: (
     xs: 0,
@@ -36,9 +21,6 @@ $grid-breakpoints: (
     xl: 220mm,
     xxl: 250mm,
 ) !default;
-
-/* Borders */
-$o-border-color: var(--border-color, #{$o-gray-500}) !default;
 
 /* Webclient */
 $o-webclient-background-color: #FFFFFF !default;

@@ -207,7 +207,7 @@
                 <!-- Presets with images -->
                 <BuilderRow
                     label.translate="Preset"
-                    tooltip.translate="Choose one pre-made preset and customise it as you wish"
+                    tooltip.translate="Choose one pre-made preset and customize it as you wish"
                 >
                     <t t-call="website_sale.ProductsDesignPanelPresets" showImages="true"/>
                 </BuilderRow>
@@ -659,7 +659,7 @@
                             classAction="'o_wsale_products_opt_actions_promote'">
                             <div class="d-flex align-items-center">
                                 <span class="me-1">Promote</span>
-                                <i class="oi ms-2" data-icon="shopping_cart"/>
+                                <i class="oi ms-2" data-icon="shopping_cart" role="img" aria-hidden="true"/>
                             </div>
                         </BuilderSelectItem>
                         <BuilderSelectItem

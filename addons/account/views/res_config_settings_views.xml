@@ -19,10 +19,8 @@
             <field name="inherit_id" ref="base.res_config_settings_view_form"/>
             <field name="arch" type="xml">
                 <xpath expr="//form" position="inside">
-                    <field name="country_code" invisible="1" groups="account.group_account_manager"/>
                     <app data-string="Invoicing" string="Invoicing" name="account" groups="account.group_account_manager">
-                        <field name="has_chart_of_accounts" invisible="1"/>
-                        <field name="has_accounting_entries" invisible="1"/>
+                        <field name="has_chart_of_accounts" invisible="1"/> <!-- technical flag (computed from company chart_template) loaded for inherited localization settings -->
                         <block title="Initial Setup" name="fiscal_localization_setting_container" invisible="not is_root_company">
                             <setting string="Fiscal Localization" company_dependent="1" help="Taxes, fiscal positions, chart of accounts &amp; legal statements for your country"
                                 documentation="/applications/finance/fiscal_localizations.html">
@@ -70,7 +68,10 @@
                                     </div>
                                     <div class="row">
                                         <label string="Purchase Tax" for="purchase_tax_id" class="col-lg-3 o_light_label"/>
-                                        <field name="purchase_tax_id" domain="[('type_tax_use', 'in', ('purchase', 'all'))]"/>
+                                        <field name="purchase_tax_id"
+                                            domain="[('type_tax_use', 'in', ('purchase', 'all'))]"
+                                            context="{'default_type_tax_use':'purchase'}"
+                                        />
                                     </div>
                                     <div class="row">
                                         <div class="col-lg-3">
@@ -122,7 +123,7 @@
                                 </div>
                             </setting>
                             <setting id="tax_fiscal_country_234" string="Fiscal Country" company_dependent="1" help="Domestic country of your accounting">
-                                <field name="account_fiscal_country_id" options="{'no_create': True, 'no_open': True}"/>
+                                <field name="account_fiscal_country_id" options="{'no_create': True, 'no_open': True}" readonly="not is_root_company"/>
                             </setting>
                         </block>
                         <block title="Currencies" name="main_currency_setting_container">
@@ -132,7 +133,7 @@
                                     <div class="row mt16">
                                         <label for="currency_id" class="col-lg-3 o_light_label"/>
                                         <field name="currency_id" options="{'no_create_edit': True, 'no_open': True}" context="{'active_test': False}"/>
-                                        <field name="group_multi_currency" invisible="1"/>
+                                        <field name="group_multi_currency" invisible="1"/> <!-- drives the "not group_multi_currency" invisible modifier on the exchange-rate settings -->
                                     </div>
                                     <div class="mt8">
                                         <button type="action" name="%(base.action_currency_form)d" string="Currencies" class="btn-link" icon="east"/>
@@ -186,7 +187,6 @@
                                         <div class="mt8" invisible="terms_type != 'html'">
                                             <button name="action_update_terms" icon="east" type="object" string="Update Terms" class="btn-link"/>
                                         </div>
-                                        <field name="preview_ready" invisible="1"/>
                                         <div class="mt4 ms-1" invisible="not preview_ready">
                                             <a class="btn-link" href="/terms" role="button">
                                                 <i class="oi" data-icon="east"/>
@@ -232,9 +232,9 @@
                                 documentation="/applications/finance/accounting/receivables/customer_payments/online_payment.html">
                                 <field name="module_account_payment"/>
                                 <div class="mt-3 d-flex" invisible="not module_account_payment">
-                                    <field name="link_qr_code" string="Add QR-code link on PDF"/>
+                                    <field name="display_payment_link" string="Add a payment link on PDF"/>
                                     <div>
-                                        <label for="link_qr_code"/><br/>
+                                        <label for="display_payment_link"/><br/>
                                     </div>
                                 </div>
                             </setting>
@@ -255,15 +255,15 @@
                             <setting id="qr_code_invoices_sepa" help="Add a QR-code to your invoices so that your customers can pay instantly with their mobile banking application." string="SEPA QR Codes" company_dependent="1"
                                 documentation="/applications/finance/accounting/receivables/customer_invoices/epc_qr_code.html"
                                 invisible="'SEPA' not in company_country_group_codes">
-                                <field name="qr_code" class="oe_inline"/>
+                                <field name="display_qr_code" class="oe_inline"/>
                             </setting>
                             <setting id="qr_code_invoices" help="Add a QR-code to your invoices so that your customers can pay instantly with their banking application." string="Payment QR Codes" company_dependent="1"
                                 invisible="'SEPA' in company_country_group_codes">
-                                <field name="qr_code" class="oe_inline"/>
+                                <field name="display_qr_code" class="oe_inline"/>
                             </setting>
                         </block>
                         <block title="Vendor Bills" id="account_vendor_bills">
-                            <setting id="autopost_bills" help="Propose to validate bills automatically when AI accuracy is right 3 times in a row for a vendor.">
+                            <setting id="autopost_bills" help="Propose auto-validating bills for a vendor after the AI achieves three consecutive accurate results">
                                 <field name="autopost_bills"/>
                             </setting>
                         </block>
@@ -404,7 +404,6 @@
                                 <field name="restrictive_audit_trail"/>
                             </setting>
                         </block>
-                        <field name="is_account_peppol_eligible" invisible="1"/>
                         <block title="Storno Accounting" id="storno" groups="account.group_account_user" invisible="not display_account_storno">
                             <setting id="enable_storno_accounting" company_dependent="1" help="Use negative numbers to reverse original entries">
                                 <field name="account_storno"/>
@@ -415,10 +414,10 @@
                                 <field name="quick_edit_mode_enabled"/>
                                 <field name="quick_edit_mode" required="quick_edit_mode_enabled" invisible="not quick_edit_mode_enabled"/>
                             </setting>
-                            <setting  id="document_sequence_editable" company_dependent="1" help="The document sequence number is now editable on all documents.">
+                            <setting  id="document_sequence_editable" company_dependent="1" help="The document sequence can be edited on all documents.">
                                 <field name="document_sequence_editable"/>
                             </setting>
-                            <setting  id="set_to_review_documents" company_dependent="1" help="Audit changes made by users whose role is lower than Bookkeeper.">
+                            <setting  id="set_to_review_documents" company_dependent="1" help="Review all modifications made by users with Bookkeeper access rights">
                                 <field name="set_to_review_documents"/>
                             </setting>
                         </block>

@@ -26,6 +26,16 @@ class ProductProduct(models.Model):
     }
     _check_company_domain = models.check_company_domain_parent_of
 
+    @api.model
+    def default_get(self, fields):
+        res = super().default_get(fields)
+        if 'uom_id' in fields and not res.get('uom_id'):
+            # Since uom is required, always fallback on a default (if any) even when the context
+            # gives an empty default value. Delegating to the product template default_get override
+            # as it already handles erroneous `{'default_uom_id': False}` context value.
+            res['uom_id'] = self.env['product.template'].default_get(['uom_id']).get('uom_id', False)
+        return res
+
     # price_extra: catalog extra value only, sum of variant extra attributes
     price_extra = fields.Float(
         'Variant Price Extra', compute='_compute_product_price_extra',
@@ -63,7 +73,7 @@ class ProductProduct(models.Model):
         context={'display_attribute_name': False}
     )
     product_template_variant_value_ids = fields.Many2many(
-        string="Attributes",
+        string="Variant Values",
         comodel_name='product.template.attribute.value',
         relation='product_variant_combination',
         domain=[('attribute_line_id.value_count', '>', 1)],
@@ -79,7 +89,7 @@ class ProductProduct(models.Model):
     combination_indices = fields.Char(compute='_compute_combination_indices', store=True, index=True)
     is_product_variant = fields.Boolean(compute='_compute_is_product_variant')
     extra_uom_ids = fields.Many2many(
-        'uom.uom', string='Extra Packagings', domain="[('id', '!=', uom_id)]",
+        'uom.uom', string='Extra Packagings', ui_domain="[('id', '!=', uom_id)]",
         help="Variant-specific additional packagings for this product which can be used for sales")
 
     standard_price = fields.Float(
@@ -125,7 +135,7 @@ class ProductProduct(models.Model):
         string="Variant Tags",
         comodel_name='product.tag',
         relation='product_tag_product_product_rel',
-        domain="[('id', 'not in', product_tag_ids)]",
+        ui_domain="[('id', 'not in', product_tag_ids)]",
     )
     all_product_tag_ids = fields.Many2many('product.tag', compute='_compute_all_product_tag_ids', search='_search_all_product_tag_ids')
 
@@ -181,6 +191,16 @@ class ProductProduct(models.Model):
     )
 
     catalog_is_in_order = fields.Boolean(search="_search_is_in_catalog_order", store=False)
+
+    _positive_weight = models.Constraint(
+        'CHECK(weight>=0.0)',
+        'Product weight must be positive.'
+    )
+
+    _positive_volume = models.Constraint(
+        'CHECK(volume>=0.0)',
+        'Product volume must be positive.'
+    )
 
     def _search_is_in_catalog_order(self, operator, value):  # noqa: ARG002
         if operator != "in":
@@ -463,6 +483,7 @@ class ProductProduct(models.Model):
             template = product.product_tmpl_id
             if len(template.with_context(active_test=False).product_variant_ids) == 1 and not template.has_configurable_attributes:
                 template.list_price = product.lst_price
+                product.invalidate_recordset(['list_price'])
 
     @api.depends_context('partner_id')
     def _compute_product_code(self):
@@ -567,6 +588,7 @@ class ProductProduct(models.Model):
 
     @api.depends('product_tag_ids', 'additional_product_tag_ids')
     def _compute_all_product_tag_ids(self):
+        (self.product_tag_ids | self.additional_product_tag_ids).fetch(['sequence'])
         for product in self:
             product.all_product_tag_ids = (
                 product.product_tag_ids | product.additional_product_tag_ids
@@ -873,12 +895,12 @@ class ProductProduct(models.Model):
         return imported_product.exists() + products
 
     @api.model
-    def load(self, fields, data):
+    def load(self, fields, data, *, limit=None):
         if 'import_attribute_values' in fields and not self.env.context.get('from_template_import'):
             res = self.env['product.template'].load(fields, data)
             res['ids'] = self.search(Domain('product_tmpl_id', 'in', res['ids'])).ids
             return res
-        return super().load(fields, data)
+        return super().load(fields, data, limit=limit)
 
     @api.model_create_multi
     def create(self, vals_list):
@@ -1021,7 +1043,7 @@ class ProductProduct(models.Model):
             domain = Domain(domain) & Domain('categ_id', 'child_of', self.env.context['search_default_categ_id'])
         return super()._search(domain, *args, **kwargs)
 
-    @api.depends('name', 'default_code', 'product_tmpl_id')
+    @api.depends('name', 'default_code', 'product_tmpl_id', 'purchase_ok')
     @api.depends_context('display_default_code', 'seller_id', 'company_id', 'partner_id', 'formatted_display_name', 'lang')
     def _compute_display_name(self):
 
@@ -1048,7 +1070,8 @@ class ProductProduct(models.Model):
         if partner_ids:
             # prefetch the fields used by the `display_name`
             supplier_info = self.env['product.supplierinfo'].sudo().search_fetch(
-                [('product_tmpl_id', 'in', product_template_ids), ('partner_id', 'in', partner_ids)],
+                [('product_tmpl_id', 'in', product_template_ids), ('partner_id', 'in', partner_ids),
+                 ('product_tmpl_id.purchase_ok', '=', True)],
                 ['product_tmpl_id', 'product_id', 'company_id', 'product_name', 'product_code'],
             )
             supplier_info_by_template = {}
@@ -1146,14 +1169,27 @@ class ProductProduct(models.Model):
     @api.model
     def name_search(self, name='', domain=None, operator='ilike', limit=100):
         if not name:
-            return super().name_search(name, domain, operator, limit)
+            domain = Domain(domain or Domain.TRUE)
+            favorite_products = self.search_fetch(
+                domain & Domain("is_favorite", "=", True), ["display_name"], limit=limit
+            )
+            limit_products = limit and limit - len(favorite_products)
+            products = favorite_products
+            if limit_products is None or limit_products > 0:
+                products |= self.search_fetch(
+                    domain & Domain("is_favorite", "=", False),
+                    ["display_name"],
+                    limit=limit_products,
+                )
+            return [(product.id, product.display_name) for product in products.sudo()]
         # search progressively by the most specific attributes
         positive_operators = ['=', 'ilike', '=ilike', 'like', '=like']
         is_positive = not operator in Domain.NEGATIVE_OPERATORS
         products = self.browse()
         domain = Domain(domain or Domain.TRUE)
         if operator in positive_operators:
-            products = self.search_fetch(domain & Domain('default_code', operator, name), ['display_name'], limit=limit) \
+            code_operator = '=ilike' if operator == 'ilike' else '='
+            products = self.search_fetch(domain & Domain('default_code', code_operator, name), ['display_name'], limit=limit) \
                 or self.search_fetch(domain & Domain('barcode', '=', name), ['display_name'], limit=limit)
         if not products:
             if is_positive:
@@ -1246,7 +1282,7 @@ class ProductProduct(models.Model):
         sellers = self.seller_ids._get_filtered_supplier(self.env.company, self, params)
         return sellers.sorted(lambda s: (s.sequence, -s.min_qty, s.price, s.id))
 
-    def _get_filtered_sellers(self, partner_id=False, quantity=0.0, date=None, uom_id=False, params=False):
+    def _get_filtered_sellers(self, partner_id=False, quantity=0.0, date=None, uom_id=False, params=False, valid=True):
         self.ensure_one()
         if not date:
             date = fields.Date.context_today(self)
@@ -1272,10 +1308,12 @@ class ProductProduct(models.Model):
                 continue
             if seller.product_id and seller.product_id != self:
                 continue
+            if valid and not seller.is_valid:
+                continue
             sellers |= seller
         return sellers
 
-    def _select_seller(self, partner_id=False, quantity=0.0, date=None, uom_id=False, ordered_by='price_discounted', params=False):
+    def _select_seller(self, partner_id=False, quantity=0.0, date=None, uom_id=False, ordered_by='price_discounted', params=False, valid=True):
         # Always sort by discounted price but another field can take the primacy through the `ordered_by` param.
         sort_key = ('price_discounted', 'sequence', 'id')
         if ordered_by != 'price_discounted':
@@ -1292,8 +1330,12 @@ class ProductProduct(models.Model):
                 ),
             }
             return [vals.get(key, record[key]) for key in sort_key]
-        sellers = self._get_filtered_sellers(partner_id=partner_id, quantity=quantity, date=date, uom_id=uom_id, params=params)
-        return sellers.sorted(sort_function)[:1]._get_seller_info()
+        sellers = self._get_filtered_sellers(partner_id=partner_id, quantity=quantity, date=date, uom_id=uom_id, params=params, valid=valid)
+        res = self.env['product.supplierinfo']
+        for seller in sellers:
+            if not res or res.partner_id == seller.partner_id:
+                res |= seller
+        return res.sorted(sort_function)[:1]._get_seller_info()
 
     def _get_product_price_context(self, combination):
         self.ensure_one()
@@ -1353,13 +1395,6 @@ class ProductProduct(models.Model):
             prices[product.id] = price
 
         return prices
-
-    @api.model
-    def get_empty_list_help(self, help_message):
-        self = self.with_context(
-            empty_list_help_document_name=_("product"),
-        )
-        return super().get_empty_list_help(help_message)
 
     def get_product_multiline_description_sale(self, with_display_name=True):
         """Compute a multiline description of this product, in the context of sales
@@ -1433,3 +1468,10 @@ class ProductProduct(models.Model):
 
     def _get_main_uom(self):
         return self.product_tmpl_id._get_main_uom()
+
+    @api.model
+    def search_panel_select_range(self, field_name, **kwargs):
+        result = super().search_panel_select_range(field_name, **kwargs)
+        if field_name == 'categ_id' and self.env.context.get('product_catalog_order_model') and 'values' in result:
+            result['values'].sort(key=lambda v: v.get('display_name', ''))
+        return result

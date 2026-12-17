@@ -68,6 +68,9 @@ class ResUsers(models.Model):
                 # user exists, modify it according to values
                 values.pop('login', None)
                 values.pop('name', None)
+                if partner.tz:
+                    # only keep existing users' tz, new users' tz is overwritten at first login anyway
+                    values.pop('tz', None)
                 partner_user.write(values)
                 if not partner_user.login_date and partner_user._is_internal():
                     partner_user._notify_inviter()
@@ -75,7 +78,7 @@ class ResUsers(models.Model):
             else:
                 # user does not exist: sign up invited user
                 values.update({
-                    'name': partner.name,
+                    'name': values.get('name') or partner.name,
                     'partner_id': partner.id,
                     'email': values.get('email') or values.get('login'),
                 })
@@ -163,7 +166,7 @@ class ResUsers(models.Model):
         """ Generate a new valid link to reset the password. """
         self.ensure_one()
 
-        if not self.env.is_admin:
+        if not (self.env.su or self.env.user._is_admin()):
             raise AccessError(_("Only administrators can generate reset password link."))
         if self.id == self.env.user.id:
             raise UserError(_("You cannot perform this action on your own user."))

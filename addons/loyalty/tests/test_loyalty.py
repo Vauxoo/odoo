@@ -132,20 +132,20 @@ class TestLoyalty(TransactionCase):
             self.assertEqual(sent_mails, create_tmpl)
             sent_mails = self.env["mail.template"]
             # 50 points mail
-            coupon._adjust_points(50, description="test grant")
+            coupon._adjust_points({coupon: 50}, description="test grant")
             self.assertEqual(sent_mails, fifty_tmpl)
             sent_mails = self.env["mail.template"]
             # Check that it does not get sent again
-            coupon._adjust_points(49, description="test grant")
+            coupon._adjust_points({coupon: 49}, description="test grant")
             self.assertFalse(sent_mails)
             # 100 points mail
-            coupon._adjust_points(1, description="test grant")
+            coupon._adjust_points({coupon: 1}, description="test grant")
             self.assertEqual(sent_mails, hundred_tmpl)
             sent_mails = self.env["mail.template"]
             # Reset and go straight to 100 points
-            coupon._adjust_points(-100, description="test grant")
+            coupon._adjust_points({coupon: -100}, description="test grant")
             self.assertFalse(sent_mails)
-            coupon._adjust_points(100, description="test grant")
+            coupon._adjust_points({coupon: 100}, description="test grant")
             self.assertEqual(sent_mails, hundred_tmpl)
 
     def test_loyalty_program_preserve_reward_upon_writing(self):
@@ -258,7 +258,7 @@ class TestLoyalty(TransactionCase):
             {"partner_id": dest_partner.id, "program_id": program.id},
         ])
         for card, points in zip(cards, (10, 20, 30)):
-            card._adjust_points(points, "Initial balance")
+            card._adjust_points({card: points}, "Initial balance")
 
         self.env["base.partner.merge.automatic.wizard"]._merge(
             [partner_1.id, partner_2.id, dest_partner.id], dest_partner
@@ -358,7 +358,7 @@ class TestLoyalty(TransactionCase):
         )
         product = reward.discount_line_product_id
         translations = {"en_US": "Test Discount EN", "fr_FR": "Test Discount FR"}
-        reward.update_field_translations("description", translations)
+        reward._update_field_translations("description", translations)
         product.invalidate_recordset(["name"])
         self.assertEqual(product.with_context(lang="en_US").name, "Test Discount EN")
         self.assertEqual(product.with_context(lang="fr_FR").name, "Test Discount FR")
@@ -379,3 +379,30 @@ class TestLoyalty(TransactionCase):
             5.0,
             "The discount update should be successfully saved to the database.",
         )
+
+    def test_inverse_points_records_balance_difference_in_history(self):
+        """Writing `points`, when importing cards for instance, records the difference
+        between the written balance and the current one in the card's history.
+        """
+        card = self.env["loyalty.card"].create({"program_id": self.program.id, "points": 100})
+        self.env.invalidate_all()
+        self.assertEqual(card.points, 100, "The balance should be stored in the history")
+        self.assertRecordValues(card.history_ids, [{"issued": 100, "used": 0}])
+
+        card.write({"points": 40})
+        self.env.invalidate_all()
+        self.assertEqual(card.points, 40, "The updated balance should be stored in the history")
+        self.assertRecordValues(
+            card.history_ids.sorted("id"), [{"issued": 100, "used": 0}, {"issued": 0, "used": 60}]
+        )
+
+    def test_loyalty_program_copy_with_discount_code(self):
+        program = self.env["loyalty.program"].create({
+            "name": "Test Program",
+            "program_type": "promo_code",
+            "rule_ids": [Command.create({"code": "TEST_CODE"})],
+            "reward_ids": [Command.create({"reward_type": "product"})],
+        })
+        copied_program = program.copy()
+        self.assertTrue(copied_program.rule_ids)
+        self.assertEqual(copied_program.rule_ids.code, "TEST_CODE (copy)")

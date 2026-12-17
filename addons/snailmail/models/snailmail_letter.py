@@ -40,7 +40,7 @@ class SnailmailLetter(models.Model):
 
     user_id = fields.Many2one('res.users', 'Sent by')
     model = fields.Char('Model', required=True)
-    res_id = fields.Integer('Document ID', required=True)
+    res_id = fields.Integer('Document ID', required=True, bigint=True)
     partner_id = fields.Many2one('res.partner', string='Recipient', required=True)
     company_id = fields.Many2one('res.company', string='Company', required=True, readonly=True,
         default=lambda self: self.env.company.id)
@@ -120,7 +120,6 @@ class SnailmailLetter(models.Model):
                 'res_partner_id': letter.partner_id.id,
                 'notification_type': 'snail',
                 'letter_id': letter.id,
-                'is_read': True,  # discard Inbox notification
                 'notification_status': 'ready',
             })
 
@@ -371,8 +370,7 @@ class SnailmailLetter(models.Model):
             return 'sn_error'
 
     def _snailmail_print(self, immediate=True):
-        valid_address_letters = self.filtered(lambda l: l._is_valid_address(l))
-        invalid_address_letters = self - valid_address_letters
+        valid_address_letters, invalid_address_letters = self.partitioned(lambda l: l._is_valid_address(l))
         invalid_address_letters._snailmail_print_invalid_address()
         if valid_address_letters and immediate:
             for letter in valid_address_letters:
@@ -497,13 +495,19 @@ class SnailmailLetter(models.Model):
         return all(record[key] for key in required_keys)
 
     def _get_cover_address_split(self):
-        address_split = self.partner_id.with_context(show_address=True, lang='en_US').display_name.split('\n')
         if self.country_id.code == 'DE':
-            # Germany requires specific address formatting for Pingen
-            if self.street2:
-                address_split[1] = f'{self.street} // {self.street2}'
-            address_split[2] = f'{self.zip} {self.city}'
-        return address_split
+            return self._snailmail_cover_address_split_de()
+        return self.partner_id.with_context(show_address=True, lang='en_US').display_name.split('\n')
+
+    def _snailmail_cover_address_split_de(self):
+        """ Germany requires specific address formatting for Pingen: both street
+        lines on a single line, followed by zip/city. Empty parts are skipped. """
+        address_lines = [
+            ' // '.join(filter(None, [self.street, self.street2])),
+            ' '.join(filter(None, [self.zip, self.city])),
+            self.country_id.with_context(lang='en_US').name,
+        ]
+        return [self.partner_id.with_context(lang='en_US').display_name] + [line for line in address_lines if line]
 
     def _append_cover_page(self, invoice_bin: bytes):
         out_writer = PdfFileWriter()

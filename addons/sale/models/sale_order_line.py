@@ -6,7 +6,9 @@ from markupsafe import Markup
 from odoo import api, fields, models
 from odoo.exceptions import UserError, ValidationError
 from odoo.fields import Command, Domain
-from odoo.tools import float_compare, float_is_zero, format_date, groupby
+from odoo.tools import float_compare, float_is_zero, float_round, format_date, frozendict, groupby
+
+MARGIN_PERCENT_PRECISION = 4
 
 
 class SaleOrderLine(models.Model):
@@ -101,7 +103,7 @@ class SaleOrderLine(models.Model):
         change_default=True,
         ondelete="restrict",
         index="btree_not_null",
-        domain=lambda self: self._domain_product_id(),
+        domain=[("sale_ok", "=", True)],
         check_company=True,
     )
     product_template_id = fields.Many2one(
@@ -113,9 +115,9 @@ class SaleOrderLine(models.Model):
         # previously related='product_id.product_tmpl_id'
         # not anymore since the field must be considered editable for product configurator logic
         # without modifying the related product_id when updated.
-        # magic way to make sure the domain integrates the check_company _domain_product_id logics
-        # despite not being a check_company=True field
-        domain=lambda self: self._fields["product_id"]._description_domain(self.env),
+        # magic way to make sure the domain integrates the product domain, including the
+        # check_company logic despite not being a check_company=True field
+        ui_domain=lambda self: self._fields["product_id"]._description_domain(self.env),
     )
 
     product_template_attribute_value_ids = fields.Many2many(
@@ -163,7 +165,7 @@ class SaleOrderLine(models.Model):
     product_uom_id = fields.Many2one(
         comodel_name="uom.uom",
         string="Unit",
-        domain="[('id', 'in', allowed_uom_ids)] if allowed_uom_ids or mandatory_product else []",
+        ui_domain="[('id', 'in', allowed_uom_ids)] if allowed_uom_ids or mandatory_product else []",
         compute="_compute_product_uom_id",
         store=True,
         readonly=False,
@@ -180,9 +182,9 @@ class SaleOrderLine(models.Model):
         string="Linked Order Line",
         comodel_name="sale.order.line",
         ondelete="cascade",
-        domain="[('order_id', '=', order_id)]",
+        ui_domain="[('order_id', '=', order_id)]",
         copy=False,
-        index=True,
+        index="btree_not_null",
     )
     linked_line_ids = fields.One2many(
         string="Linked Order Lines", comodel_name="sale.order.line", inverse_name="linked_line_id"
@@ -208,7 +210,7 @@ class SaleOrderLine(models.Model):
         precompute=True,
         context={"active_test": False, "hide_original_tax_ids": True},
         check_company=True,
-        domain="[('type_tax_use', '=', 'sale'), ('country_id', '=', tax_country_id)]",
+        ui_domain="[('type_tax_use', '=', 'sale'), ('country_id', '=', tax_country_id)]",
     )
     document_tax_mode = fields.Selection(related="order_id.document_tax_mode")
 
@@ -231,7 +233,7 @@ class SaleOrderLine(models.Model):
     discount = fields.Float(
         string="Discount (%)",
         compute="_compute_discount",
-        digits="Discount",
+        min_display_digits="Discount",
         store=True,
         readonly=False,
         precompute=True,
@@ -257,6 +259,36 @@ class SaleOrderLine(models.Model):
         compute="_compute_price_reduce_taxinc",
         store=True,
         precompute=True,
+    )
+
+    margin = fields.Float(
+        string="Margin",
+        min_display_digits="Product Price",
+        compute="_compute_margin",
+        precompute=True,
+        store=True,
+        readonly=False,
+        copy=False,
+        groups="base.group_user",
+    )
+    margin_percent = fields.Float(
+        string="Margin (%)",
+        compute="_compute_margin_percent",
+        precompute=True,
+        store=True,
+        readonly=False,
+        copy=False,
+        groups="base.group_user",
+    )
+    purchase_price = fields.Float(
+        string="Unit Cost",
+        min_display_digits="Product Price",
+        compute="_compute_purchase_price",
+        precompute=True,
+        store=True,
+        readonly=False,
+        copy=False,
+        groups="base.group_user",
     )
 
     customer_lead = fields.Integer(
@@ -323,6 +355,10 @@ class SaleOrderLine(models.Model):
 
     analytic_line_ids = fields.One2many(
         comodel_name="account.analytic.line", inverse_name="so_line", string="Analytic lines"
+    )
+    # precomputed as the amounts, which are precomputed, read it to prepare the tax base lines
+    analytic_distribution = fields.Json(
+        compute="_compute_analytic_distribution", store=True, precompute=True
     )
 
     invoice_lines = fields.Many2many(
@@ -407,7 +443,7 @@ class SaleOrderLine(models.Model):
         readonly=True,
     )
     company_price_include = fields.Selection(related="company_id.account_price_include")
-    sale_line_warn_msg = fields.Text(compute="_compute_sale_line_warn_msg")
+    sale_line_warn_msg = fields.Text(related="product_id.sale_line_warn_msg")
 
     # Section-related fields
     parent_id = fields.Many2one(
@@ -419,6 +455,7 @@ class SaleOrderLine(models.Model):
     collapse_composition = fields.Boolean(
         string="Collapse Composition", copy=True, default=False
     )  # Whether this section's lines will be hidden in reports and in the portal.
+    line_number_offset = fields.Integer(compute="_compute_line_number_offset")
 
     mandatory_product = fields.Boolean(
         string="Is Product Mandatory", compute="_compute_mandatory_product"
@@ -469,9 +506,6 @@ class SaleOrderLine(models.Model):
                 name = f"{name} {additional_name}"
             so_line.display_name = name
 
-    def _domain_product_id(self):
-        return [("sale_ok", "=", True)]
-
     @api.depends("product_id")
     def _compute_product_template_id(self):
         for line in self:
@@ -481,8 +515,8 @@ class SaleOrderLine(models.Model):
         if operator in Domain.NEGATIVE_OPERATORS:
             return NotImplemented
         domain = Domain("product_id.product_tmpl_id", operator, value)
-        if operator == 'in' and False in value:  # relation may be falsy
-            domain |= Domain('product_id', '=', False)
+        if operator == "in" and False in value:  # relation may be falsy
+            domain |= Domain("product_id", "=", False)
         return domain
 
     @api.depends("product_id")
@@ -654,24 +688,31 @@ class SaleOrderLine(models.Model):
                 line.label = line.name
                 continue
 
-            product_with_lang = line.product_id.with_context(lang=line.order_id._get_lang())
+            product_display_name = line.with_context(
+                lang=line.order_id._get_lang()
+            )._get_product_display_name()
             if not line.name:
-                line.label = product_with_lang.display_name
-            elif line.name.splitlines()[0] == product_with_lang.display_name:
+                line.label = product_display_name
+            elif line.name.splitlines()[0] == product_display_name:
                 # If description already holds the product name, use it as label
                 line.label = line.name
             else:
-                line.label = product_with_lang.display_name + "\n" + line.name
+                line.label = product_display_name + "\n" + line.name
 
     def _inverse_label(self):
         for line in self:
             if line.product_id and line.label:
-                display_name = line.product_id.with_context(
+                product_display_name = line.with_context(
                     lang=line.order_id._get_lang()
-                ).display_name
-                line.name = line.label.removeprefix(display_name).removeprefix("\n")
+                )._get_product_display_name()
+                line.name = line.label.removeprefix(product_display_name).removeprefix("\n")
             else:
                 line.name = line.label
+
+    def _get_product_display_name(self):
+        """Get the product display name for this sale order line."""
+        self.ensure_one()
+        return self.product_id.display_name
 
     @api.depends("display_type", "product_id")
     def _compute_product_uom_qty(self):
@@ -689,14 +730,6 @@ class SaleOrderLine(models.Model):
                 line.product_uom_id = unit_uom
             else:
                 line.product_uom_id = line.product_id.uom_id
-
-    @api.depends("product_id.sale_line_warn_msg")
-    def _compute_sale_line_warn_msg(self):
-        has_warning_group = self.env.user.has_group("sale.group_warning_sale")
-        for line in self:
-            line.sale_line_warn_msg = (
-                line.product_id.sale_line_warn_msg if has_warning_group else ""
-            )
 
     @api.depends("product_id")
     def _compute_allowed_uom_ids(self):
@@ -870,7 +903,7 @@ class SaleOrderLine(models.Model):
 
         pricelist_price = self._get_pricelist_price()
 
-        if not self.pricelist_item_id._show_discount():
+        if not self.pricelist_item_id.is_plain_discount:
             # No pricelist rule found => no discount from pricelist
             return pricelist_price
 
@@ -957,37 +990,13 @@ class SaleOrderLine(models.Model):
         # Compute the combo product's price.
         combo_line = self._get_linked_line()
         combo_product_price = combo_line._get_display_price_ignore_combo()
-        # Compute the combos' base prices.
-        combo_base_prices = {
-            combo_id: combo_id.currency_id._convert(
-                from_amount=combo_id.base_price,
-                to_currency=self.currency_id,
-                company=self.company_id,
-                date=self.order_id.date_order,
-            )
-            for combo_id in combo_line.product_template_id.sudo().combo_ids
-        }
-        total_combo_base_price = sum(combo_base_prices.values())
-        # Compute the prorated combo prices. When all combos have a zero base price, prorating by
-        # base price would assign the whole combo product's price to a single combo (via
-        # combo_price_delta below), making one combo item show the full price while the others
-        # show 0. Distribute the price evenly instead.
-        if total_combo_base_price:
-            combo_prices = {
-                combo_id: self.currency_id.round(
-                    base_price * combo_product_price / total_combo_base_price
-                )
-                for (combo_id, base_price) in combo_base_prices.items()
-            }
-        else:
-            even_share = self.currency_id.round(combo_product_price / len(combo_base_prices))
-            combo_prices = {combo_id: even_share for combo_id in combo_base_prices}
-        # Compute the delta between the combo product's price and the sum of its combo prices.
-        # Ideally, this should be 0, but division in python isn't perfect, so we may need to adjust
-        # the combo prices to make the delta 0.
-        combo_price_delta = combo_product_price - sum(combo_prices.values())
-        if combo_price_delta:
-            combo_prices[combo_line.product_template_id.sudo().combo_ids[-1]] += combo_price_delta
+        combo_prices = self.env["product.template"]._get_combo_choice_prices(
+            combo_line.product_template_id,
+            combo_product_price,
+            self.currency_id,
+            self.company_id,
+            self.order_id.date_order,
+        )
         # Add the extra price of this combo item, as well as the extra prices of any `no_variant`
         # attributes to the combo price.
         extra_price = self.combo_item_id.currency_id._convert(
@@ -1003,12 +1012,12 @@ class SaleOrderLine(models.Model):
 
     @api.depends("product_id", "product_uom_id", "product_uom_qty")
     def _compute_discount(self):
-        discount_enabled = self.env["product.pricelist.item"]._is_discount_feature_enabled()
+        discount_precision = self.env["decimal.precision"].precision_get("Discount")
         for line in self:
             if not line.product_id or line.display_type:
                 line.discount = 0.0
 
-            if not (line.order_id.pricelist_id and discount_enabled and line.product_uom_id):
+            if not (line.order_id.pricelist_id and line.product_uom_id):
                 continue
 
             if line.combo_item_id:
@@ -1017,7 +1026,7 @@ class SaleOrderLine(models.Model):
 
             line.discount = 0.0
 
-            if not line.pricelist_item_id._show_discount():
+            if not line.pricelist_item_id.is_plain_discount:
                 # No pricelist rule was found for the product
                 # therefore, the pricelist didn't apply any discount/change
                 # to the existing sales price.
@@ -1032,7 +1041,7 @@ class SaleOrderLine(models.Model):
                 if (discount > 0 and base_price > 0) or (discount < 0 and base_price < 0):
                     # only show negative discounts if price is negative
                     # otherwise it's a surcharge which shouldn't be shown to the customer
-                    line.discount = discount
+                    line.discount = float_round(discount, precision_digits=discount_precision)
 
     def _prepare_base_line_for_taxes_computation(self, **kwargs):
         """Convert the current record to a dictionary in order to use the generic taxes computation
@@ -1067,12 +1076,9 @@ class SaleOrderLine(models.Model):
 
     @api.depends("product_uom_qty", "discount", "price_unit", "tax_ids", "document_tax_mode")
     def _compute_amount(self):
-        AccountTax = self.env["account.tax"]
         for line in self:
-            company = line.company_id or self.env.company
             base_line = line._prepare_base_line_for_taxes_computation()
-            AccountTax._add_tax_details_in_base_line(base_line, company)
-            AccountTax._round_base_lines_tax_details([base_line], company)
+            line._get_taxed_base_line(base_line)
             line.price_subtotal = base_line["tax_details"]["total_excluded_currency"]
             line.price_total = base_line["tax_details"]["total_included_currency"]
             line.price_tax = line.price_total - line.price_subtotal
@@ -1090,6 +1096,40 @@ class SaleOrderLine(models.Model):
             line.price_reduce_taxinc = (
                 line.price_total / line.product_uom_qty if line.product_uom_qty else 0.0
             )
+
+    @api.depends("product_id", "company_id", "currency_id", "product_uom_id")
+    def _compute_purchase_price(self):
+        for line in self:
+            if not line._is_product_line():
+                line.purchase_price = 0.0
+                continue
+            if line.product_id:
+                line = line.with_company(line.company_id)
+
+                # Convert the cost to the line UoM
+                product_cost = line.product_id.uom_id._compute_price(
+                    line.product_id.standard_price, line.product_uom_id
+                )
+
+                line.purchase_price = line._convert_to_sol_currency(
+                    product_cost, line.product_id.cost_currency_id
+                )
+
+    @api.depends("price_subtotal", "product_uom_qty", "purchase_price")
+    def _compute_margin(self):
+        for line in self:
+            total_cost = line.purchase_price * line._get_product_qty()
+            line.margin = line._get_subtotal() - total_cost
+
+    @api.depends("margin")
+    def _compute_margin_percent(self):
+        for line in self:
+            if line_subtotal := line._get_subtotal():
+                line.margin_percent = float_round(
+                    line.margin / line_subtotal, precision_digits=MARGIN_PERCENT_PRECISION
+                )
+            else:
+                line.margin_percent = None
 
     @api.depends("product_id", "company_id")
     def _compute_customer_lead(self):
@@ -1294,11 +1334,29 @@ class SaleOrderLine(models.Model):
     def _prepare_qty_invoiced(self):
         invoiced_qties = defaultdict(float)
         for line in self:
-            for invoice_line in line._get_invoice_lines():
+            invoice_lines = line._get_invoice_lines()
+            for invoice_line in invoice_lines:
                 if (
                     invoice_line.move_id.state != "cancel"
                     or invoice_line.move_id.payment_state == "invoicing_legacy"
                 ) and line._affects_qty_invoiced(invoice_line):
+                    if line.is_downpayment:
+                        if not line.currency_id.is_zero(
+                            sum(
+                                invoice_lines.filtered(
+                                    lambda l: (
+                                        l.move_id.state != "cancel"
+                                        or l.move_id.payment_state == "invoicing_legacy"
+                                    )
+                                ).mapped("balance")
+                            )
+                        ):
+                            invoiced_qties[line] = 1
+                            line.qty_invoiced = 1
+                        else:
+                            invoiced_qties[line] = 0
+                            line.qty_invoiced = 0
+                        continue
                     invoice_qty = invoice_line.product_uom_id._compute_quantity(
                         invoice_line.quantity, line.product_uom_id, round=False
                     )
@@ -1511,7 +1569,7 @@ class SaleOrderLine(models.Model):
                 price_subtotal = 0.0
                 uom_qty_to_consider = (
                     line.qty_delivered
-                    if line.product_id.invoice_policy == "delivery"
+                    if line.invoice_policy == "delivery"
                     else line.product_uom_qty
                 )
                 price_reduce = line.price_unit * (1 - (line.discount or 0.0) / 100.0)
@@ -1563,17 +1621,54 @@ class SaleOrderLine(models.Model):
             line.untaxed_amount_to_invoice = amount_to_invoice
 
     @api.depends(
-        "discount", "price_total", "product_uom_qty", "qty_invoiced_posted"
+        "discount",
+        "price_total",
+        "product_uom_qty",
+        "qty_invoiced_posted",
+        "qty_delivered",
+        "invoice_policy",
+        "document_tax_mode",
+        "tax_ids",
     )
+    @api.depends_context("credit_limit")
     def _compute_amount_to_invoice(self):
+        if self.env.context.get("credit_limit"):
+            # Computation for credit limit.
+            for line in self:
+                if line.product_uom_qty:
+                    # The ordered quantity is what the customer committed to, delivered or not.
+                    qty_to_invoice = line.product_uom_qty - line.qty_invoiced_posted
+                    unit_price_total = line.price_total / line.product_uom_qty
+                    line.amount_to_invoice = unit_price_total * qty_to_invoice
+                else:
+                    line.amount_to_invoice = 0.0
+            return
+
+        # Computation for displaying the amount to invoice.
+        precision = self.env["decimal.precision"].precision_get("Product Unit")
         for line in self:
-            if line.product_uom_qty:
-                # The ordered quantity is what the customer committed to, delivered or not.
-                qty_to_invoice = line.product_uom_qty - line.qty_invoiced_posted
-                unit_price_total = line.price_total / line.product_uom_qty
-                line.amount_to_invoice = unit_price_total * qty_to_invoice
-            else:
-                line.amount_to_invoice = 0.0
+            uom_qty_to_consider = (
+                line.qty_delivered
+                if line.product_id.invoice_policy == "delivery"
+                else line.product_uom_qty
+            )
+            qty_to_invoice = uom_qty_to_consider - line.qty_invoiced_posted
+
+            # For standard down payments, both invoice lines (+1 and -1) are linked to
+            # the SO line, giving qty_invoiced_posted = 0 and qty_to_invoice = 0.
+            # In some flows (e.g. POS), only the deduction line (-1) is linked, giving
+            # qty_invoiced_posted = -1 and qty_to_invoice = 1, which would incorrectly
+            # add the down payment amount to amount_to_invoice.
+            if float_is_zero(qty_to_invoice, precision_digits=precision) or (
+                line.is_downpayment and line.qty_invoiced_posted < 0
+            ):
+                line.amount_to_invoice = 0
+                continue
+
+            base_line = line._prepare_base_line_for_taxes_computation()
+            base_line["quantity"] = qty_to_invoice
+            line._get_taxed_base_line(base_line)
+            line.amount_to_invoice = base_line["tax_details"]["total_included_currency"]
 
     @api.depends("price_unit", "qty_invoiced_at_date", "qty_delivered_at_date")
     @api.depends_context("accrual_entry_date")
@@ -1589,20 +1684,25 @@ class SaleOrderLine(models.Model):
         ones currently out of sync, or that were out of sync as of `date` but have since been
         settled (nothing left to accrue today). Extended by `sale_stock`, which can also detect
         a delivery-side mismatch via stock moves.
+        Lines with an accrual entry still active as of `date` are left out,
+        their mismatch was already accounted for.
         """
         domain = Domain([
             ("state", "=", "sale"),
             ("display_type", "=", False),
             ("is_downpayment", "=", False),
             ("product_id.type", "!=", "combo"),
-            # Lines with an accrual entry that's still standing (posted, not yet reversed or
-            # cancelled) already have their accrual accounted for: excluded until it isn't.
-            (
-                "accrual_move_ids",
-                "not any",
-                [("state", "=", "posted"), ("reversal_move_ids", "=", False)],
-            ),
         ])
+        accrual_entry_date = (
+            date
+            or fields.Date.to_date(self.env.context.get("accrual_entry_date"))
+            or fields.Date.context_today(self)
+        )
+        domain &= Domain(
+            "accrual_move_ids",
+            "any" if self.env.context.get("already_accrued") else "not any",
+            self.env["account.move"]._get_active_accrual_domain(accrual_entry_date),
+        )
         if date:
             domain &= Domain.OR([
                 [("qty_to_invoice", "!=", 0)],
@@ -1635,7 +1735,10 @@ class SaleOrderLine(models.Model):
         if not date:
             date = fields.Date.to_date(self.env.context.get("accrual_entry_date"))
         accrual_entry_date = date or fields.Date.context_today(self)
-        domain = self._get_accrual_domain(accrual_entry_date)
+        # The date is also put in the context for the stock overrides using no date in _get_accrual_domain
+        domain = self.with_context(
+            accrual_entry_date=fields.Date.to_string(accrual_entry_date)
+        )._get_accrual_domain(accrual_entry_date)
         if extra_domain:
             domain &= extra_domain
         order_lines = self.env["sale.order.line"].search(domain)
@@ -1652,16 +1755,19 @@ class SaleOrderLine(models.Model):
 
     @api.depends("order_id.partner_id", "product_id")
     def _compute_analytic_distribution(self):
+        cache = {}
         for line in self:
             if not line.display_type:
-                distribution = line.env["account.analytic.distribution.model"]._get_distribution({
+                arguments = frozendict({
                     "product_id": line.product_id.id,
                     "product_categ_id": line.product_id.categ_id.id,
                     "partner_id": line.order_id.partner_id.id,
                     "partner_category_id": line.order_id.partner_id.category_id.ids,
                     "company_id": line.company_id.id,
                 })
-                line.analytic_distribution = distribution or line.analytic_distribution
+                if arguments not in cache:
+                    cache[arguments] = line.env["account.analytic.distribution.model"]._get_distribution(arguments)
+                line.analytic_distribution = cache[arguments] or line.analytic_distribution
 
     @api.depends("product_id", "state", "qty_invoiced", "qty_delivered")
     def _compute_product_updatable(self):
@@ -1704,6 +1810,22 @@ class SaleOrderLine(models.Model):
                 elif line in sale_order_lines:
                     line.parent_id = last_sub or last_section
 
+    def _compute_line_number_offset(self):
+        sale_order_lines = set(self)
+        for order, lines in self.grouped("order_id").items():
+            lines.line_number_offset = 0
+            if not order.show_sol_numbers:
+                continue
+            line_count = 0
+            for line in order.order_line.sorted("sequence"):
+                if line in sale_order_lines:
+                    line.line_number_offset = line_count
+                if line.display_type == "line_section" or not (
+                    line.parent_id.collapse_composition
+                    or line.parent_id.parent_id.collapse_composition
+                ):
+                    line_count += 1
+
     def _compute_mandatory_product(self):
         self.mandatory_product = (
             self.env["ir.config_parameter"].sudo().get_bool("sale.mandatory_product")
@@ -1725,6 +1847,12 @@ class SaleOrderLine(models.Model):
                 line.section_uom_id = default_uom_id
             else:
                 line.section_uom_id = False
+
+    def _get_taxed_base_line(self, base_line):
+        company = self.company_id or self.env.company
+        AccountTax = self.env["account.tax"]
+        AccountTax._add_tax_details_in_base_line(base_line, company)
+        AccountTax._round_base_lines_tax_details([base_line], company)
 
     # === CONSTRAINT METHODS ===#
 
@@ -1778,6 +1906,40 @@ class SaleOrderLine(models.Model):
         from resetting it.
         """
         self._inverse_label()
+
+    @api.onchange("margin")
+    def _onchange_margin(self):
+        if not (product_qty := self._get_product_qty()):
+            # Nothing to do, write method raises UserError if quantity is below delivered quantity.
+            return
+        computed_margin = self._get_subtotal() - self.purchase_price * product_qty
+        if not self.currency_id.compare_amounts(computed_margin, self.margin):
+            # Nothing to do, onchange was triggered because of the compute
+            return
+        if not (discount := self._get_discount()):
+            raise UserError(
+                self.env._("You cannot change the margin of a line with a 100% discount.")
+            )
+        margin_per_qty = self.margin / product_qty
+        computed_price = (margin_per_qty + self.purchase_price) / discount
+        self._set_price_incl_taxes(computed_price)
+
+    @api.onchange("margin_percent")
+    def _onchange_margin_percent(self):
+        subtotal = self._get_subtotal()
+        if not subtotal or not float_compare(
+            self.margin_percent, self.margin / subtotal, precision_digits=MARGIN_PERCENT_PRECISION
+        ):
+            # Nothing to do, onchange triggered because of the compute
+            return
+        if self.purchase_price != 0 and self.margin_percent == 1:
+            raise UserError(
+                self.env._("If the cost is not 0, it is not possible to set the margin to 100%")
+            )
+        if self.margin_percent != 1:
+            discount = self._get_discount()
+            computed_price = (self.purchase_price) / ((1 - self.margin_percent) * discount)
+            self._set_price_incl_taxes(computed_price)
 
     # === CRUD METHODS ===#
 
@@ -2210,6 +2372,60 @@ class SaleOrderLine(models.Model):
         self.ensure_one()
         return self.price_unit * (1 - (self.discount or 0.0) / 100.0)
 
+    def _get_subtotal(self):
+        """Return subtotal of line, used for margin calculations.
+        When line is added to order from delivery, consider delivered quantity instead.
+
+        :rtype: float
+        :returns: Subtotal of the order line.
+        """
+        self.ensure_one()
+        if self.qty_delivered and not self.product_uom_qty:
+            return self.price_unit * self.qty_delivered
+        return self.price_subtotal
+
+    def _get_product_qty(self):
+        """Return the quantity used for margin calculations.
+        When line is added to order from delivery consider `qty_delivered` instead.
+
+        :rtype: int
+        :returns: Quantity to be considered on the current line.
+        """
+        self.ensure_one()
+        if self.qty_delivered and not self.product_uom_qty:
+            return self.qty_delivered
+        return self.product_uom_qty
+
+    def _get_discount(self):
+        """Return the discount that will be applied on the order line.
+
+        :rtype: float
+        :returns: Discount applied on the order line.
+        """
+        self.ensure_one()
+        return 1 - self.discount / 100
+
+    def _set_price_incl_taxes(self, price):
+        """Update the line price considering taxes that should be applied on.
+        When margin is changed, make sure that included taxes are taken into account when updating
+        the unit price.
+
+        :param float price: The price value to assign.
+        """
+        self.ensure_one()
+        base_line = self._prepare_base_line_for_taxes_computation(
+            quantity=1, discount=0, price_unit=price, special_mode="total_excluded"
+        )
+        company = self.company_id or self.env.company
+        self.env["account.tax"]._add_tax_details_in_base_line(base_line, company)
+        self.env["account.tax"]._round_base_lines_tax_details([base_line], company)
+        tax_details = base_line["tax_details"]
+        self.price_unit = tax_details["raw_total_excluded_currency"] + sum(
+            tax_data["raw_tax_amount_currency"]
+            for tax_data in tax_details["taxes_data"]
+            if tax_data["original_price_include"]
+        )
+
     def _is_product_line(self):
         """Return whether it is a product line.
 
@@ -2240,7 +2456,7 @@ class SaleOrderLine(models.Model):
 
     @api.model
     def _date_in_the_past(self):
-        if not "accrual_entry_date" in self.env.context:
+        if "accrual_entry_date" not in self.env.context:
             return False
         accrual_date = fields.Date.from_string(self.env.context["accrual_entry_date"])
         return accrual_date and accrual_date < fields.Date.context_today(self)

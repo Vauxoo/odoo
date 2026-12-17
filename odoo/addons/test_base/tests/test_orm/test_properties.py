@@ -25,7 +25,7 @@ class TestPropertiesMixin(TransactionCase):
 
         cls.test_user = cls.env['res.users'].create({
             'name': 'Test',
-            'login': 'test',
+            'login': 'test user',
             'company_id': cls.env.company.id,
         })
 
@@ -116,7 +116,7 @@ class TestPropertiesMixin(TransactionCase):
         return field._list_to_dict(read_value)
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class PropertiesCase(TestPropertiesMixin):
 
     @mute_logger('odoo.sql_db')
@@ -218,6 +218,62 @@ class PropertiesCase(TestPropertiesMixin):
         with self.assertRaises(ValueError):
             # missing 'type'
             self.message_1.attributes = [{'name': 'name', 'definition_changed': True}]
+
+    def test_properties_definition_copy(self):
+        """ The copy of a container keeps its definition, with new property names. """
+        discussion_copy = self.discussion_1.copy()
+
+        definition = self.discussion_1.attributes_definition
+        definition_copy = discussion_copy.attributes_definition
+        self.assertEqual(len(definition_copy), len(definition))
+
+        names = {d['name'] for d in definition}
+        names_copy = {d['name'] for d in definition_copy}
+        self.assertEqual(len(names_copy), len(definition))
+        self.assertFalse(names & names_copy, 'The property names must not be shared')
+
+        for property_definition, property_definition_copy in zip(definition, definition_copy):
+            self.assertEqual(
+                {k: v for k, v in property_definition.items() if k != 'name'},
+                {k: v for k, v in property_definition_copy.items() if k != 'name'},
+            )
+
+        # the original definition is untouched
+        self.assertEqual({d['name'] for d in self.discussion_1.attributes_definition}, names)
+
+        # the copy is not mixed up with the original container
+        message = self.env['test_orm.message'].create({
+            'name': 'Test Message',
+            'discussion': discussion_copy.id,
+            'author': self.user.id,
+        })
+        self.assertEqual(set(message.attributes), {d['name'] for d in definition_copy if 'default' in d})
+        self.assertFalse(names & set(message.attributes))
+
+    def test_properties_definition_copy_children(self):
+        """ The children copied with their container have the new properties. """
+        discussion_copy = self.discussion_1.copy()
+        self.assertTrue(self.discussion_1.messages, "The test needs messages to copy")
+        self.assertEqual(len(discussion_copy.messages), len(self.discussion_1.messages))
+
+        names = {d['name'] for d in self.discussion_1.attributes_definition}
+        names_copy = {d['name'] for d in discussion_copy.attributes_definition}
+        self.assertTrue(names_copy, "The test needs properties to copy")
+        self.assertFalse(names & names_copy)
+
+        messages_names = [
+            {p['name'] for p in message_copy.read(['attributes'])[0]['attributes']}
+            for message_copy in discussion_copy.messages
+        ]
+        self.assertTrue(any(messages_names), "No copied message has any property")
+        for message_names in messages_names:
+            # the copied messages follow the definition of the copied discussion
+            self.assertEqual(message_names, names_copy)
+        # the original messages are untouched
+        self.assertEqual(
+            {p['name'] for p in self.message_1.read(['attributes'])[0]['attributes']},
+            names,
+        )
 
     def test_properties_field_parameters_raised(self):
         # check that the keys not valid for the given type are raised
@@ -325,6 +381,12 @@ class PropertiesCase(TestPropertiesMixin):
             ''' SELECT "test_orm_message"."id",
                        "test_orm_message"."discussion",
                        "test_orm_message"."body",
+                       "test_orm_message"."subject",
+                       "test_orm_message"."code",
+                       "test_orm_message"."score",
+                       "test_orm_message"."reference_id",
+                       "test_orm_message"."content",
+                       "test_orm_message"."state",
                        "test_orm_message"."author",
                        "test_orm_message"."name",
                        "test_orm_message"."important",
@@ -824,7 +886,7 @@ class PropertiesCase(TestPropertiesMixin):
 
         # remove the partner on message 2
         self.partner.unlink()
-        with self.assertQueryCount(4):
+        with self.assertQueryCount(2):
             # 1 query to read the field
             # 1 query to read the definition
             # 2 queries to check if the many2one still exists / display_name
@@ -837,7 +899,7 @@ class PropertiesCase(TestPropertiesMixin):
         }]
         self.partner_2.unlink()
 
-        with self.assertQueryCount(4):
+        with self.assertQueryCount(1):
             value = self.message_2.read(['attributes'])
             value = value[0]['attributes']
             self.assertFalse(value[1]['value'])
@@ -1291,12 +1353,12 @@ class PropertiesCase(TestPropertiesMixin):
             self.assertEqual(attributes[0]['value'], name_get(partners[:10]))
 
         partners[:5].unlink()
-        with self.assertQueryCount(5):
+        with self.assertQueryCount(1):
             attributes = self.message_1.read(['attributes'])[0]['attributes']
             self.assertEqual(attributes[0]['value'], name_get(partners[5:10]))
 
         partners[5].unlink()
-        with self.assertQueryCount(5):
+        with self.assertQueryCount(1):
             properties = self.message_1.read(['attributes'])[0]['attributes']
         self.assertEqual(properties[0]['value'], name_get(partners[6:10]))
 
@@ -1412,6 +1474,7 @@ class PropertiesCase(TestPropertiesMixin):
         self.assertEqual(message['attributes']['my_tags'], tags)
 
     def test_properties_field_performance(self):
+        id_type = self.env.registry.id_column_type[0]
         self.env.invalidate_all()
         with self.assertQueryCount(5):
             # read to put the partner name in cache
@@ -1420,11 +1483,11 @@ class PropertiesCase(TestPropertiesMixin):
         with self.assertQueryCount(0, msg='Must read value from cache'):
             self.message_1.attributes
 
-        expected = ["""
+        expected = [f"""
             UPDATE "test_orm_message"
             SET "attributes" = "__tmp"."attributes"::"jsonb",
                 "write_date" = "__tmp"."write_date"::"timestamp",
-                "write_uid" = "__tmp"."write_uid"::"int4"
+                "write_uid" = "__tmp"."write_uid"::"{id_type}"
             FROM (VALUES %s) AS "__tmp"("id", "attributes", "write_date", "write_uid")
             WHERE "test_orm_message"."id" = "__tmp"."id"
         """]
@@ -1667,6 +1730,15 @@ class PropertiesCase(TestPropertiesMixin):
         values = email.message.read(['attributes'])
         self.assertEqual(values[0]['attributes'][0]['value'], 'red')
 
+    def test_properties_inherits_existing_parent(self):
+        """ Creating a record inheriting from an existing parent keeps the
+        property values of the parent. """
+        values = self.message_1.read(['attributes'])[0]['attributes']
+        self.assertTrue(any(prop['value'] for prop in values))
+        self.env['test_orm.emailmessage'].create({'message': self.message_1.id})
+        self.message_1.invalidate_recordset()
+        self.assertEqual(self.message_1.read(['attributes'])[0]['attributes'], values)
+
     def test_properties_server_action_path_traversal(self):
         email = self.env['test_orm.emailmessage'].create({
             'discussion': self.discussion_1.id,
@@ -1708,18 +1780,18 @@ class PropertiesCase(TestPropertiesMixin):
         action.update_path = 'attributes.discussion_color_code'
         action.value = 'green'
         self.assertEqual(email['attributes']['discussion_color_code'], 'red')
-        action.with_context(active_id=email.id).run()
+        action.with_context(active_model='test_orm.emailmessage', active_id=email.id).run()
         self.assertEqual(email['attributes']['discussion_color_code'], 'green')
 
         action.update_path = 'attributes.discussion_color_size'
         action.value = 'large'
         self.assertEqual(email['attributes']['discussion_color_size'], 'small')
-        action.with_context(active_id=email.id).run()
+        action.with_context(active_model='test_orm.emailmessage', active_id=email.id).run()
         self.assertEqual(email['attributes']['discussion_color_size'], 'large')
 
         action.update_path = 'attributes.discussion_color_partner_ids'
         action.resource_ref = self.partner_2
-        action.with_context(active_id=email.id).run()
+        action.with_context(active_model='test_orm.emailmessage', active_id=email.id).run()
         self.assertEqual(email['attributes']['discussion_color_partner_ids'], self.partner_2)
 
     def test_getitem_property(self):
@@ -1807,7 +1879,21 @@ class PropertiesCase(TestPropertiesMixin):
             messages[0]['attributes']['many2many']
             messages[1]['attributes']['many2many']
 
+    def test_properties_definition_export_import(self):
+        """ The exported definition is the JSON the import reads back. """
+        definition = self.discussion_1.attributes_definition
+        [[exported]] = self.discussion_1.export_data(['attributes_definition'])['datas']
+        self.assertEqual(json.loads(exported), definition)
 
+        discussion = self.env['test_orm.discussion'].browse(
+            self.env['test_orm.discussion'].load(
+                ['name', 'attributes_definition'], [['Imported', exported]],
+            )['ids'],
+        )
+        self.assertEqual(discussion.attributes_definition, definition)
+
+
+@tagged('at_install', '-post_install')
 class PropertiesSearchCase(TransactionExpressionCase, TestPropertiesMixin):
     @classmethod
     def setUpClass(cls):

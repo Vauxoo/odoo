@@ -17,6 +17,7 @@ export default class IndexedDB {
         this.dialog = dialog;
         this._isReconnecting = false;
         this._reloadDialogShown = false;
+        this._isClosing = false;
         this.databaseEventListener(whenReady);
     }
 
@@ -93,6 +94,7 @@ export default class IndexedDB {
             if (needsUpgrade) {
                 const newVersion = this.db.version + 1;
                 this.db.close();
+                this.db = null;
                 this.dbVersion = newVersion;
 
                 logPosMessage(
@@ -106,6 +108,7 @@ export default class IndexedDB {
                 return;
             }
 
+            this._isClosing = false;
             this._setupVisibilityProbe();
             logPosMessage(
                 "IndexedDB",
@@ -141,7 +144,6 @@ export default class IndexedDB {
 
         // Batch processing for large arrays to avoid performance issues
         // or transaction failures due to large data sets
-        const results = [];
         for (let i = 0; i < arrData.length; i += BATCH_SIZE) {
             let timeoutId;
             let finished = false;
@@ -150,8 +152,7 @@ export default class IndexedDB {
             const transaction = this.getNewTransaction([storeName], "readwrite");
 
             if (!transaction) {
-                results.push(Promise.resolve("Transaction could not be created"));
-                continue;
+                return;
             }
 
             const doneMethod = () => {
@@ -195,17 +196,18 @@ export default class IndexedDB {
                     }
                 }, TRANSACTION_TIMEOUT);
 
-                logPosMessage(
-                    "IndexedDB",
-                    method,
-                    `Processing ${batch.length} items in store ${storeName}`,
-                    CONSOLE_COLOR
-                );
-
                 for (const data of batch) {
                     try {
-                        const deepCloned = JSON.parse(JSON.stringify(data));
-                        const request = store[method](deepCloned);
+                        let request;
+                        try {
+                            request = store[method](data);
+                        } catch (e) {
+                            if (e?.name === "DataCloneError") {
+                                request = store[method](JSON.parse(JSON.stringify(data)));
+                            } else {
+                                throw e;
+                            }
+                        }
 
                         request.onsuccess = () => {
                             completed++;
@@ -247,17 +249,23 @@ export default class IndexedDB {
                 }
             });
 
-            const result = await batchPromise
-                .then(() => ({ status: "fulfilled" }))
-                .catch((err) => ({ status: "rejected", reason: err }));
-            results.push(result);
+            // Batch failures are already logged, keep processing the next ones
+            await batchPromise.catch(() => {});
         }
-
-        return results;
     }
 
     getNewTransaction(dbStore, mode = "readwrite") {
         try {
+            if (this._isClosing) {
+                logPosMessage(
+                    "IndexedDB",
+                    "getNewTransaction.closing",
+                    "db is closing, transaction skipped",
+                    CONSOLE_COLOR
+                );
+                return false;
+            }
+
             if (!this.db) {
                 console.error("IndexedDB db is null"); // Must crash on runbot
                 logPosMessage(
@@ -356,8 +364,10 @@ export default class IndexedDB {
 
     reset() {
         return new Promise((resolve) => {
+            this._isClosing = true;
             if (this.db) {
                 this.db.close();
+                this.db = null;
             }
 
             if (!this.dbInstance) {
@@ -378,7 +388,6 @@ export default class IndexedDB {
 
             request.onsuccess = () => {
                 logPosMessage("IndexedDB", "reset", "Database deleted successfully", CONSOLE_COLOR);
-                this.db = null;
                 clearTimeout(timeout);
                 resolve(true);
             };

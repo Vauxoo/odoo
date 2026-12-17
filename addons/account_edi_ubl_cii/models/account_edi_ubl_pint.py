@@ -13,6 +13,16 @@ class AccountEdiUBLPint(models.AbstractModel):
     # EXPORT: NODES
     # -------------------------------------------------------------------------
 
+    def _ubl_add_profile_id_node(self, vals):
+        # Business process type (IBT-023), shared by every PINT jurisdiction.
+        # https://docs.peppol.eu/poac/pint/pint/trn-invoice/semantic-model/ibt-023/
+        super()._ubl_add_profile_id_node(vals)
+
+        if self._is_document(vals, 'invoice', 'credit_note'):
+            vals['document_node']['cbc:ProfileID']['_text'] = 'urn:peppol:bis:billing'
+        elif self._is_document(vals, 'self_invoice', 'self_credit_note'):
+            vals['document_node']['cbc:ProfileID']['_text'] = 'urn:peppol:bis:selfbilling'
+
     def _ubl_add_invoice_type_code_node(self, vals):
         super()._ubl_add_invoice_type_code_node(vals)
 
@@ -137,6 +147,26 @@ class AccountEdiUBLPint(models.AbstractModel):
                         'cbc:ID': {'_text': preceding_invoice_name},
                     }
                 })
+
+    def _ubl_should_export_early_payment_discount_as_line(self, vals):
+        # Early payment discount lines should not appear as lines but as allowances/charges.
+        return False
+
+    def _ubl_should_export_global_discount_as_line(self, vals):
+        # Global discount lines should not appear as lines but as allowances/charges ([ibr-027] no negative net price).
+        return False
+
+    def _ubl_should_export_cash_rounding_as_line(self, vals):
+        # Cash rounding lines should not appear as lines but in PayableRoundingAmount.
+        return False
+
+    def _ubl_default_tax_category_grouping_key(self, base_line, tax_data, vals, currency):
+        # Cash rounding lines should not appear as lines but in PayableRoundingAmount.
+        # Since this method produces a default 0% tax automatically when no tax is set on the line by default,
+        # we have to do something here to avoid it.
+        if self._ubl_is_cash_rounding_base_line(base_line):
+            return
+        return super()._ubl_default_tax_category_grouping_key(base_line, tax_data, vals, currency)
 
     def _ubl_get_partner_address_node(self, vals, partner):
         node = super()._ubl_get_partner_address_node(vals, partner)
@@ -532,7 +562,7 @@ class AccountEdiUBLPint(models.AbstractModel):
 
             # [IBR-022] - Each Invoice line (ibg-25) MUST have an invoiced quantity (ibt-129).
             qty_node = line['cbc:InvoicedQuantity'] if is_invoice else line.get('cbc:CreditedQuantity', {})
-            if qty_node.get('_text') in [None, False]:
+            if qty_node.get('_text') is None:
                 constraints[f'ibr_022_line_qty_required_{line_idx}'] = self.env._(
                     "Line %s: Invoiced quantity is missing [IBR-022].", line_idx
                 )
@@ -551,7 +581,7 @@ class AccountEdiUBLPint(models.AbstractModel):
 
             line_item = line['cac:Item']
             # [IBR-025] - Each Invoice line (ibg-25) MUST contain the Item name (ibt-153).
-            if not line_item['cbc:Name']['_text']:
+            if not (line_item.get('cbc:Name') or {}).get('_text'):
                 constraints[f'ibr_025_item_name_required_{line_idx}'] = self.env._(
                     "Line %s: Item name is missing [IBR-025].", line_idx
                 )

@@ -231,6 +231,53 @@ class Base(models.AbstractModel):
             record = record.browse(next_id)
         return record.web_read(specification)
 
+    def web_save_offline(
+        self,
+        vals,
+        onchange_fields: list[str],
+        vals_w_readonly: dict,
+        onchange_spec: dict[str, dict],
+        changed_fields: list[str],
+        fields_to_save: list[str],
+    ) -> list[dict]:
+        """ Replay of a ``web_save`` scheduled while offline: the onchanges that
+        could not be made at that time are made first, and their values are
+        added to ``vals``, except for the fields that the user changed.
+
+        :param vals: the values to save, as for :meth:`web_save`
+        :param onchange_fields: names of the fields to trigger the onchange of
+        :param vals_w_readonly: the values to make the onchange with, as the
+            web client sends them for an onchange; unlike ``vals``, they
+            include the readonly fields, which the onchange may depend on
+        :param onchange_spec: specification of the fields in the view, as for
+            :meth:`onchange`
+        :param changed_fields: names of the fields changed by the user; the
+            x2many fields that already have a value in ``vals`` are kept too,
+            as the commands of the onchange are relative to that value
+        :param fields_to_save: names of the fields that the view saves, only
+            their values are taken from the onchange (not the readonly ones)
+        :return: the saved record, as :meth:`web_save` returns it for an empty
+            specification (a list with its ``id``)
+        """
+        if onchange_fields:
+            result = self.onchange(dict(vals_w_readonly), onchange_fields, onchange_spec)
+            for fname, value in result.get('value', {}).items():
+                field = self._fields[fname]
+                is_x2many = field.type in ('one2many', 'many2many')
+                if fname not in fields_to_save or fname in changed_fields or (is_x2many and vals.get(fname)):
+                    continue
+                if field.type == 'many2one' and value:
+                    value = value['id']
+                elif is_x2many:
+                    comodel = self.env[field.comodel_name]
+                    for command in value:
+                        if command[0] in (Command.CREATE, Command.UPDATE):
+                            for name, line_value in command[2].items():
+                                if comodel._fields[name].type == 'many2one' and line_value:
+                                    command[2][name] = line_value['id']
+                vals[fname] = value
+        return self.web_save(vals, {})
+
     def web_save_multi(self, vals_list: list[dict], specification: dict[str, dict]) -> list[dict]:
         """
         Save the provided list of values to the current recordset, either by updating
@@ -464,6 +511,9 @@ class Base(models.AbstractModel):
                     vals['id']: vals
                     for vals in values_list
                 }
+                has_non_id_fields = any(fname != 'id' for fname in field_spec.get('fields', ()))
+                references_to_fill = []  # [(record_values, co_record)]
+                co_records_by_model = defaultdict(list)
                 for record in self:
                     if not record[field_name]:
                         continue
@@ -480,13 +530,24 @@ class Base(models.AbstractModel):
 
                     if 'context' in field_spec:
                         co_record = co_record.with_context(**field_spec['context'])
+                    references_to_fill.append((record_values, co_record))
+                    co_records_by_model[co_record._name].append(co_record)
 
+                if has_non_id_fields:
+                    for model_co_records in co_records_by_model.values():
+                        try:
+                            # fetch in batch; web_read() below reads from the cache
+                            model_co_records[0].browse().union(model_co_records).fetch(field_spec['fields'])
+                        except AccessError:
+                            pass  # handled record by record in the loop below
+
+                for record_values, co_record in references_to_fill:
                     if 'fields' in field_spec:
                         try:
                             reference_read = co_record.web_read(field_spec['fields'])
                         except AccessError:
                             reference_read = [{'id': co_record.id, 'display_name': self.env._("You don't have access to this record")}]
-                        if any(fname != 'id' for fname in field_spec['fields']):
+                        if has_non_id_fields:
                             # we can infer that if we can read fields for the co-record, it exists
                             co_record_exists = bool(reference_read)
                         else:
@@ -1425,6 +1486,28 @@ class Base(models.AbstractModel):
 
             return formatter_many2one
 
+        if field.type == 'reference':
+            # read the display names in batch, one model at a time
+            ids_by_model = defaultdict(list)
+            for value in values:
+                if value:
+                    model_name, record_id = value.split(',')
+                    if model_name in self.env:
+                        ids_by_model[model_name].append(int(record_id))
+            display_names = {
+                f'{model_name},{record.id}': record.display_name
+                for model_name, record_ids in ids_by_model.items()
+                for record in self.env[model_name].browse(record_ids).exists()._filtered_access('read')
+            }
+
+            def formatter_reference(value):
+                if not value:
+                    return value, Domain(field_name, '=', value)
+                # records the user can't read, deleted records and uninstalled models keep their raw value
+                return (value, display_names.get(value) or str(value)), Domain(field_name, '=', value)
+
+            return formatter_reference
+
         if field.type in ('date', 'datetime'):
             assert ':' in groupby_spec, "Granularity is missing"
             granularity = groupby_spec.split(':')[1]
@@ -2174,16 +2257,32 @@ class Base(models.AbstractModel):
         assert False, "unreachable"
 
     @api.model
-    def onchange_batch(self, values_list: list[dict], field_names: list[str], fields_spec: dict) -> list[dict]:
-        """
-        Apply onchange to a batch of new records.
-        This method only supports new records, so ``self`` must be empty.
+    def onchange_batch(self, records_list: list[dict], fields_spec: dict) -> list[dict]:
+        """Apply onchange to a batch of saved and virtual records.
+
+        ``records_list`` is a list of dictionaries with the following shape::
+
+            {
+                "id": int | False,
+                "values": dict,
+                "field_names": list[str],
+                "virtual_id": str | False,
+            }
+
+        Saved records are identified by ``id``, while virtual records are identified by
+        ``virtual_id``. Both identifiers are passed back unchanged in the corresponding result.
         """
         assert not self, "self must be empty"
 
         return [
-            self.onchange(values, field_names, fields_spec)
-            for values in values_list
+            {
+                "id": record["id"],
+                "virtual_id": record["virtual_id"],
+                "result": self.browse(record["id"]).onchange(
+                    record["values"], record["field_names"], fields_spec
+                ),
+            }
+            for record in records_list
         ]
 
     def onchange(self, values: dict, field_names: list[str], fields_spec: dict):
@@ -2429,14 +2528,14 @@ class ResCompany(models.Model):
     @api.model_create_multi
     def create(self, vals_list):
         companies = super().create(vals_list)
-        style_fields = {'external_report_layout_id', 'font', 'primary_color', 'secondary_color'}
+        style_fields = {'external_report_layout_id', 'font', 'primary_color', 'secondary_color', 'report_tables_id'}
         if any(not style_fields.isdisjoint(values) for values in vals_list):
             self._update_asset_style()
         return companies
 
     def write(self, vals):
         res = super().write(vals)
-        style_fields = {'external_report_layout_id', 'font', 'primary_color', 'secondary_color'}
+        style_fields = {'external_report_layout_id', 'font', 'primary_color', 'secondary_color', 'report_tables_id'}
         if not style_fields.isdisjoint(vals):
             self._update_asset_style()
         return res

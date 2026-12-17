@@ -26,6 +26,11 @@ class CalendarCalendar(models.Model):
     _name = 'calendar.calendar'
     _inherit = ['calendar.calendar', 'google.sync']
 
+    def _get_default_calendar_user_values(self, user):
+        result = super()._get_default_calendar_user_values(user)
+        result['google_sync_enabled'] = bool(user.sudo().google_calendar_token)
+        return result
+
     google_sync_token = fields.Char(related='calendar_user_id.google_sync_token')
     google_sync_enabled = fields.Boolean(related='calendar_user_id.google_sync_enabled', readonly=False)
     # When we first create new calendars from Google, we don't want to import them immediately. Calendars with
@@ -64,10 +69,10 @@ class CalendarCalendar(models.Model):
 
         return result
 
-    def unlink(self):
+    @api.ondelete(at_uninstall=False)
+    def _unlink_remove_calendar_sync_token(self):
         # Ensure that the calendar syncs back on the next sync so that it can be reimported
         self.env.user.google_calendar_sync_token = False
-        return super().unlink()
 
     @api.model_create_multi
     def create(self, vals_list):
@@ -87,7 +92,7 @@ class CalendarCalendar(models.Model):
         new = google_calendars - updated - primary - deleted
 
         if primary:
-            self.env.user._find_or_create_primary_calendar().write({'google_id': primary.id})
+            self.env.user._find_or_create_primary_calendar().write({'google_id': primary.id, 'need_sync': False})
 
         # Create
         if new:
@@ -186,6 +191,8 @@ class CalendarCalendar(models.Model):
     @after_commit
     def _google_calendar_patch(self, calendar_service: GoogleCalendarService):
         self.ensure_one()
+        if not self.need_sync:
+            return  # already patched by another queued callback this transaction
         with google_calendar_token(self.env.user.sudo()) as token:
             if not token:
                 return

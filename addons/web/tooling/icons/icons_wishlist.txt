@@ -12,9 +12,11 @@ add_circle
 add_reaction
 add_shopping_cart
 alarm_add
+alt_route
 alternate_email
 anchor
 android_cell_5_bar
+approval
 apps
 archive
 area_chart
@@ -48,12 +50,14 @@ badge
 balance
 bar_chart
 barcode
+barcode_scanner
 bathtub
 battery_0_bar
 battery_2_bar
 battery_3_bar
 battery_5_bar
 battery_full
+beach_access
 bed
 blind
 block
@@ -78,6 +82,7 @@ cardiology
 cell_merge
 center_focus_weak
 chat_bubble
+chat_paste_go_2
 check
 check_box
 check_circle
@@ -143,6 +148,7 @@ dock_to_right
 download
 drafts
 drag_indicator
+drive_file_move
 early_on
 east
 eco
@@ -166,6 +172,7 @@ explore
 extension
 factory
 family_history
+family_restroom
 fast_forward
 fast_rewind
 favorite
@@ -179,6 +186,7 @@ flight
 flip_to_back
 flip_to_front
 folder
+folder_check
 folder_open
 folder_zip
 font_download
@@ -217,6 +225,7 @@ graph_2
 graphic_eq
 grid_view
 group
+group_add
 handshake
 headphones
 hearing
@@ -233,6 +242,7 @@ hourglass_disabled
 hourglass_empty
 hourglass_top
 how_to_vote
+id_card
 image
 inbox
 indeterminate_check_box
@@ -284,6 +294,7 @@ mode_comment
 money_bag
 monitor
 more_horiz
+more_time
 more_vert
 mouse
 movie
@@ -372,6 +383,8 @@ settings
 settings_applications
 shadow
 share
+shield_with_house
+shift
 shopping_bag
 shopping_bag_speed
 shopping_basket
@@ -380,8 +393,10 @@ shopping_cart_checkout
 show_chart
 shower
 shuffle
+side_navigation
 sign_language
 signal_cellular_4_bar
+signature
 signpost
 skip_next
 skip_previous
@@ -416,6 +431,7 @@ subscript
 subtitles
 subway
 superscript
+supervisor_account
 support
 swap_horiz
 swap_vert

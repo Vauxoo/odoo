@@ -165,8 +165,8 @@ class TestCustomizeView(common.HttpCase):
     def test_enabling_optional_template_with_editor(self):
         """ Ensure that a non-admin editor can enable a view """
         website = self.env['website'].search([], limit=1)
-        auth = {'login': 'test', 'password': 'testtest'}
-        user = self.env['res.users'].create({'name': 'test', **auth})
+        auth = {'login': 'test', 'password': 'test'}
+        user = self.env.ref('base.test_user')
         user.group_ids += self.env.ref('website.group_website_designer')
         View = self.env['ir.ui.view']
         default = View.create({
@@ -206,6 +206,32 @@ class TestCustomizeView(common.HttpCase):
         self.assertEqual('Test name (3)', name)
 
 
+class TestToggleCustomizeData(common.TransactionCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.website = cls.env['website'].create({'name': "Test Website"})
+        cls.generic_view = cls.env['ir.ui.view'].create({
+            'name': 'test_view',
+            'type': 'qweb',
+            'key': 'website.test_view',
+            'arch_db': '<span>Default</span>',
+        })
+
+    def test_toggle_customize_data_disables_view_on_website(self):
+        self.website._toggle_customize_data(disable=['website.test_view'])
+        self.assertFalse(self.website._get_customize_data(['website.test_view']).active)
+
+    def test_toggle_customize_data_keeps_generic_view_active_for_other_websites(self):
+        self.website._toggle_customize_data(disable=['website.test_view'])
+        self.assertTrue(self.generic_view.active)
+
+    def test_toggle_customize_data_enables_view_on_website(self):
+        self.website._toggle_customize_data(disable=['website.test_view'])
+        self.website._toggle_customize_data(enable=['website.test_view'])
+        self.assertTrue(self.website._get_customize_data(['website.test_view']).active)
+
+
 class TestViewSaving(TestViewSavingCommon):
 
     def eq(self, a, b):
@@ -216,9 +242,10 @@ class TestViewSaving(TestViewSavingCommon):
         for ca, cb in zip_longest(a, b):
             self.eq(ca, cb)
 
-    def setUp(self):
-        super().setUp()
-        self.arch = h.DIV(
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.arch = h.DIV(
             h.DIV(
                 h.H3("Column 1"),
                 h.UL(
@@ -229,17 +256,17 @@ class TestViewSaving(TestViewSavingCommon):
                 h.H3("Column 2"),
                 h.UL(
                     h.LI("Item 1"),
-                    h.LI(h.SPAN("My Company", attrs(model='res.company', id=self.env.company.id, field='name', type='char'))),
-                    h.LI(h.SPAN("+00 00 000 00 0 000", attrs(model='res.company', id=self.env.company.id, field='phone', type='char')))
+                    h.LI(h.SPAN("My Company", attrs(model='res.company', id=cls.env.company.id, field='name', type='char'))),
+                    h.LI(h.SPAN("+00 00 000 00 0 000", attrs(model='res.company', id=cls.env.company.id, field='phone', type='char')))
                 ))
         )
-        self.view_id = self.env['ir.ui.view'].create({
+        cls.view_id = cls.env['ir.ui.view'].create({
             'name': "Test View",
             'type': 'qweb',
             'key': 'website.test_view',
-            'arch': ET.tostring(self.arch, encoding='unicode')
+            'arch': ET.tostring(cls.arch, encoding='unicode')
         })
-        self.website_ctx = {'website_id': self.ref('base.default_website')}
+        cls.website_ctx = {'website_id': cls.env.ref('base.default_website').id}
 
     def test_embedded_extraction(self):
         fields = self.env['ir.ui.view'].extract_embedded_fields(self.arch)
@@ -296,6 +323,13 @@ class TestViewSaving(TestViewSavingCommon):
         result = self.view_id.replace_arch_section(None, replacement)
 
         self.eq(result, h.DIV("Wheee"))
+
+    def test_replace_arch_keeps_zws_empty_inline_attribute(self):
+        replacement = h.DIV({'data-oe-zws-empty-inline': ''})
+
+        result = self.view_id.replace_arch_section(None, replacement)
+
+        self.eq(result, replacement)
 
     def test_replace_arch_2(self):
         replacement = h.DIV(h.P("Wheee"))
@@ -515,7 +549,7 @@ class TestViewSaving(TestViewSavingCommon):
         })
         view.with_context(lang='fr_FR').arch = "<div>Bonjour Monde</div>"
 
-        # delayed translations are enabled by default (SavePlugin.saveView uses it by default)
+        # delayed translations are enabled by default (WebsiteSavePlugin.saveElements uses it by default)
         view.with_context(delay_translations=True).save(value='<div>New World</div>', xpath='/div')
         self.assertEqual(
             view.with_context(lang='fr_FR').arch,
@@ -542,27 +576,28 @@ class TestViewSaving(TestViewSavingCommon):
 
 @tagged('-at_install', 'post_install')
 class TestCowViewSaving(TestViewSavingCommon, HttpCase):
-    def setUp(self):
-        super().setUp()
-        View = self.env['ir.ui.view']
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        View = cls.env['ir.ui.view']
 
-        self.base_view = View.create({
+        cls.base_view = View.create({
             'name': 'Base',
             'type': 'qweb',
             'arch': '<div>base content</div>',
             'key': 'website.base_view',
         }).with_context(load_all_views=True)
 
-        self.inherit_view = View.create({
+        cls.inherit_view = View.create({
             'name': 'Extension',
             'mode': 'extension',
-            'inherit_id': self.base_view.id,
+            'inherit_id': cls.base_view.id,
             'arch': '<div position="inside">, extended content</div>',
             'key': 'website.extension_view',
         })
-        self.headers = {"Content-Type": "application/json"}
-        self.website_ctx = {'website_id': self.ref('base.default_website')}
-        self.website_domain = [('website_id', '=', self.website_ctx['website_id'])]
+        cls.headers = {"Content-Type": "application/json"}
+        cls.website_ctx = {'website_id': cls.env.ref('base.default_website').id}
+        cls.website_domain = [('website_id', '=', cls.website_ctx['website_id'])]
 
     def test_cow_on_base_after_extension(self):
         View = self.env['ir.ui.view']
@@ -1497,21 +1532,22 @@ class TestCowViewSaving(TestViewSavingCommon, HttpCase):
 
 @tagged('-at_install', 'post_install')
 class Crawler(HttpCase):
-    def setUp(self):
-        super(Crawler, self).setUp()
-        View = self.env['ir.ui.view']
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        View = cls.env['ir.ui.view']
 
-        self.base_view = View.create({
+        cls.base_view = View.create({
             'name': 'Base',
             'type': 'qweb',
             'arch': '<div>base content</div>',
             'key': 'website.base_view',
         }).with_context(load_all_views=True)
 
-        self.inherit_view = View.create({
+        cls.inherit_view = View.create({
             'name': 'Extension',
             'mode': 'extension',
-            'inherit_id': self.base_view.id,
+            'inherit_id': cls.base_view.id,
             'arch': '<div position="inside">, extended content</div>',
             'key': 'website.extension_view',
         })
@@ -1677,6 +1713,7 @@ class Crawler(HttpCase):
             'arch': '<body>Arch is not relevant for this test</body>',
             'key': '_website_sale.products',
         }).with_context(load_all_views=True)
+        main_view_ref = f'{main_view._name},{main_view.id}'
 
         View.with_context(load_all_views=True).create({
             'name': 'Child View W1',
@@ -1693,7 +1730,7 @@ class Crawler(HttpCase):
         theme_view = self.env['theme.ir.ui.view'].with_context(install_filename='/testviews').create({
             'name': 'Products Theme Kea',
             'mode': 'extension',
-            'inherit_id': main_view,
+            'inherit_id': main_view_ref,
             'arch': '<xpath expr="//p" position="replace"><span>C</span></xpath>',
             'key': '_theme_kea_sale.products',
         })

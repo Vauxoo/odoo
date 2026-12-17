@@ -18,7 +18,8 @@
                 <list string="Contacts" sample="1" multi_edit="1">
                     <field name="create_date" optional="hide"/>
                     <field name="avatar_128" widget="image" options="{'size': [24, 24], 'img_class': 'o_avatar rounded border object-fit-contain'}" width="30" nolabel="1"/>
-                    <field name="display_name" string="Name"/>
+                    <field name="complete_name" string="Name"/>
+                    <field name="display_name" string="Name" column_invisible="True"/> <!-- Needed for customized views -->
                     <field name="vat" optional="hide" readonly="1"/>
                     <field name="email" optional="show"/>
                     <field name="phone" class="o_force_ltr" optional="show"/>
@@ -210,7 +211,7 @@
                                                         <field name="phone"/>
                                                     </div>
                                                     <div invisible="not function">
-                                                        <i class="oi oi-fw me-1" data-icon="luggage" title="Position"/>
+                                                        <i class="oi oi-fw oi-filled me-1" data-icon="work" title="Position"/>
                                                         <field name="function"/>
                                                     </div>
                                                     <div t-if="record.type.raw_value != 'contact' and (record.city.raw_value or record.country_id.raw_value)">
@@ -259,7 +260,7 @@
                                                 </div>
                                                 <label for="function" class="d-md-none" invisible="type != 'contact'"/>
                                                 <div class="d-flex align-items-baseline w-md-50 gap-2" invisible="type != 'contact'">
-                                                    <i class="oi d-none d-md-block" data-icon="luggage" title="Position"/>
+                                                    <i class="oi oi-filled d-none d-md-block" data-icon="work" title="Position"/>
                                                     <field name="function" placeholder="Job title"/>
                                                 </div>
                                             </group>

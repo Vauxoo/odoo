@@ -735,6 +735,28 @@ class TestCreatePicking(ProductVariantsCommon):
         self.assertEqual(purchase_order.order_line.price_unit, 0)
         self.assertEqual(purchase_order.picking_ids.move_ids.price_unit, 0)
 
+    def test_update_qty_on_confirmed_po(self):
+        """ A PO is confirmed with an Expected Arrival in 8 days. Decreasing and increasing the
+        ordered quantity updates the receipt move, whose deadline stays on the Promised Date.
+        """
+        date_promised = datetime.today().replace(microsecond=0) + timedelta(days=8)
+        purchase_order = self.env['purchase.order'].create({
+            'partner_id': self.partner_id.id,
+            'date_order': datetime.today().replace(microsecond=0) - timedelta(days=1),
+            'order_line': [Command.create({'product_id': self.product_id_1.id, 'product_qty': 3.0, 'date_planned': date_promised})],
+        })
+        purchase_order.button_confirm()
+
+        with Form(purchase_order) as po_form:
+            with po_form.order_line.edit(0) as line:
+                line.product_qty = 2.0
+        self.assertRecordValues(purchase_order.picking_ids.move_ids, [{'product_uom_qty': 2.0, 'date_deadline': date_promised}])
+
+        with Form(purchase_order) as po_form:
+            with po_form.order_line.edit(0) as line:
+                line.product_qty = 5.0
+        self.assertRecordValues(purchase_order.picking_ids.move_ids, [{'product_uom_qty': 5.0, 'date_deadline': date_promised}])
+
     def test_return_to_vendor_multi_step(self):
         self.env.user.group_ids += self.env.ref('stock.group_stock_multi_locations')
         self.env.user.group_ids += self.env.ref('stock.group_adv_location')
@@ -986,3 +1008,12 @@ class TestCreatePicking(ProductVariantsCommon):
             f"{po.name} - VEN1-REF",
             "The vendor reference should be propagated to the receipt source document.",
         )
+
+    def test_receipt_empty_list_help_purchase_orders_button(self):
+        """ The "Purchase Orders" button of the empty receipts list must only be
+        shown to users having access to the Purchase app. """
+        stock_user = mail_new_test_user(self.env, login='stock_user_no_purchase', groups='stock.group_stock_user')
+        view_id = self.env.ref('stock.vpicktree').id
+        Picking = self.env['stock.picking']
+        self.assertNotIn('Purchase Orders', Picking.with_user(stock_user).get_view(view_id)['arch'])
+        self.assertIn('Purchase Orders', Picking.with_user(self.user_purchase_user).get_view(view_id)['arch'])

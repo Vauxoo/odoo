@@ -7,7 +7,7 @@ from unittest.mock import patch
 import psycopg2
 from psycopg2.extensions import ISOLATION_LEVEL_REPEATABLE_READ
 
-from odoo import api
+from odoo import api, sql_db
 from odoo.modules.registry import Registry
 from odoo.sql_db import db_connect
 from odoo.tests import common, tagged
@@ -18,6 +18,7 @@ from odoo.tools.misc import config
 ADMIN_USER_ID = common.ADMIN_USER_ID
 
 
+@tagged('at_install', '-post_install')
 class TestOrmCache(TransactionCase):
     @classmethod
     def setUpClass(cls):
@@ -63,6 +64,33 @@ class TestOrmCache(TransactionCase):
         self.assertEqual(counter.tx_hit, tx_hit)
         self.assertEqual(counter.tx_miss, tx_miss + 1)
         self.assertIn(key, cache)
+
+    def test_ormcache_get_value(self):
+        """ get_value() returns the cached value without ever computing it,
+        and keeps the statistics like a regular lookup. """
+        IMD = self.env['ir.model.data']
+        XMLID = 'base.group_no_one'
+        self.env.transaction.invalidate_ormcache()
+        from odoo.orm.cache import get_cache_key_counter  # noqa: PLC0415
+        cache, key, counter = get_cache_key_counter(IMD._xmlid_lookup, XMLID)
+        hit = counter.hit
+        miss = counter.miss
+        tx_hit = counter.tx_hit
+        tx_miss = counter.tx_miss
+
+        self.assertEqual(IMD._xmlid_lookup.__cache__.get_value(IMD, XMLID, cache_default='none'), 'none')
+        self.assertNotIn(key, cache, "get_value() should not compute the value")
+        self.assertEqual(counter.hit, hit)
+        self.assertEqual(counter.miss, miss + 1)
+        self.assertEqual(counter.tx_hit, tx_hit)
+        self.assertEqual(counter.tx_miss, tx_miss + 1)
+
+        value = IMD._xmlid_lookup(XMLID)
+        self.assertEqual(IMD._xmlid_lookup.__cache__.get_value(IMD, XMLID), value)
+        self.assertEqual(counter.hit, hit + 1)
+        self.assertEqual(counter.miss, miss + 2)
+        self.assertEqual(counter.tx_hit, tx_hit)
+        self.assertEqual(counter.tx_miss, tx_miss + 1)
 
     def test_ormcache_invalidation(self):
         transaction = self.env.transaction
@@ -130,6 +158,7 @@ class TestOrmCache(TransactionCase):
         cr.execute(f"SELECT setval('orm_signaling_registry_id_seq', {sequence_start})")
 
 
+@tagged('-at_install', 'post_install')
 class TestOrmCacheSignaling(BaseCase):
     @classmethod
     def setUpClass(cls):
@@ -138,6 +167,7 @@ class TestOrmCacheSignaling(BaseCase):
         # an autoretry hidding errors
         cls._retry = False
         cls.registry = Registry(common.get_db_name())
+        assert cls.registry.ready, "Registry must be ready for this test to run."
 
     def setUp(self):
         super().setUp()
@@ -256,6 +286,43 @@ class TestOrmCacheSignaling(BaseCase):
         )
 
 
+class TestOrmCacheSignalingRaw(BaseCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        # do not retry, these tests must always succeed the first time and avoid
+        # an autoretry hidding errors
+        cls._retry = False
+        cls.registry = Registry(common.get_db_name())
+
+    def test_signaling_after_hooks(self):
+        """ The transaction following a commit or a rollback starts after the
+        hooks, so that it sees what they committed in other cursors, including
+        the invalidation of caches. """
+        def hook():
+            with self.registry.cursor() as hook_cr:
+                api.Environment(hook_cr, api.SUPERUSER_ID, {}).transaction.invalidate_ormcache()
+                hook_cr.execute("UPDATE res_users SET login = login WHERE id = %s", [api.SUPERUSER_ID])
+
+        def commit(cr):
+            cr.postcommit.add(hook)
+            cr.commit()
+
+        def rollback(cr):
+            cr.postrollback.add(hook)
+            cr.rollback()
+
+        for end_transaction in (commit, rollback):
+            with self.subTest(end_transaction.__name__), self.registry.cursor() as cr:
+                # the transaction checks the signaling, hence takes a snapshot, on reset
+                IMD = api.Environment(cr, api.SUPERUSER_ID, {})['ir.model.data']
+                IMD._xmlid_lookup('base.group_no_one')
+                end_transaction(cr)
+                # SerializationFailure if the snapshot predates the hook
+                cr.execute("UPDATE res_users SET login = login WHERE id = %s", [api.SUPERUSER_ID])
+                self.assertEqual(IMD._xmlid_lookup.__cache__.get_value(IMD, 'base.group_no_one', cache_default='none'), 'none')
+
+
 @tagged('at_install', '-post_install')
 class TestRealCursor(BaseCase):
     @classmethod
@@ -290,6 +357,17 @@ class TestRealCursor(BaseCase):
         with self.cursor() as cr:
             self.assertEqual(cr.connection.isolation_level, ISOLATION_LEVEL_REPEATABLE_READ)
 
+    def test_has_db_replica_is_bool(self):
+        with patch.dict(config.options, {'db_replica_host': '1.1.1.1'}):
+            self.assertIs(config.has_db_replica, True)
+
+    def test_failed_cursor_does_not_leak(self):
+        pool = sql_db._Pool
+        used_before = len(pool._used_connections)
+        with self.assertRaises(ValueError):
+            db_connect(common.get_db_name()).cursor(readonly='not a valid value')
+        self.assertEqual(len(pool._used_connections), used_before)
+
     def test_connection_readonly(self):
         # even without db_replica, we expect the connection to be readonly for consistency
         with self.registry.cursor(readonly=False) as cr:
@@ -302,27 +380,32 @@ class TestRealCursor(BaseCase):
             self.assertEqual(cr.fetchone(), ('on',))
             self.assertTrue(cr._cnx.readonly)
 
+    def test_locked_registry_no_transaction(self):
+        from odoo.orm.environments import Transaction  # noqa: PLC0415
+        with self.registry.cursor() as cr:
+            with (
+                patch.object(Transaction, '_check_signaling', side_effect=AssertionError),
+                self.assertRaises(AssertionError),
+            ):
+                api.Environment(cr, api.SUPERUSER_ID, {})
+            self.assertIsNone(cr.transaction, "Failing to check signaling must not set a Transaction")
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+
+@tagged('at_install', '-post_install')
 class TestHTTPCursor(HttpCase):
     def test_cursor_keeps_readwriteness(self):
-        with self.env.registry.cursor(readonly=False) as cr:
-            self.assertFalse(cr.readonly)
-            cr.execute("SELECT 1")
-            cr.rollback()
-            self.assertFalse(cr.readonly)
-            cr.execute("SELECT 1")
-            cr.commit()
-            self.assertFalse(cr.readonly)
-
-        with self.env.registry.cursor(readonly=True) as cr:
-            self.assertTrue(cr.readonly)
-            cr.execute("SELECT 1")
-            cr.rollback()
-            self.assertTrue(cr.readonly)
-            cr.execute("SELECT 1")
-            cr.commit()
-            self.assertTrue(cr.readonly)
+        for has_db_replica in (True, False):
+            for readonly in (True, False):
+                with (self.subTest(has_db_replica=has_db_replica, readonly=readonly),
+                      patch('odoo.tools.config.configmanager.has_db_replica', has_db_replica)):
+                    with self.env.registry.cursor(readonly=readonly) as cr:
+                        self.assertEqual(cr.readonly, readonly)
+                        cr.execute("SELECT 1")
+                        cr.rollback()
+                        self.assertEqual(cr.readonly, readonly)
+                        cr.execute("SELECT 1")
+                        cr.commit()
+                        self.assertEqual(cr.readonly, readonly)
 
     def test_call_kw_readonly(self):
         self.authenticate('admin', 'admin')
@@ -361,7 +444,7 @@ class TestHTTPCursor(HttpCase):
             self.assertEqual(readonly, False, 'Call to write are expecte to be read write')
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestTestCursor(common.TransactionCase):
     def setUp(self):
         super().setUp()
@@ -382,7 +465,7 @@ class TestTestCursor(common.TransactionCase):
     def check(self, record, value):
         # make sure to fetch the field from the database
         record.invalidate_recordset()
-        self.assertEqual(record.read(['email'])[0]['email'], value)
+        self.assertEqual(record.email, value)
 
     def test_single_cursor(self):
         """ Check the behavior of a single test cursor. """
@@ -519,7 +602,7 @@ class TestTestCursor(common.TransactionCase):
             config['db_port'] = origin_db_port
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestCursorHooks(common.TransactionCase):
     def setUp(self):
         super().setUp()
@@ -576,7 +659,7 @@ class TestCursorHooks(common.TransactionCase):
         self.assertEqual(self.log, ['preR', 'postR'])
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestCursorHooksTransactionCaseCleanup(common.TransactionCase):
     """Check savepoint cases handle commit hooks properly."""
     @staticmethod

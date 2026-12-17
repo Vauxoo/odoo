@@ -1,31 +1,30 @@
-from unittest import skip
-
 import odoo
 from odoo.addons.point_of_sale.tests.test_pos_margin import TestPosMargin
+from odoo.addons.pos_stock.tests.common import TestPosStockCommon
 
 
 @odoo.tests.tagged('post_install', '-at_install')
-class TestPosStockMargin(TestPosMargin):
+class TestPosStockMargin(TestPosMargin, TestPosStockCommon):
     """
     Test the margin computation on orders with basic configuration
     The tests contain the base scenarios.
     """
     _test_user_groups = None  # FIXME list needed groups
 
-    def setUp(self):
-        super().setUp()
-        self.config = self.basic_config
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.config = cls.basic_config
 
-        self.stock_location = self.env['stock.warehouse'].sudo().create({
-            'partner_id': self.env.user.partner_id.id,
+        cls.stock_location = cls.env['stock.warehouse'].sudo().create({
+            'partner_id': cls.env.user.partner_id.id,
             'name': 'Stock location',
             'code': 'WH'
         }).lot_stock_id
-        self.customer_location = self.env.ref('stock.stock_location_customers')
-        self.supplier_location = self.env.ref('stock.stock_location_suppliers')
-        self.uom_unit = self.env.ref('uom.product_uom_unit')
+        cls.customer_location = cls.env.ref('stock.stock_location_customers')
+        cls.supplier_location = cls.env.ref('stock.stock_location_suppliers')
+        cls.uom_unit = cls.env.ref('uom.product_uom_unit')
 
-    @skip('Temporary to fast merge new valuation')
     def test_fifo_margin_real_time(self):
         """
         Test margin where there is product in FIFO with stock update in real time
@@ -38,9 +37,10 @@ class TestPosStockMargin(TestPosMargin):
             'location_id': self.supplier_location.id,
             'location_dest_id': self.stock_location.id,
             'product_id': product1.id,
-            'product_uom': self.uom_unit.id,
+            'uom_id': self.uom_unit.id,
             'product_uom_qty': 2,
             'price_unit': 3,
+            'value_manual': 6,
         }).sudo()
         move1._action_confirm()
         move1._action_assign()
@@ -52,9 +52,10 @@ class TestPosStockMargin(TestPosMargin):
             'location_id': self.supplier_location.id,
             'location_dest_id': self.stock_location.id,
             'product_id': product1.id,
-            'product_uom': self.uom_unit.id,
+            'uom_id': self.uom_unit.id,
             'product_uom_qty': 1,
             'price_unit': 7,
+            'value_manual': 7,
         }).sudo()
         move2._action_confirm()
         move2._action_assign()
@@ -83,7 +84,6 @@ class TestPosStockMargin(TestPosMargin):
         # close session
         self.pos_session.close_session_from_ui()
 
-    @skip('Temporary to fast merge new valuation')
     def test_avco_margin_closing_time(self):
         """
         Test margin where there is product in AVCO with stock update in closing
@@ -98,9 +98,10 @@ class TestPosStockMargin(TestPosMargin):
             'location_id': self.supplier_location.id,
             'location_dest_id': self.stock_location.id,
             'product_id': product1.id,
-            'product_uom': self.uom_unit.id,
+            'uom_id': self.uom_unit.id,
             'product_uom_qty': 2,
             'price_unit': 3,
+            'value_manual': 6,
         }).sudo()
         move1._action_confirm()
         move1._action_assign()
@@ -112,9 +113,10 @@ class TestPosStockMargin(TestPosMargin):
             'location_id': self.supplier_location.id,
             'location_dest_id': self.stock_location.id,
             'product_id': product1.id,
-            'product_uom': self.uom_unit.id,
+            'uom_id': self.uom_unit.id,
             'product_uom_qty': 1,
             'price_unit': 6,
+            'value_manual': 6,
         }).sudo()
         move2._action_confirm()
         move2._action_assign()

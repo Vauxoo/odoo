@@ -1,8 +1,9 @@
 import datetime
 import json
 
-from base64 import b64encode
 from contextlib import contextmanager
+from base64 import b64decode, b64encode
+from cryptography.fernet import Fernet
 from freezegun import freeze_time
 from unittest import mock
 from unittest.mock import patch
@@ -48,6 +49,7 @@ def mock_pdp_peppol_lookup_success(identifiers, ubl_services=True):
             'services': [{
                 'href': f"http://iap-services.odoo.com/iso6523-actorid-upis%3A%3A{quoted}/services/busdox-docid-qns%3A%3Aurn%3Aoasis%3Anames%3Aspecification%3Aubl%3Aschema%3Axsd%3AInvoice-2%3A%3AInvoice%23%23urn%3Acen.eu%3Aen16931%3A2017%23compliant%23urn%3Afdc%3Apeppol.eu%3A2017%3Apoacc%3Abilling%3A3.0%3A%3A2.1",
                 'document_id': "urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:cen.eu:en16931:2017#compliant#urn:fdc:peppol.eu:2017:poacc:billing:3.0::2.1",
+                'formats': ['urn:cen.eu:en16931:2017#compliant#urn:fdc:peppol.eu:2017:poacc:billing:3.0'],
             }] if ubl_services else [],
         }}
 
@@ -161,6 +163,14 @@ class TestL10nFrPdpCommon(TestUblCiiCommon, TestAccountMoveSendCommon):
     TEST_PAYMENT_DATE = fields.Date.from_string('2025-02-15')
 
     @classmethod
+    def get_default_groups(cls):
+        # needed to create sale orders in test_export_downpayments_partner_fr
+        groups = super().get_default_groups()
+        if cls.env['ir.module.module']._get('sales_team').state != 'installed':
+            return groups
+        return groups | cls.quick_ref('sales_team.group_sale_manager')
+
+    @classmethod
     @TestUblCiiCommon.setup_country('fr')
     def setUpClass(cls):
         super().setUpClass()
@@ -211,7 +221,8 @@ class TestL10nFrPdpCommon(TestUblCiiCommon, TestAccountMoveSendCommon):
             'invoice_edi_format': 'ubl_21_fr',
             'routing_identifier': '0225:968515759_96851575905808',
         })
-        cls.partner_b.write({
+        cls.belgian_partner = cls.partner_b
+        cls.belgian_partner.write({
             'name': 'SUPER BELGIAN PARTNER',
             'street': 'Rue du Paradis, 10',
             'zip': '6870',
@@ -228,6 +239,32 @@ class TestL10nFrPdpCommon(TestUblCiiCommon, TestAccountMoveSendCommon):
         ))
 
     # -------------------------------------------------------------------------
+    # REQUEST HANDLING
+    # -------------------------------------------------------------------------
+
+    def _import_invoice_from_pdp(self, test_name, uuid, *, file_content=None):
+        """Simulate receiving an invoice through the PDP proxy."""
+        self.env.company.peppol_purchase_journal_id = self.company_data['default_journal_purchase']
+        if file_content is None:
+            _filename, file_content = self._import_file_content(test_name, 'xml')
+        enc_key = file_open(f'{FILE_PATH}/enc_key', mode='r').read()
+        fernet_key = self.private_key._decrypt(b64decode(enc_key))
+        document = b64encode(Fernet(fernet_key).encrypt(file_content)).decode()
+        documents = {
+            uuid: {
+                'accounting_supplier_party': None,
+                'filename': test_name,
+                'enc_key': enc_key,
+                'document': document,
+                'state': 'done',
+                'direction': 'incoming',
+                'document_type': 'Invoice',
+                'origin_message_uuid': uuid,
+            },
+        }
+        with mock_pdp_documents_retrieval(documents=documents):
+            self.env['account_edi_proxy_client.user']._cron_peppol_get_new_documents()
+        return self.env['account.move'].search([('peppol_message_uuid', '=', uuid)])
     # ACCOUNTING HELPERS
     # -------------------------------------------------------------------------
 

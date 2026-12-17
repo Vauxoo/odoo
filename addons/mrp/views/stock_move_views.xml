@@ -21,9 +21,7 @@
             <field name="mode">primary</field>
             <field name="inherit_id" ref="stock.view_stock_move_operations" />
             <field name="arch" type="xml">
-                <xpath expr="//field[@name='show_lots_m2o']" position="after">
-                    <field name="quantity" invisible="1"/>
-                </xpath>
+                <data/>
             </field>
         </record>
 
@@ -74,11 +72,14 @@
             <field name="inherit_id" ref="stock.view_scrap_move_form"/>
             <field name="arch" type="xml">
                 <xpath expr="//field[@name='picking_id']" position="after">
-                    <field name="production_id" invisible="not production_id" readonly="1"/>
+                    <field name="production_id" invisible="not production_id or context.get('from_production')" readonly="1"/>
                     <field name="raw_material_production_id" invisible="not raw_material_production_id" readonly="1"/>
                 </xpath>
                 <xpath expr="//field[@name='product_id']" position="attributes">
                     <attribute name="domain">[('id', 'in', context.get('product_ids')), ('type', '=', 'consu'), ('is_kits', '=', False)] if 'product_ids' in context else [('type', '=', 'consu'), ('is_kits', '=', False)]</attribute>
+                </xpath>
+                <xpath expr="//field[@name='company_id']" position="attributes">
+                    <attribute name="invisible">context.get('from_production')</attribute>
                 </xpath>
             </field>
         </record>
@@ -89,7 +90,7 @@
             <field name="inherit_id" ref="stock.view_stock_move_line_detailed_operation_tree"/>
             <field name="arch" type="xml">
                 <field name="location_id" position="after">
-                    <field name="visual_lot_name" column_invisible="True"/>
+                    <field name="visual_lot_name" column_invisible="True"/> <!-- read by StockPickFrom.lotDisplayName as the fallback when the line has no real lot name -->
                 </field>
             </field>
         </record>

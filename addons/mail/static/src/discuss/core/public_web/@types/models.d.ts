@@ -5,7 +5,6 @@ declare module "models" {
         createSubChannel: (param0: { initialMessage: Message, name: string }) => Promise<void>;
         hasSubChannelFeature: Readonly<boolean>;
         inChathubOnNewMessage: Readonly<boolean>;
-        isLocallyPinned: boolean;
         lastSubChannelLoaded: DiscussChannel;
         loadMoreSubChannels: (param0: { searchTerm: string }) => Promise<void>;
         loadSubChannelsDone: boolean;
@@ -23,6 +22,8 @@ declare module "models" {
         channels: DiscussChannel[];
         channelsWithCounter: DiscussChannel[];
         compareChannels: (c1: DiscussChannel, c2: DiscussChannel) => number;
+        foldedChannelSectionIds: string[];
+        getChannelSection: ((channel: DiscussChannel) => { id: string, title: string, isFoldable?: boolean, limit?: number }) | undefined;
         getSortedChannels: (filter: MessagingMenuTabFilter, channels: DiscussChannel[]) => DiscussChannel[];
         includesChannel: (channel: DiscussChannel) => boolean;
     }

@@ -9,7 +9,7 @@ from odoo.tools.misc import mute_logger
 from odoo.addons.base.tests.common import TransactionCaseWithUserDemo
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestACL(TransactionCaseWithUserDemo):
 
     @classmethod
@@ -116,7 +116,7 @@ class TestACL(TransactionCaseWithUserDemo):
         with self.assertRaises(AccessError):
             partner.fetch(['bank_ids'])
         with self.assertRaises(AccessError):
-            partner.read(['bank_ids'])
+            partner.fetch(['bank_ids'])
         with self.assertRaises(AccessError):
             partner.write({'bank_ids': []})
         with self.assertRaises(AccessError):

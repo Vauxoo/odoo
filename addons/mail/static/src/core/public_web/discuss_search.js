@@ -1,6 +1,15 @@
 import { SearchInput } from "@mail/core/common/search_input";
-import { propSignal, useSearch } from "@mail/utils/common/hooks";
-import { Component, signal, types, useEffect, useProps } from "@odoo/owl";
+import { propStatic, usePropsPlus } from "@mail/utils/common/hooks";
+import { SearchStatePlugin } from "@mail/utils/common/search_state_plugin";
+import {
+    Component,
+    computed,
+    providePlugins,
+    signal,
+    types,
+    useEffect,
+    usePlugin,
+} from "@odoo/owl";
 import { getActiveHotkey } from "@web/core/hotkeys/hotkey_utils";
 import { useService } from "@web/core/utils/hooks";
 
@@ -12,19 +21,21 @@ export class DiscussSearch extends Component {
 
     setup() {
         this.store = useService("mail.store");
-        this.autofocus = propSignal("autofocus", types.number(), { optional: true });
-        this.messagingMenuUiState = propSignal(
-            "messagingMenuUiState",
-            types.instanceOf(this.store.MessagingMenuUIState)
-        );
-        this.props = useProps({
+        this.props = usePropsPlus({
+            autofocus: propStatic(types.signal(types.number()).optional(() => signal(null))),
             class: types.or([types.string(), types.object()]).optional(),
+            messagingMenuUiState: propStatic(
+                types.signal(types.instanceOf(this.store.MessagingMenuUIState))
+            ),
         });
-        this.search = useSearch({
-            searchTerm: this.messagingMenuUiState()._.fieldsAttrSignal.get("searchTerm"),
+        providePlugins([SearchStatePlugin], {
+            searchTerm: computed(() => this.props.messagingMenuUiState().searchTerm, {
+                set: (searchTerm) => (this.props.messagingMenuUiState().searchTerm = searchTerm),
+            }),
         });
+        this.search = usePlugin(SearchStatePlugin);
         useEffect(() => {
-            if (this.autofocus?.()) {
+            if (this.props.autofocus()) {
                 this.searchInput()?.focus();
             }
         });
@@ -49,6 +60,6 @@ export class DiscussSearch extends Component {
     }
 
     onClearSearch() {
-        this.search.searchTerm = "";
+        this.search.searchTerm.set("");
     }
 }

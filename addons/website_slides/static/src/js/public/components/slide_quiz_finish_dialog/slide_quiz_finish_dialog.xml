@@ -4,10 +4,10 @@
     <t t-name="website_slides.SlideQuizFinishDialog" owl="1">
         <Dialog
             bodyClass="'d-flex p-0'"
-            contentClass="'o_wslides_quiz_modal shadow-lg'"
+            contentClass="'o_wslides_quiz_modal shadow-lg overflow-visible'"
             footer="false"
             header="false"
-            size="'md'"
+            size="'lg'"
             technical="false"
         >
             <a role="button" class="o_wslides_quiz_modal_close_btn btn-close position-absolute" aria-label="Close" t-on-click.prevent="() => this.props.close()"/>
@@ -42,7 +42,7 @@
                         Check Profile
                     </a>
                     <button t-if="this.props.hasNext" type="button" class="btn btn-light border" t-on-click="this.onClickNext">
-                        Next <i class="oi" data-icon="chevron_forward"/>
+                        Next <i class="oi" data-icon="chevron_forward" role="img" aria-hidden="true"/>
                     </button>
                     <a t-else="" type="button" href="/slides" class="btn btn-light border">End course</a>
                 </div>

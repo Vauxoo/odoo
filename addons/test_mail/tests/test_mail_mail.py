@@ -43,7 +43,7 @@ class TestMailMail(MailCommon):
             'subject': 'Subject',
         }])
         cls.test_notification = cls.env['mail.notification'].create({
-            'is_read': False,
+            'read_date': False,
             'mail_mail_id': cls.test_mail.id,
             'mail_message_id': cls.test_message.id,
             'notification_type': 'email',
@@ -303,6 +303,52 @@ class TestMailMail(MailCommon):
                         msg_cc_lst=exp_msg_cc_lst,
                         msg_to_lst=exp_msg_to_lst,
                     )
+
+    @mute_logger('odoo.addons.mail.models.mail_mail')
+    def test_mail_mail_recipients_no_trailing_comma(self):
+        """ Test sending an email to a single contact with no followers
+        must not produce a trailing comma in the To header """
+        contact = self.env['res.partner'].create({
+            'name': 'Tony Customer',
+            'email': 'tony.customer@test.example.com',
+        })
+        contact.message_unsubscribe(contact.message_follower_ids.partner_id.ids)
+        self.assertFalse(
+            contact.message_follower_ids,
+            "Contact must have no followers to reproduce the bug."
+        )
+
+        mail = self.env['mail.mail'].sudo().create({
+            'body_html': '<p>Test</p>',
+            'recipient_ids': [(4, contact.id)],
+            'headers': {
+                'X-Msg-To-Add': 'tony.customer@test.example.com',
+            },
+        })
+
+        with self.mock_smtplib_connection():
+            mail.send()
+
+        self.assertEqual(len(self.emails), 1)
+
+        raw_eml = self.emails[0]['message']
+        parsed = message_from_string(raw_eml)
+        to_header = parsed['To']
+
+        self.assertIsNotNone(to_header, "To header must be present in the EML.")
+
+        self.assertFalse(
+            to_header.rstrip().endswith(','),
+            f"Raw EML To header must not end with a trailing comma.\n"
+            f"Got: {to_header!r}\n"
+            f"This trailing comma causes Reply-All to include an empty recipient."
+        )
+
+        self.assertEqual(
+            to_header.strip(),
+            formataddr(('Tony Customer', 'tony.customer@test.example.com')),
+            f"Unexpected To header value in raw EML: {to_header!r}"
+        )
 
     @mute_logger('odoo.addons.mail.models.mail_mail')
     def test_mail_mail_return_path(self):
@@ -663,7 +709,7 @@ class TestMailMail(MailCommon):
         mail.write({'recipient_ids': [(5, 0), (4, partners_valid[1].id), (4, partners_falsy[0].id)]})
         notification.write({'res_partner_id': partners_valid[1].id})
         notification2 = notification.create({
-            'is_read': False,
+            'read_date': False,
             'mail_mail_id': mail.id,
             'mail_message_id': self.test_message.id,
             'notification_type': 'email',
@@ -1128,7 +1174,6 @@ class TestMailMailRace(MailCommon):
                 'res_partner_id': self.partner.id,
                 'mail_mail_id': mail.id,
                 'notification_type': 'email',
-                'is_read': True,
                 'notification_status': 'ready',
             })],
         })

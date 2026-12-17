@@ -9,6 +9,8 @@
             class="text-reset"
             t-att-href="line.product_id.website_url"
             name="o_cart_line_product_link"
+            t-att-tabindex="accessibilityHidden and '-1'"
+            t-att-aria-hidden="accessibilityHidden and 'true'"
         >
             <t t-out="0"/>
         </a>
@@ -67,7 +69,7 @@
                             always shown for unsellable lines, we use the raw image data as src
                             (which doesn't require access, unlike the image URL).
                         -->
-                        <t t-call="website_sale.cart_line_product_link">
+                        <t t-call="website_sale.cart_line_product_link" accessibilityHidden="True">
                             <img
                                 t-if="not line._is_sellable() and line.product_id.image_128"
                                 t-att-src="image_data_uri(line.product_id.image_128)"
@@ -155,7 +157,7 @@
                                 title="Remove"
                                 aria-label="Remove"
                             >
-                                <i class="oi oi-fw" data-icon="delete"/>
+                                <i class="oi oi-fw" data-icon="delete" role="img" aria-hidden="true"/>
                             </button>
                         </div>
                     </div>
@@ -177,20 +179,14 @@
             <t t-if="should_show_quantity_selector and line._is_sellable()">
                 <t t-set="min_line_qty" t-value="line._get_minimum_line_quantity()"/>
                 <t t-set="line_displayed_qty" t-value="line._get_displayed_quantity()"/>
-                <t t-set="minus_button_title">
-                    <t
-                        t-if="min_line_qty and line_displayed_qty &lt;= min_line_qty"
-                        t-out="line._get_minimum_qty_reached_message()"
-                    />
-                    <t t-else="">Remove one</t>
-                </t>
                 <button
                     name="minus_button"
                     class="btn btn-link d-inline-block border border-end-0"
-                    t-att-aria-label="minus_button_title"
-                    t-att-title="minus_button_title"
+                    aria-label="Remove one"
+                    title="Remove one"
+                    t-att-disabled="min_line_qty &gt; 1 and line_displayed_qty &lt;= min_line_qty"
                 >
-                    <i class="oi position-relative z-1" data-icon="remove"/>
+                    <i class="oi position-relative z-1" data-icon="remove" role="img" aria-hidden="true"/>
                 </button>
                 <input
                     type="text"
@@ -216,7 +212,7 @@
                     aria-label="Add one"
                     title="Add one"
                 >
-                    <i class="oi position-relative z-1" data-icon="add"/>
+                    <i class="oi position-relative z-1" data-icon="add" role="img" aria-hidden="true"/>
                 </button>
             </t>
             <t t-else="">
@@ -360,7 +356,7 @@
                 aria-controls="quick_reorder_sidebar"
                 t-att-disabled="not order_history"
             >
-                <i class="oi me-2" data-icon="undo"/>Quick reorder
+                <i class="oi me-2" data-icon="undo" role="img" aria-hidden="true"/>Quick reorder
             </button>
         </span>
         <t t-call="website_sale.quick_reorder_sidebar"/>
@@ -471,6 +467,7 @@
                             <button
                                 type="button"
                                 title="Press 'Enter' to add to cart"
+                                aria-label="Add to cart"
                                 class="o_wsale_quick_reorder_product_button btn btn-outline-primary"
                                 t-att-data-quantity="order_line.product_uom_qty"
                                 t-att-data-product-id="order_line.product_id.id"
@@ -478,7 +475,7 @@
                                 t-att-data-product-type="order_line.product_id.type"
                                 t-att-data-selected-combo-items="json.dumps(order_line._get_selected_combo_items())"
                             >
-                                <i class="oi" data-icon="add_shopping_cart"/>
+                                <i class="oi" data-icon="add_shopping_cart" role="img" aria-hidden="true"/>
                             </button>
                         </div>
                     </div>
@@ -499,14 +496,14 @@
                 t-att-data-publish="product.website_published and 'on' or 'off'"
             >
                 <div class="o_cart_product_image">
-                    <a t-att-href="product.website_url">
+                    <a t-att-href="product.website_url" tabindex="-1" aria-hidden="true">
                         <div t-field="product.image_128" t-options="{'widget': 'image', 'qweb_img_responsive': False, 'class': 'border rounded'}"/>
                     </a>
                 </div>
                 <div class="flex-grow-1">
                     <div class="d-flex justify-content-between">
                         <div>
-                            <a class="text-reset" t-att-href="product.website_url">
+                            <a class="text-reset d-block" t-att-href="product.website_url">
                                 <h6
                                     class="align-top text-wrap"
                                     t-out="product.with_context(display_default_code=False).display_name"
@@ -553,7 +550,7 @@
                                 t-att-data-product-type="product.type"
                                 t-att-data-show-quantity="is_view_active('website_sale.product_quantity')"
                             >
-                                <i class="oi d-md-none" data-icon="shopping_cart" role="presentation"/>
+                                <i class="oi d-md-none" data-icon="shopping_cart" role="img" aria-hidden="true"/>
                                 <span class="d-none d-md-inline">Add to cart</span>
                             </button>
                         </div>
@@ -590,7 +587,7 @@
                 title="Wishlist"
                 aria-label="Wishlist"
             >
-                <i class="oi oi-fw" data-icon="favorite"/>
+                <i class="oi oi-fw" data-icon="favorite" role="img" aria-hidden="true"/>
             </button>
         </xpath>
     </template>

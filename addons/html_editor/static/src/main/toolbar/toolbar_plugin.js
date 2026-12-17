@@ -1,7 +1,7 @@
 import { proxy } from "@odoo/owl";
-import { Plugin } from "@html_editor/plugin";
-import { isEmptyTextNode, isZWS } from "@html_editor/utils/dom_info";
-import { composeToolbarButton, Toolbar } from "./toolbar";
+import { Plugin, shared } from "@html_editor/plugin";
+import { isEmptyTextNode, isVisible, isZWS } from "@html_editor/utils/dom_info";
+import { composeToolbarButton, getShortcutTooltip, Toolbar } from "./toolbar";
 import { hasTouch, isMacOS, isIOS } from "@web/core/browser/feature_detection";
 import { registry } from "@web/core/registry";
 import { ToolbarMobile } from "./mobile_toolbar";
@@ -45,6 +45,7 @@ import { removeStyle } from "@html_editor/utils/dom";
  * @property {(selection: EditorSelection) => boolean} [isAvailable] ? *
  * @property {(selection: EditorSelection, nodes: Node[]) => boolean} [isActive]
  * @property {(selection: EditorSelection, nodes: Node[]) => boolean} [isDisabled]
+ * @property {boolean} [opensUi] The button opens some UI (dialog, popover...) that takes the focus
  *
  * @typedef {Object} ToolbarComponentItem
  * Adds a custom component to the toolbar.
@@ -67,6 +68,7 @@ import { removeStyle } from "@html_editor/utils/dom";
  * @property {string} id
  * @property {string} groupId
  * @property {TranslatedStringGetter} description
+ * @property {string} [hotkey]
  * @property {Function} run
  * @property {string} [icon]
  * @property {string} [iconClass]
@@ -74,6 +76,7 @@ import { removeStyle } from "@html_editor/utils/dom";
  * @property {(selection: EditorSelection) => boolean} isAvailable
  * @property {(selection: EditorSelection, nodes: Node[]) => boolean} [isActive]
  * @property {(selection: EditorSelection, nodes: Node[]) => boolean} [isDisabled]
+ * @property {boolean} [opensUi]
  *
  * @typedef {Object} ToolbarComponentButton
  * Adds a custom component to the toolbar (processed version with required fields).
@@ -97,17 +100,10 @@ export const DISABLED_NAMESPACE = "disabled";
 /** Toolbar namespaces that allow expanding to the full toolbar */
 
 /**
- * @typedef { Object } ToolbarShared
- * @property { ToolbarPlugin['getToolbarInfo'] } getToolbarInfo
- * @property { ToolbarPlugin['getIsToolbarOpen'] } getIsToolbarOpen
- */
-
-/**
  * @typedef {ToolbarGroup[]} toolbar_groups
  */
 
 /**
- * @typedef {((targetedNodes: Node[], editableSelection: EditorSelection) => string | undefined)[]} toolbar_namespace_providers
  * @typedef {string[]} expandable_toolbar_namespaces_providers
  */
 
@@ -159,8 +155,8 @@ export const DISABLED_NAMESPACE = "disabled";
 
 export class ToolbarPlugin extends Plugin {
     static id = "toolbar";
-    static dependencies = ["overlay", "selection", "userCommand"];
-    static shared = ["getToolbarInfo", "getIsToolbarOpen"];
+    static dependencies = ["overlay", "properties", "selection", "userCommand", "history"];
+    static shared = shared(["getToolbarInfo", "getIsToolbarOpen"]);
     /** @type {import("plugins").EditorResources} */
     resources = {
         on_selectionchange_handlers: this.handleSelectionChange.bind(this),
@@ -187,13 +183,35 @@ export class ToolbarPlugin extends Plugin {
             description: _t("Expand toolbar"),
             icon: "more_vert",
         },
-        toolbar_namespace_providers: [
-            withSequence(100, (targetedNodes, editableSelection) =>
-                this.isToolbarVisible(targetedNodes, editableSelection) ? "compact" : undefined
-            ),
-        ],
         expandable_toolbar_namespaces_providers: "compact",
     };
+
+    /**
+     * Determine the toolbar namespace for the current selection: a namespace
+     * declared by the `toolbar` property (when every visible targeted node has
+     * the same one), else the default "compact" when the toolbar should be
+     * visible.
+     *
+     * @param {Node[]} targetedNodes
+     * @param {EditorSelection} selection
+     * @returns {string | undefined}
+     */
+    computeNamespace(targetedNodes, selection) {
+        const visibleNodes = targetedNodes.filter(isVisible);
+        const parents = new Set(visibleNodes.map((node) => node.parentNode));
+        const contentNodes = visibleNodes.filter((node) => !parents.has(node));
+        if (contentNodes.length) {
+            const getNamespace = (node) => this.dependencies.properties.get(node, "toolbar");
+            const namespace = getNamespace(contentNodes[0]);
+            if (
+                namespace !== undefined &&
+                contentNodes.every((node) => getNamespace(node) === namespace)
+            ) {
+                return namespace;
+            }
+        }
+        return this.isToolbarVisible(targetedNodes, selection) ? "compact" : undefined;
+    }
 
     setup() {
         const groupIds = new Set();
@@ -322,11 +340,12 @@ export class ToolbarPlugin extends Plugin {
     getButtons() {
         /** @type {ToolbarItem[]} */
         const toolbarItems = this.getResource("toolbar_items");
+        const shortcuts = this.getResource("shortcuts");
 
         /** @type {(item: ToolbarCommandItem) => ToolbarCommandButton} */
         const commandItemToButton = (item) => {
             const command = this.dependencies.userCommand.getCommand(item.commandId);
-            return composeToolbarButton(command, item);
+            return composeToolbarButton(command, item, shortcuts);
         };
         /** @type {(item: ToolbarComponentItem) => ToolbarComponentButton} */
         const componentItemToButton = (item) => ({
@@ -411,6 +430,11 @@ export class ToolbarPlugin extends Plugin {
         if (this.isDestroyed || !this.document.isConnected) {
             return;
         }
+        // Ignore toolbar updates while a preview is active. The toolbar will be
+        // updated once the preview is committed or reverted.
+        if (this.dependencies.history.getIsPreviewing()) {
+            return;
+        }
         // Prevent toolbar to open if the selection is not in the editable area,
         // or if the selection is protected or protecting.
         if (
@@ -431,15 +455,11 @@ export class ToolbarPlugin extends Plugin {
             return;
         }
         // Determine the namespace to use
-        let currentNamespace = null;
-        let filteredtargetedNodes = [];
-        filteredtargetedNodes = this.getFilteredTargetedNodes(targetedNodes);
-        for (const fn of this.getResource("toolbar_namespace_providers")) {
-            currentNamespace = fn(filteredtargetedNodes, selectionData.editableSelection);
-            if (currentNamespace) {
-                break;
-            }
-        }
+        const filteredtargetedNodes = this.getFilteredTargetedNodes(targetedNodes);
+        let currentNamespace = this.computeNamespace(
+            filteredtargetedNodes,
+            selectionData.editableSelection
+        );
 
         if (currentNamespace === DISABLED_NAMESPACE) {
             this.closeToolbar();
@@ -530,17 +550,31 @@ export class ToolbarPlugin extends Plugin {
                 id: group.id,
                 buttons: group.buttons
                     .filter((button) => availableButtons.has(button))
-                    .map((button) => ({
-                        id: button.id,
-                        description: button.description(selection, targetedNodes),
-                        isDisabled: !!button.isDisabled?.(selection, targetedNodes),
-                        ...(button.Component
-                            ? pick(button, "Component", "props")
-                            : {
-                                  ...pick(button, "run", "icon", "iconClass", "text"),
-                                  isActive: !!button.isActive?.(selection, targetedNodes),
-                              }),
-                    })),
+                    .map((button) => {
+                        const description = button.description(selection, targetedNodes);
+                        const isDisabled = !!button.isDisabled?.(selection, targetedNodes);
+                        return {
+                            id: button.id,
+                            // A disabled button can't be used, so its shortcut is not shown.
+                            description: isDisabled
+                                ? description
+                                : getShortcutTooltip(description, button.hotkey),
+                            isDisabled,
+                            ...(button.Component
+                                ? pick(button, "Component", "props")
+                                : {
+                                      ...pick(
+                                          button,
+                                          "run",
+                                          "icon",
+                                          "iconClass",
+                                          "text",
+                                          "opensUi"
+                                      ),
+                                      isActive: !!button.isActive?.(selection, targetedNodes),
+                                  }),
+                        };
+                    }),
             }))
             // Filter out groups left empty
             .filter((group) => group.buttons.length > 0);

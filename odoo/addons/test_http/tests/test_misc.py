@@ -8,6 +8,8 @@ from http import HTTPStatus
 from socket import gethostbyname
 from unittest.mock import patch
 
+import psycopg2
+
 from odoo.http.dispatcher import conceal_debug_traceback, serialize_exception
 from odoo.http.requestlib import Request
 from odoo.http.router import root
@@ -183,6 +185,80 @@ class TestHttpMisc(TestHttpBase):
             HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE,
         ))
 
+    def test_misc11_primary_database_unreachable(self):
+        cursor = self.registry.cursor
+
+        def primary_down_cursor(readonly=False):
+            if not readonly:
+                # Simulate a primary database that refuses new connections.
+                raise psycopg2.OperationalError("FATAL:  the database system is shutting down\n")
+            return cursor(readonly=readonly)
+
+        self.authenticate("demo", "demo")
+        write_partner = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "params": {
+                "model": "res.partner",
+                "method": "write",
+                "args": [self.partner_demo.ids, {"name": "Marc Demo"}],
+                "kwargs": {},
+            },
+        }
+        for url, payload in (
+            ("/test_http/greeting-public?readonly=0", None),
+            ("/web/dataset/call_kw/res.partner/write", write_partner),
+        ):
+            with (
+                self.subTest(url=url),
+                patch.object(self.registry, "cursor", primary_down_cursor),
+                self.assertLogs("odoo.http", "WARNING") as capture,
+            ):
+                res = self.url_open(url, json=payload)
+                self.assertEqual(res.status_code, HTTPStatus.SERVICE_UNAVAILABLE)
+                self.assertNotIn("Traceback", res.text)
+                self.assertNotIn("the database system is shutting down", res.text)
+                self.assertEqual(capture.output, [
+                    Like("WARNING:odoo.http:Cannot open a read/write cursor\nTraceback...the database system is shutting down"),
+                ])
+
+    def test_misc12_log_response_body_size(self):
+        expected_body = b"Tek'ma'te"
+        for url, transfer_encoding in (
+            ('/test_http/greeting', None),
+            ('/test_http/greeting-stream', 'chunked'),
+        ):
+            with (
+                self.subTest(url=url),
+                self.assertLogs('odoo.http.server', logging.INFO) as capture,
+            ):
+                res = self.nodb_url_open(url)
+                res.raise_for_status()
+                self._wait_remaining_requests()  # the access log is emitted after the body is sent
+            self.assertEqual(res.content, expected_body)
+            self.assertEqual(res.headers.get('Transfer-Encoding'), transfer_encoding)
+            self.assertEqual(len(capture.records), 1)
+            self.assertEqual(capture.records[0].http_response_body, len(expected_body))
+
+    def test_misc13_close_response_iterable(self):
+        # PEP-3333: If the iterable returned by the application has a close() method,
+        # the server or gateway must call that method upon completion of the current request
+        for url, message in (
+            ('/test_http/greeting-call-on-close', 'call_on_close'),
+            ('/test_http/greeting-iter-not-body', 'close'),
+        ):
+            with (
+                self.subTest(url=url),
+                self.assertLogs('odoo.addons.test_http.controllers', logging.INFO) as capture,
+            ):
+                res = self.nodb_url_open(url)
+                res.raise_for_status()
+                self._wait_remaining_requests()
+            self.assertEqual(res.content, b"Tek'ma'te")
+            self.assertEqual(capture.output, [
+                f'INFO:odoo.addons.test_http.controllers:{message}',
+            ])
+
 
 @tagged('post_install', '-at_install')
 class TestHttpCors(TestHttpBase):
@@ -295,7 +371,7 @@ class TestHttpEnsureDb(TestHttpBase):
         self.assertEqual(res.text, 'basededonnée1')
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestContentDisposition(BaseCase):
 
     def test_content_disposition(self):

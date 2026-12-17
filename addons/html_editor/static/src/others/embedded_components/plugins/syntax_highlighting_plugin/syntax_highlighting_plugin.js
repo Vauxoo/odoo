@@ -19,6 +19,10 @@ function isTextareaOfSyntaxHighlight(el) {
     return el.nodeName === "TEXTAREA" && el.classList.contains("o_prism_source");
 }
 
+function isSyntaxHighlightHost(el) {
+    return el.matches?.(CODE_BLOCK_SELECTOR);
+}
+
 export class SyntaxHighlightingPlugin extends Plugin {
     static id = "syntaxHighlighting";
     static dependencies = [
@@ -34,12 +38,6 @@ export class SyntaxHighlightingPlugin extends Plugin {
     };
     /** @type {import("plugins").EditorResources} */
     resources = {
-        // Ensure focus can be preserved within the textarea:
-        is_node_editable_predicates: (node) => {
-            if (node?.classList?.contains("o_prism_source")) {
-                return true;
-            }
-        },
         system_attributes: "data-syntax-highlighting-autofocus",
 
         /** Handlers */
@@ -47,29 +45,30 @@ export class SyntaxHighlightingPlugin extends Plugin {
         on_history_commit_undone_handlers: () => this.addCodeBlocks(this.editable, true),
         on_history_commit_redone_handlers: () => this.addCodeBlocks(this.editable, true),
 
-        is_retagging_safe_predicates: (block) => {
-            if (isTextareaOfSyntaxHighlight(block)) {
-                return true;
-            }
-        },
         on_will_set_tag_handlers: (params) => {
             const { block, tagName, cursors } = params;
             if (tagName.toLowerCase() === "pre") {
                 // Remove invisible whitespace that would become visible in a `<pre>` element.
                 removeInvisibleWhitespace(params.block, cursors);
             }
-            if (isTextareaOfSyntaxHighlight(block)) {
+            if (isSyntaxHighlightHost(block) || isTextareaOfSyntaxHighlight(block)) {
                 params.block = this.convertToParagraph(block);
             }
         },
-        toolbar_namespace_providers: withSequence(70, (targetedNodes) => {
-            if (
-                targetedNodes.length &&
-                targetedNodes.every((node) => closestElement(node, ".o_syntax_highlighting"))
-            ) {
-                return DISABLED_NAMESPACE;
-            }
-        }),
+        /** Properties */
+        properties: [
+            {
+                predicate: (node) => closestElement(node, ".o_syntax_highlighting"),
+                toolbar: DISABLED_NAMESPACE,
+            },
+            // Ensure focus can be preserved within the textarea:
+            { predicate: ".o_prism_source", editable: true },
+            {
+                predicate: (block) =>
+                    isSyntaxHighlightHost(block) || isTextareaOfSyntaxHighlight(block),
+                retaggable: true,
+            },
+        ],
 
         /** Processors */
         clean_for_save_processors: withSequence(0, (root) => this.cleanForSave(root)),
@@ -211,6 +210,7 @@ export class SyntaxHighlightingPlugin extends Plugin {
             Object.assign(props, {
                 onTextareaFocus: () => this.dependencies.selection.stageFocus(),
                 convertToParagraph: ({ target }) => {
+                    this.dependencies.selection.stageSelection();
                     this.convertToParagraph(target);
                     this.dependencies.history.commit();
                 },
@@ -221,7 +221,6 @@ export class SyntaxHighlightingPlugin extends Plugin {
     }
 
     convertToParagraph(target) {
-        this.dependencies.selection.stageSelection();
         const component = target.closest(`[data-embedded]`);
         const embeddedProps = getEmbeddedProps(component);
         const baseContainer = this.dependencies.baseContainer.createBaseContainer({

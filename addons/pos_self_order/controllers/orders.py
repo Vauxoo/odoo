@@ -1,3 +1,4 @@
+import base64
 import math
 
 from odoo import http
@@ -7,7 +8,7 @@ from odoo.http import request
 from odoo.http.stream import content_disposition
 from odoo.service.model import call_kw
 from werkzeug.exceptions import Forbidden, NotFound, BadRequest, Unauthorized
-from odoo.exceptions import MissingError
+from odoo.exceptions import MissingError, UserError
 from odoo.tools import consteq
 
 
@@ -30,6 +31,8 @@ class PosSelfOrderController(http.Controller):
         pos_config, table = self._verify_authorization(access_token, table_identifier, order)
         if not pos_config.self_ordering_mode == device_type:
             raise Unauthorized("Invalid device type")
+        if order.get('partner_id') and not self._is_session_partner(pos_config, order['partner_id']):
+            order['partner_id'] = False
 
         # Create a safe copy of the order with only the necessary fields for order creation to
         # avoid potential security issues and to reduce the payload size
@@ -38,12 +41,32 @@ class PosSelfOrderController(http.Controller):
         order_ids = pos_config.env['pos.order'].browse([order['id'] for order in results['pos.order']])
         preset_id = order_ids.preset_id
 
+        for order in order_ids:
+            if not order.floating_order_name:
+                order.floating_order_name = order._get_self_order_floating_name(
+                    pos_config,
+                    safe_data,
+                    device_type,
+                    table,
+                    order.tracking_number,
+                )
+
         if preset_id and preset_id.service_at == 'delivery':
             self._ensure_delivery_fee(order_ids, preset_id)
+
+        if preset_id:
+            self._ensure_service_fee(order_ids, preset_id)
 
         # Recompute all prices from newly created lines to ensure price correctness and
         # avoid potential manipulation from the frontend
         order_ids.recompute_prices()
+
+        # A negative line (a price_extra configured below the product price) would offset
+        # the other lines of the order. A line priced at exactly 0 is still accepted: it can
+        # only come from the merchant's configuration and is auto-paid like any free order.
+        currency = pos_config.currency_id
+        if any(currency.compare_amounts(line.price_subtotal_incl, 0) < 0 for line in order_ids.lines):
+            raise UserError(self.env._("Invalid product configuration"))
 
         amount_total = order_ids.amount_total
 
@@ -61,8 +84,11 @@ class PosSelfOrderController(http.Controller):
         orders = self.env['pos.order']._load_pos_self_data_read(order, config)
 
         for o in orders:
-            del o['email']
-            del o['mobile']
+            if config.self_ordering_mode != 'kiosk':
+                # Kiosk needs this data to print the preparation receipt
+                del o['email']
+                del o['mobile']
+            o['partner_id'] = order._get_signed_self_partner_id(config, o['partner_id']) if o.get('partner_id') else False
 
         result = {
             'pos.order': orders,
@@ -108,6 +134,27 @@ class PosSelfOrderController(http.Controller):
             })
             order._compute_line_price(new_line, price=preset.delivery_product_price)
 
+    def _ensure_service_fee(self, order, preset):
+        """Add or remove the service fee line based on the preset configuration."""
+        service_fee_product = preset.service_fee_product_id
+        if not service_fee_product:
+            return
+
+        existing_service_fee_lines = order.lines.filtered(
+            lambda l: l.product_id == service_fee_product
+        )
+        if not preset.service_fee:
+            existing_service_fee_lines.unlink()
+        elif not existing_service_fee_lines:
+            order.env['pos.order.line'].sudo().create({
+                'order_id': order.id,
+                'product_id': service_fee_product.id,
+                'qty': 1,
+                'price_subtotal': 0.0,
+                'price_subtotal_incl': 0.0,
+                'full_product_name': service_fee_product.name,
+            })
+
     @http.route('/pos-self-order/get-order/<int:order_id>', auth='public', type='jsonrpc', website=True)
     def get_order(self, access_token, order_id, order_access_token):
         pos_config = self._verify_pos_config(access_token)
@@ -122,16 +169,17 @@ class PosSelfOrderController(http.Controller):
     def validate_partner(self, access_token, name, phone, street, zip, city, country_id, state_id=None, partner_id=None, email=None, preset_id=None):
         pos_config = self._verify_pos_config(access_token)
         preset = pos_config.env['pos.preset'].browse(int(preset_id)) if preset_id else False
-        existing_partner = pos_config.env['res.partner'].sudo().browse(int(partner_id)) if partner_id else False
+        POSOrder = pos_config.env['pos.order']
+        existing_partner = POSOrder._get_self_partner_from_token(pos_config, partner_id)
         google_places_api_key = request.env['ir.config_parameter'].sudo().get_str('google_address_autocomplete.google_places_api_key') or None
 
-        if existing_partner and existing_partner.exists():
+        if self._is_session_partner(pos_config, partner_id):
             if google_places_api_key and preset and preset.exists() and preset.service_at == 'delivery':
                 error = self._check_delivery_address_for_partner(preset, existing_partner)
                 if error:
                     return {'error': error}
             return {
-                'res.partner': existing_partner.read(['id'], load=False),
+                'res.partner': [{'id': partner_id}],
             }
 
         state_id = pos_config.env['res.country.state'].browse(int(state_id)) if state_id else False
@@ -147,13 +195,14 @@ class PosSelfOrderController(http.Controller):
             'state_id': state_id.id if state_id else False,
             'company_id': pos_config.company_id.id,
         })
+        request.session['pos_self_order_partner_id'] = partner_sudo.id
         if google_places_api_key and preset and preset.exists() and preset.service_at == 'delivery':
             error = self._check_delivery_address_for_partner(preset, partner_sudo)
             if error:
                 return {'error': error}
 
         return {
-            'res.partner': partner_sudo.read(['id'], load=False),
+            'res.partner': [{'id': POSOrder._get_signed_self_partner_id(pos_config, partner_sudo.id)}],
         }
 
     def _check_delivery_address_for_partner(self, preset, partner):
@@ -178,6 +227,10 @@ class PosSelfOrderController(http.Controller):
                 'message': self.env._("Delivery isn't available for this address. You can still place your order using another method."),
             }
         return None
+
+    def _is_session_partner(self, pos_config, signed_partner):
+        partner = pos_config.env['pos.order']._get_self_partner_from_token(pos_config, signed_partner)
+        return bool(partner) and partner.id == request.session.get('pos_self_order_partner_id')
 
     @http.route('/pos-self-order/remove-order', auth='public', type='jsonrpc', website=True)
     def remove_order(self, access_token, order_id, order_access_token):
@@ -222,6 +275,28 @@ class PosSelfOrderController(http.Controller):
             # Remove orders that no longer exist on the server but are still shown in the self-order UI
             pos_config._notify('REMOVE_ORDERS', {'deleted_order_tokens': deleted_order_tokens})
         return self._generate_return_values(orders, pos_config) if orders else {}
+
+    @http.route('/pos-self-order/kiosk/change-receipt/<int:order_id>', auth='public', type='jsonrpc', website=True)
+    def pos_self_order_change_receipt(self, access_token, order_id, order_access_token):
+        pos_config = self._verify_pos_config(access_token)
+        if pos_config.self_ordering_mode != 'kiosk':
+            raise Forbidden()
+        pos_order_sudo = self._verify_pos_order(pos_config, order_id, order_access_token).sudo()
+
+        receipts = {}
+        default_lang = pos_order_sudo.config_id.self_ordering_default_user_id.lang
+        data = pos_order_sudo.with_company(pos_order_sudo.company_id)\
+            .with_context(reprint_preparation_receipt=True, lang=default_lang)\
+            ._order_change_receipts_generate_html()
+
+        for printer, htmls in data.items():
+            # For the moment, the backend only generates 80mm receipts
+            if printer.paper_size != '80' or not htmls:
+                continue
+            images = pos_order_sudo.env['ir.actions.report']._run_image_engine('wkhtmltopdf', htmls, 512, 0)
+            receipts[printer.id] = [base64.b64encode(image).decode() for image in images] if all(images) else []
+
+        return {'receipts': receipts}
 
     @http.route('/pos-self-order/receipt/<int:order_id>', auth='public', type='http')
     def pos_self_order_receipt(self, order_id, access_token=None):
@@ -305,11 +380,6 @@ class PosSelfOrderController(http.Controller):
         preset = pos_config.env['pos.preset'].browse(preset_id)
         return preset.get_available_slots()
 
-    def _get_order_prices(self, lines):
-        amount_untaxed = sum(lines.mapped('price_subtotal'))
-        amount_total = sum(lines.mapped('price_subtotal_incl'))
-        return amount_total, amount_untaxed
-
     @http.route('/pos-self/autocomplete/address', methods=['POST'], type='jsonrpc', auth='public', website=True)
     def pos_self_order_autocomplete_address(self, access_token, partial_address, **kwargs):
         self._verify_pos_config(access_token)
@@ -340,6 +410,18 @@ class PosSelfOrderController(http.Controller):
 
     def _verify_config_constraint(self, pos_config_sudo):
         return not pos_config_sudo or (pos_config_sudo.self_ordering_mode != 'mobile' and pos_config_sudo.self_ordering_mode != 'kiosk')
+
+    def _verify_pos_order(self, pos_config, order_id, order_access_token):
+        """Verify the POS order and its access token for the given POS config."""
+        pos_order = pos_config.env['pos.order'].browse(int(order_id))
+        if (
+            not pos_order.exists()
+            or pos_order.config_id != pos_config
+            or not order_access_token
+            or not consteq(pos_order.access_token, order_access_token)
+        ):
+            raise NotFound()
+        return pos_order
 
     def _verify_authorization(self, access_token, table_identifier, order):
         """

@@ -11,6 +11,7 @@ from odoo import Command, _, api, fields, models
 from odoo.exceptions import LockError, UserError
 from odoo.tools import float_is_zero, float_compare
 from odoo.tools import BinaryBytes
+from odoo.release import documentation_url
 
 from odoo.addons.l10n_in.models.account_invoice import EDI_CANCEL_REASON
 
@@ -37,15 +38,6 @@ class AccountMove(models.Model):
         index='btree_not_null',
         tracking=True,
         readonly=True,
-    )
-    l10n_in_edi_attachment_id = fields.Many2one(
-        comodel_name='ir.attachment',
-        string="E-Invoice(IN) Attachment",
-        compute=lambda self: self._compute_linked_attachment_id(
-            'l10n_in_edi_attachment_id',
-            'l10n_in_edi_attachment_file'
-        ),
-        depends=['l10n_in_edi_attachment_file']
     )
     l10n_in_edi_attachment_file = fields.Binary(
         string="E-Invoice(IN) File",
@@ -91,7 +83,7 @@ class AccountMove(models.Model):
             "The currently selected GSP (Tera Soft) will be deprecated soon.\n"
             "To ensure uninterrupted e-Invoice and E-way operations, please switch to BVM GSP as per the"
         )
-        if not self.env.is_admin():
+        if not (self.env.su or self.env.user._is_admin()):
             edi_error_message += _(
                 "\n\nYou must contact your system administrator to update the GSP."
             )
@@ -103,7 +95,7 @@ class AccountMove(models.Model):
                 'action': {
                     'name': _("Documentation"),
                     'type': 'ir.actions.act_url',
-                    'url': 'https://www.odoo.com/documentation/saas-19.1/applications/finance/fiscal_localizations/india.html#gsp-configuration',
+                    'url': f'{documentation_url}/applications/finance/fiscal_localizations/india.html#gsp-configuration',
                 }
             }
             move.l10n_in_warning = l10n_in_warning
@@ -190,8 +182,8 @@ class AccountMove(models.Model):
 
     def _get_l10n_in_edi_response_json(self):
         self.ensure_one()
-        if self.l10n_in_edi_attachment_id:
-            return json.loads(self.l10n_in_edi_attachment_id.sudo().raw.content)
+        if self.l10n_in_edi_attachment_file:
+            return json.loads(self.l10n_in_edi_attachment_file.content)
         return {}
 
     def _l10n_in_lock_invoice(self):
@@ -341,7 +333,6 @@ class AccountMove(models.Model):
             'mimetype': 'application/json',
             'company_id': self.company_id.id,
         })
-        self.l10n_in_edi_attachment_id = attachment.id
         self.l10n_in_edi_status = 'sent'
         message = []
         for partner in partners:
@@ -634,18 +625,14 @@ class AccountMove(models.Model):
         is_intra_state = self.l10n_in_state_id == self.company_id.state_id
         is_overseas = self.l10n_in_gst_treatment == "overseas"
         is_price_adjustment = self.l10n_in_adjustment_type == 'price_adjustment'
-        line_ids = []
-        global_discount_line_ids = []
-        grouping_lines = self.invoice_line_ids.grouped(
-            lambda l: l.display_type == 'product' and (l._l10n_in_is_global_discount() and 'global_discount' or 'lines')
+        global_discount_lines, product_lines, _other_lines = self.invoice_line_ids.partitioned(
+            lambda l: l.display_type == 'product' and l._l10n_in_is_global_discount(),
+            lambda l: l.display_type == 'product',
         )
-        default_line = self.env['account.move.line'].browse()
-        lines = grouping_lines.get('lines', default_line)
-        global_discount_line = grouping_lines.get('global_discount', default_line)
         tax_details_per_record = tax_details['tax_details_per_record']
         sign = self.is_inbound() and -1 or 1
         rounding_amount = sum(line.balance for line in self.line_ids if line.display_type == 'rounding') * sign
-        global_discount_amount = sum(line.balance for line in global_discount_line) * -sign
+        global_discount_amount = sum(line.balance for line in global_discount_lines) * -sign
         in_round = self._l10n_in_round_value
         json_payload = {
             "Version": "1.1",
@@ -680,7 +667,7 @@ class AccountMove(models.Model):
                     tax_details_per_record.get(line, {}),
                     is_price_adjustment
                 )
-                for index, line in enumerate(lines, start=1)
+                for index, line in enumerate(product_lines, start=1)
             ],
             "ValDtls": {
                 "AssVal": in_round(tax_details['base_amount']),
@@ -846,3 +833,9 @@ class AccountMove(models.Model):
             else:
                 return authenticate_response
         return response
+
+    def _get_invoice_files(self):
+        invoice_files = super()._get_invoice_files()
+        if edi_file := self.l10n_in_edi_attachment_file:
+            invoice_files.append({'file': edi_file, 'send': True, 'chatter': True})
+        return invoice_files

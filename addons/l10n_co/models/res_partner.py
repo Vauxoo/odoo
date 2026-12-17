@@ -8,7 +8,6 @@ from odoo.addons.l10n_co.tools.partner_identifiers import (
     CO_DIAN_CODES,
     CO_FOREIGN_ID_DIAN_CODE,
     CO_FOREIGN_VAT_DIAN_CODE,
-    CO_NIT_DIAN_CODE,
 )
 
 
@@ -43,7 +42,7 @@ class ResPartner(models.Model):
                 if vals.get('category') not in TIN_CATEGORIES:
                     dian_code = CO_FOREIGN_ID_DIAN_CODE
                 elif 'CO' in (vals.get('countries') or []):
-                    dian_code = CO_NIT_DIAN_CODE
+                    dian_code = CO_DIAN_CODES['CO_NIT']
                 else:
                     dian_code = CO_FOREIGN_VAT_DIAN_CODE
             partner.l10n_co_dian_id_code = dian_code
@@ -52,3 +51,12 @@ class ResPartner(models.Model):
     @api.model
     def _get_all_additional_identifiers_metadata(self):
         return {**super()._get_all_additional_identifiers_metadata(), **CO_ADDITIONAL_IDENTIFIERS_METADATA}
+
+    @api.model
+    def _get_portal_additional_identifiers(self, country_sudo, **kwargs):
+        optional, mandatory = super()._get_portal_additional_identifiers(country_sudo, **kwargs)
+        if self.env.company.account_fiscal_country_id.code == 'CO':
+            optional.add('PASSPORT')
+            if country_sudo.code == 'CO':
+                optional.update({'CO_CC', 'CO_CE'})
+        return optional, mandatory

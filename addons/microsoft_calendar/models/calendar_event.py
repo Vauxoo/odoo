@@ -30,7 +30,7 @@ ATTENDEE_CONVERTER_M2O = {
 VIDEOCALL_URL_PATTERNS = (
     r'https://teams.microsoft.com',
 )
-MAX_RECURRENT_EVENT = 720
+MAX_RECURRENT_EVENT = 730
 
 _logger = logging.getLogger(__name__)
 
@@ -226,7 +226,8 @@ class CalendarEvent(models.Model):
         if self.env.user._get_microsoft_sync_status() != "sync_paused" and values.get('recurrency'):
             for event in self:
                 if not event.recurrency and not event.recurrence_id:
-                    event._microsoft_delete(event._get_organizer(), event.microsoft_id, timeout=3)
+                    if event.microsoft_id:
+                        event._microsoft_delete(event._get_organizer(), event.microsoft_id, timeout=3)
                     event.microsoft_id = False
                     event.ms_universal_event_id = False
 
@@ -247,7 +248,8 @@ class CalendarEvent(models.Model):
             self.recurrence_id.need_sync_m = True
         return res
 
-    def unlink(self):
+    @api.ondelete(at_uninstall=False)
+    def _unlink_except_recurrent_sync(self):
         # Forbid recurrent events unlinking from calendar list view with sync active.
         if self and self._check_microsoft_sync_status():
             synced_events = self._get_synced_events()
@@ -255,7 +257,6 @@ class CalendarEvent(models.Model):
             recurrence_deletion = any(ev.recurrency and ev.recurrence_id and ev.follow_recurrence for ev in synced_events)
             if not change_from_microsoft and recurrence_deletion:
                 self._forbid_recurrence_update()
-        return super().unlink()
 
     def _recreate_event_different_organizer(self, values, sender_user):
         """ Copy current event values, delete it and recreate it with the new organizer user. """
@@ -742,3 +743,8 @@ class CalendarEvent(models.Model):
         self.ensure_one()
         has_different_owner = self.user_id and self.user_id != sender_user
         return has_different_owner
+
+    def _creation_message(self):
+        if self.env.context.get('microsoft_calendar_from_sync'):
+            return _('Calendar Event imported from Outlook')
+        return super()._creation_message()

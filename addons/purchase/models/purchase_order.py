@@ -6,7 +6,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from dateutil.relativedelta import relativedelta
-from markupsafe import escape, Markup
+from markupsafe import Markup
 from werkzeug.urls import url_encode
 
 from odoo import api, fields, models, _
@@ -118,12 +118,12 @@ class PurchaseOrder(models.Model):
         copy=False,
         tracking=True)
     lock_confirmed_po = fields.Selection(related="company_id.po_lock")
-    order_line = fields.One2many('purchase.order.line', 'order_id', string='Order Lines', copy=True)
+    order_line = fields.One2many('purchase.order.line', 'order_id', string='Order Lines', copy=True, bypass_search_access=True)
     acknowledged = fields.Boolean(
         'Acknowledged', copy=False, tracking=True,
         help="It indicates that the vendor has acknowledged the receipt of the purchase order.")
     note = fields.Html('Terms and Conditions')
-
+    tag_ids = fields.Many2many('purchase.order.tag', string='Tags')
     partner_bill_count = fields.Integer(related='partner_id.supplier_invoice_count')
     bill_matched_ratio = fields.Float(compute='_compute_bill_matched_ratio', string='Bill Matched Ratio')
     invoice_count = fields.Integer(compute="_compute_invoice", string='Bill Count', copy=False, default=0, store=True)
@@ -144,7 +144,7 @@ class PurchaseOrder(models.Model):
     amount_total = fields.Monetary(string='Total', store=True, readonly=True, compute='_amount_all')
     amount_total_cc = fields.Monetary(string="Total in currency", store=True, readonly=True, compute="_amount_all", currency_field="company_currency_id")
 
-    fiscal_position_id = fields.Many2one('account.fiscal.position', string='Fiscal Position', domain="['|', ('company_id', '=', False), ('company_id', '=', company_id)]")
+    fiscal_position_id = fields.Many2one('account.fiscal.position', string='Fiscal Position', ui_domain="['|', ('company_id', '=', False), ('company_id', '=', company_id)]")
     tax_country_id = fields.Many2one(
         comodel_name='res.country',
         compute='_compute_tax_country_id',
@@ -165,7 +165,7 @@ class PurchaseOrder(models.Model):
         readonly=False,
         required=True,
     )
-    payment_term_id = fields.Many2one('account.payment.term', 'Payment Terms', domain="['|', ('company_id', '=', False), ('company_id', '=', company_id)]")
+    payment_term_id = fields.Many2one('account.payment.term', 'Payment Terms', ui_domain="['|', ('company_id', '=', False), ('company_id', '=', company_id)]")
     incoterm_id = fields.Many2one('account.incoterms', 'Incoterm',
         compute="_compute_incoterm_id", store=True, readonly=False,
         help="International Commercial Terms are a series of predefined commercial terms used in international transactions.")
@@ -464,7 +464,13 @@ class PurchaseOrder(models.Model):
                     seq_date = fields.Datetime.context_timestamp(self, fields.Datetime.to_datetime(vals['date_order']))
                 vals['name'] = self_comp.env['ir.sequence'].next_by_code('purchase.order', sequence_date=seq_date) or '/'
             orders |= super(PurchaseOrder, self_comp).create(vals)
+        orders.filtered(lambda po: po.state == 'purchase')._check_approval_allowed()
         return orders
+
+    def write(self, vals):
+        if vals.get('state') == 'purchase':
+            self.filtered(lambda po: po.state != 'purchase')._check_approval_allowed()
+        return super().write(vals)
 
     @api.ondelete(at_uninstall=False)
     def _unlink_if_cancelled(self):
@@ -771,7 +777,7 @@ class PurchaseOrder(models.Model):
                 'partner_id': self.partner_id.id,
             },
             'domain': [
-                ('partner_id', 'in', (self.partner_id | self.partner_id.commercial_partner_id).ids),
+                ('partner_id.commercial_partner_id', '=', self.partner_id.commercial_partner_id.id),
                 ('company_id', 'in', self.env.company.ids),
                 '|', '|',
                 ('purchase_order_id', '=', self.id),
@@ -920,23 +926,46 @@ class PurchaseOrder(models.Model):
             if oldest_rfq:
                 # Merge RFQs into the oldest purchase order
                 rfqs -= oldest_rfq
-                for rfq_line in rfqs.order_line:
-                    existing_line = oldest_rfq.order_line.filtered(lambda l: l.display_type not in ['line_section', 'line_subsection', 'line_note'] and
-                                                                                l.product_id == rfq_line.product_id and
-                                                                                l.uom_id == rfq_line.uom_id and
-                                                                                l.analytic_distribution == rfq_line.analytic_distribution and
-                                                                                l.discount == rfq_line.discount and
-                                                                                abs(l.date_planned - rfq_line.date_planned).total_seconds() <= 86400  # 24 hours in seconds
-                                                                        )
-                    if len(existing_line) > 1:
-                        existing_line[0].product_qty += sum(existing_line[1:].mapped('product_qty'))
-                        existing_line[1:].unlink()
-                        existing_line = existing_line[0]
+                # Only lines before the first section are merged, as we can't know which sections belong together
+                unsectioned_lines = self.env['purchase.order.line']
+                lines_to_merge = {}
+                for rfq in oldest_rfq + rfqs:
+                    for rfq_line in rfq.order_line:
+                        if rfq_line.display_type in ['line_section', 'line_subsection']:
+                            break
+                        if rfq == oldest_rfq:
+                            unsectioned_lines += rfq_line
+                            continue
+                        existing_line = unsectioned_lines.filtered(
+                            lambda line: not line.display_type
+                            and line.product_id == rfq_line.product_id
+                            and line.uom_id == rfq_line.uom_id
+                            and line.analytic_distribution == rfq_line.analytic_distribution
+                            and line.discount == rfq_line.discount
+                            and line.name == rfq_line.name
+                            and line.price_unit == rfq_line.price_unit
+                            and abs(line.date_planned - rfq_line.date_planned).total_seconds() <= 86400  # 24 hours in seconds
+                        )
+                        if len(existing_line) > 1:
+                            existing_line[0].product_qty += sum(existing_line[1:].mapped('product_qty'))
+                            unsectioned_lines -= existing_line[1:]
+                            existing_line[1:].unlink()
+                            existing_line = existing_line[0]
 
-                    if existing_line:
-                        existing_line._merge_po_line(rfq_line)
-                    else:
-                        rfq_line.order_id = oldest_rfq
+                        if existing_line:
+                            lines_to_merge[rfq_line] = existing_line
+                        else:
+                            unsectioned_lines += rfq_line
+                section_lines = (oldest_rfq + rfqs).order_line - unsectioned_lines - self.env['purchase.order.line'].concat(lines_to_merge)
+
+                # Keep a copy of the moved lines on their cancelled RFQ, before merging the quantities
+                ((unsectioned_lines + section_lines) - oldest_rfq.order_line).copy()
+                for rfq_line, existing_line in lines_to_merge.items():
+                    existing_line._merge_po_line(rfq_line)
+                oldest_rfq.write({'order_line': [
+                    Command.update(line.id, {'order_id': oldest_rfq.id, 'sequence': sequence})
+                    for sequence, line in enumerate(unsectioned_lines + section_lines, start=10)
+                ]})
 
                 # Merge source documents and vendor references
                 all_origin = rfqs.mapped('origin')
@@ -1087,11 +1116,11 @@ class PurchaseOrder(models.Model):
         rfq_late_group = self.env['purchase.order']._read_group(rfq_late_domain, groupby, aggregate)
         _update('late', result, rfq_late_group)
 
-        rfq_not_acknowledge = [('state', 'in', ['purchase', 'done']), ('acknowledged', '=', False)]
+        rfq_not_acknowledge = [('state', '=', 'purchase'), ('acknowledged', '=', False)]
         rfq_not_acknowledge_group = self.env['purchase.order']._read_group(rfq_not_acknowledge, groupby, aggregate)
         _update('not_acknowledged', result, rfq_not_acknowledge_group)
 
-        rfq_late_receipt = [('state', 'in', ['purchase', 'done']), ('is_late', '=', True)]
+        rfq_late_receipt = [('state', '=', 'purchase'), ('is_late', '=', True)]
         rfq_late_receipt_group = self.env['purchase.order']._read_group(rfq_late_receipt, groupby, aggregate)
         _update('late_receipt', result, rfq_late_receipt_group)
 
@@ -1152,7 +1181,8 @@ class PurchaseOrder(models.Model):
                 email_layout_xmlid="mail.mail_notification_layout_with_responsible_signature",
                 email_values={'email_to': self.env.user.email, 'recipient_ids': []},
             )
-            return {'toast_message': escape(_("A sample email has been sent to %s.", self.env.user.email))}
+            return {'toast_message': _("A sample email has been sent to %s.", self.env.user.email)}
+        return {'toast_message': _("Failed to send the email."), 'toast_type': "danger"}
 
     def _send_reminder_open_composer(self,template_id):
         self.ensure_one()
@@ -1221,9 +1251,6 @@ class PurchaseOrder(models.Model):
 
     def _get_catalog_currency(self):
         return self.currency_id or super()._get_catalog_currency()
-
-    def _get_product_catalog_domain(self):
-        return super()._get_product_catalog_domain() & Domain('purchase_ok', '=', True)
 
     def _is_readonly(self) -> bool:
         """ Return whether the purchase order is read-only or not based on the state.
@@ -1340,6 +1367,10 @@ class PurchaseOrder(models.Model):
                     self.date_order))
             or self.env.user.has_group('purchase.group_purchase_manager'))
 
+    def _check_approval_allowed(self):
+        if not self.env.su and not all(order._approval_allowed() for order in self):
+            raise UserError(_("Only a purchase manager can approve this purchase order."))
+
     def get_localized_date_planned(self, date_planned=False):
         """Returns the localized date planned in the timezone of the order's user or the
         company's partner or UTC if none of them are set."""
@@ -1362,7 +1393,7 @@ class PurchaseOrder(models.Model):
         # create or update the activity
         activity = self.env['mail.activity'].search([
             ('summary', '=', _('Date Updated')),
-            ('res_model_id', '=', 'purchase.order'),
+            ('res_model', '=', 'purchase.order'),
             ('res_id', '=', self.id),
             ('user_id', '=', self.user_id.id)], limit=1)
         if activity:

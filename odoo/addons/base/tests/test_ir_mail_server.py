@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 # Part of Odoo. See LICENSE file for full copyright and licensing details.
 
 import email.message
@@ -9,7 +8,6 @@ from unittest.mock import patch
 
 import psycopg2.errors
 
-from odoo import tools
 from odoo.addons.base.models.ir_mail_server import MailDeliveryException
 from odoo.addons.base.tests import mail_examples
 from odoo.addons.base.tests.common import MockSmtplibCase
@@ -37,7 +35,7 @@ class _FakeSMTP:
 
 
 @tagged('mail_server')
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class EmailConfigCase(TransactionCase):
 
     @patch.dict(config.options, {"email_from": "settings@example.com"})
@@ -51,7 +49,7 @@ class EmailConfigCase(TransactionCase):
 
 
 @tagged('mail_server')
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestIrMailServer(TransactionCase, MockSmtplibCase):
 
     @classmethod
@@ -365,6 +363,25 @@ class TestIrMailServer(TransactionCase, MockSmtplibCase):
             message_from='"specific_user" <test@custom_domain.com>',
             from_filter='random.domain',
         )
+
+    @patch.dict(config.options, {'smtp_user': 'config-user', 'smtp_password': 'config-password', 'smtp_server': 'config-host.com'})
+    def test_mail_server_send_email_explicit_host(self):
+        # use the CLI server
+        with self.subTest("Use CLI server"), self.mock_smtplib_connection(), patch.object(self.testing_smtp_session, 'login') as login:
+            message = self._build_email(mail_from='specific_user@test.com')
+            self.env['ir.mail_server'].send_email(message, smtp_server='config-host.com')
+            login.assert_called_once_with('config-user', 'config-password')
+
+        # don't use the CLI server
+        for user in (None, 'explicit-user'):
+            with self.subTest(user=user), self.mock_smtplib_connection(), patch.object(self.testing_smtp_session, 'login') as login:
+                message = self._build_email(mail_from='specific_user@test.com')
+                self.env['ir.mail_server'].send_email(message, smtp_server='example.com', smtp_user=user)
+                if user:
+                    login.assert_called_once_with(user, '')
+                else:
+                    login.assert_not_called()
+                self.assertEqual(len(self.emails), 1)
 
     @mute_logger('odoo.models.unlink')
     def test_mail_server_send_email_IDNA(self):

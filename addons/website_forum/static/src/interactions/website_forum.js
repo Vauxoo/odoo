@@ -1,4 +1,5 @@
 import { closestScrollable, scrollTo } from "@html_builder/utils/scrolling";
+import { loadEditorBundle } from "@html_editor/public/load_editor_bundle";
 import { markup, usePlugin } from "@odoo/owl";
 import { location } from "@web/core/browser/browser";
 import { cookie } from "@web/core/browser/cookie";
@@ -11,7 +12,6 @@ import { BootstrapInstance } from "@web/core/utils/bootstrap_plugin";
 import { htmlJoin } from "@web/core/utils/html";
 import { Interaction } from "@web/public/interaction";
 import { session } from "@web/session";
-import { WebsiteForumWysiwyg } from "@website_forum/components/website_forum_wysiwyg/website_forum_wysiwyg";
 import { FlagMarkAsOffensiveDialog } from "../components/flag_mark_as_offensive/flag_mark_as_offensive";
 import { WebsiteForumTagsWrapper } from "../components/website_forum_tags_wrapper";
 
@@ -74,7 +74,7 @@ export class WebsiteForum extends Interaction {
         // welcome message action button
         const forumRegisterUrlEl = this.el.querySelector(".forum_register_url");
         if (forumRegisterUrlEl) {
-            const forumLogin = `${location.origin}/odoo?redirect=${encodeURIComponent(
+            const forumLogin = `${forumRegisterUrlEl.href}?redirect=${encodeURIComponent(
                 location.href
             )}`;
             forumRegisterUrlEl.href = forumLogin;
@@ -98,41 +98,21 @@ export class WebsiteForum extends Interaction {
             });
         }
 
-        this.el.querySelectorAll("textarea.o_wysiwyg_loader").forEach((textareaEl) => {
-            const editorKarma = parseInt(textareaEl.dataset.karma || 0); // default value for backward compatibility
-            const hasFullEdit = parseInt(this.el.querySelector("#karma").value) >= editorKarma;
-            const isReply = !!textareaEl.closest("#post_reply");
-            const props = {
-                textareaEl,
-                fullEdit: hasFullEdit,
-                getRecordInfo: () => ({
-                    context: this.services.website_page.context,
-                    resModel: "forum.post",
-                    // Id is retrieved from URL, which is either:
-                    // - /forum/name-1/post/something-5
-                    // - /forum/name-1/post/something-5/edit
-                    // TODO: Make this more robust.
-                    resId: +location.pathname.split("-").slice(-1)[0].split("/")[0],
-                }),
-                ...(!isReply && {
-                    resizable: !isMobileOS(),
-                    height: "350px",
-                }),
-            };
-            const wysiwygWrapper = textareaEl.closest(".o_wysiwyg_textarea_wrapper");
-            textareaEl.style.display = "none";
-            wysiwygWrapper.after(textareaEl);
-            wysiwygWrapper.replaceChildren();
-
-            this.mountComponent(wysiwygWrapper, WebsiteForumWysiwyg, props);
-        });
+        const textareaEls = this.el.querySelectorAll("textarea.o_wysiwyg_loader");
+        if (textareaEls.length) {
+            this.waitFor(loadEditorBundle("website_profile.assets_html_editor")).then(() =>
+                this.mountWysiwygs(textareaEls)
+            );
+        }
 
         this.el.querySelectorAll(".o_wforum_bio_popover").forEach((authorBox) => {
+            const bioTemplate = authorBox.querySelector(".o_wforum_bio_template");
             this.bootstrap.getOrCreateInstance(window.Popover, authorBox, {
                 trigger: "hover",
                 offset: "10",
                 animation: false,
                 html: true,
+                content: () => bioTemplate.content.cloneNode(true),
                 customClass: "o_wforum_bio_popover_container shadow-sm",
             });
         });
@@ -145,6 +125,47 @@ export class WebsiteForum extends Interaction {
                 post.querySelector(".o_wforum_relative_datetime").textContent =
                     luxon.DateTime.fromSQL(post.dataset.lastActivity, { zone: "utc" }).toRelative();
             });
+    }
+
+    mountWysiwygs(textareaEls) {
+        const WebsiteForumWysiwyg = registry
+            .category("lazy_components")
+            .get("website_forum.WebsiteForumWysiwyg");
+        textareaEls.forEach((textareaEl) => {
+            const editorKarma = parseInt(textareaEl.dataset.karma || 0); // default value for backward compatibility
+            const hasFullEdit = parseInt(this.el.querySelector("#karma").value) >= editorKarma;
+            const isReply = !!textareaEl.closest("#post_reply");
+            const props = {
+                textareaEl,
+                fullEdit: hasFullEdit,
+                getRecordInfo: () => {
+                    // Id is retrieved from URL, which is either:
+                    // - /forum/name-1/post/something-5
+                    // - /forum/name-1/post/something-5/edit
+                    // - /forum/name-1/ask (returns null resId to avoid matching
+                    //   forum_id with resModel forum.post)
+                    // TODO: Make this more robust.
+                    const pathname = location.pathname;
+                    const isPostPage = pathname.includes("/post/");
+                    const rawId = +pathname.split("-").slice(-1)[0].split("/")[0];
+                    return {
+                        context: this.services.website_page.context,
+                        resModel: "forum.post",
+                        resId: isPostPage && !isNaN(rawId) ? rawId : null,
+                    };
+                },
+                ...(!isReply && {
+                    resizable: !isMobileOS(),
+                    height: "350px",
+                }),
+            };
+            const wysiwygWrapper = textareaEl.closest(".o_wysiwyg_textarea_wrapper");
+            textareaEl.style.display = "none";
+            wysiwygWrapper.after(textareaEl);
+            wysiwygWrapper.replaceChildren();
+
+            this.mountComponent(wysiwygWrapper, WebsiteForumWysiwyg, props);
+        });
     }
 
     /**
@@ -223,8 +244,9 @@ export class WebsiteForum extends Interaction {
                 currentTarget
                     .querySelectorAll("button[type='submit'], a.a-submit")
                     .forEach((btnEl) => {
-                        btnEl.querySelector("i").remove();
+                        btnEl.querySelector("span").remove();
                         btnEl.disabled = false;
+                        btnEl.classList.remove("o_btn_loading", "disabled", "pe-none");
                     });
             }, 0);
         }
@@ -235,9 +257,13 @@ export class WebsiteForum extends Interaction {
      */
     onExpandAnswerClick(ev) {
         if (ev.target.matches(".o_wforum_expand_toggle")) {
-            ev.currentTarget.classList.toggle("o_expand");
+            const isExpanded = ev.currentTarget.classList.toggle("o_expand");
             ev.currentTarget.classList.toggle("min-vh-100");
             ev.currentTarget.classList.toggle("w-lg-50");
+            ev.target.setAttribute(
+                "aria-label",
+                isExpanded ? _t("Collapse the reply box") : _t("Expand the reply box")
+            );
         } else if (ev.target.matches(".o_wforum_discard_btn")) {
             ev.currentTarget.classList.remove("o_expand", "min-vh-100");
             ev.currentTarget.classList.add("w-lg-50");
@@ -525,9 +551,8 @@ export class WebsiteForum extends Interaction {
         cookie.set("forum_welcome_message", false, 24 * 60 * 60 * 365, "optional");
         const forumIntroEl = this.el.querySelector(".forum_intro");
         forumIntroEl.style.height = getComputedStyle(forumIntroEl).height;
-        forumIntroEl.classList.add("overflow-hidden");
-        forumIntroEl.style.transition = "height 1s";
-        forumIntroEl.classList.add("h-0");
+        void forumIntroEl.offsetHeight;
+        forumIntroEl.classList.add("o_wforum_intro_closing");
         return true;
     }
 

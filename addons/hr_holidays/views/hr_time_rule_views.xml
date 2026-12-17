@@ -32,11 +32,11 @@
         <field name="inherit_id" ref="hr_work_entry.hr_time_rule_view_form"/>
         <field name="arch" type="xml">
             <!-- extend existing "Set Excess/Deficit to" tooltips with leave-specific constraints -->
-            <xpath expr="//span[hasclass('o_form_label')][contains(.,'Set Excess')]/sup" position="attributes">
-                <attribute name="data-tooltip">The time off type created for the excess. Must not require allocation. The output unit may be finer than the condition unit (e.g. hour output on a day leave trims the source to sub-day).</attribute>
+            <xpath expr="//span[hasclass('o_form_label')][@invisible=&quot;threshold_operator == 'less_than'&quot;]/sup" position="attributes">
+                <attribute name="data-tooltip">You can define a time type that will be created to count the amount of time in excess. The output unit may be finer than the condition unit (e.g. hour output on a day leave trims the source to sub-day).</attribute>
             </xpath>
-            <xpath expr="//span[hasclass('o_form_label')][contains(.,'Set Deficit')]/sup" position="attributes">
-                <attribute name="data-tooltip">The time off type created for the deficit. Must not require allocation. The output unit may be finer than the condition unit (e.g. hour output on a day leave trims the source to sub-day).</attribute>
+            <xpath expr="//span[hasclass('o_form_label')][@invisible=&quot;threshold_operator != 'less_than'&quot;]/sup" position="attributes">
+                <attribute name="data-tooltip">You can define a time type that will be created to count the amount of time missing to fulfill the condition. The output unit may be finer than the condition unit (e.g. hour output on a day leave trims the source to sub-day).</attribute>
             </xpath>
 
             <!-- allocation row appended after the output WET div -->
@@ -47,10 +47,14 @@
                     <field name="leave_compensation_rate" widget="percentage" nolabel="1" style="width:6ch"/>
                     <span class="text-muted" invisible="not leave_compensation_rate or threshold_operator == 'less_than'">to</span>
                     <span class="text-muted" invisible="not leave_compensation_rate or threshold_operator != 'less_than'">from</span>
-                    <field name="allocation_type_id" nolabel="1"
+                    <field name="allocation_type_id" widget="many2one_work_entry_type" nolabel="1"
                         invisible="not leave_compensation_rate"
-                        placeholder="Choose a Time Off Type"
+                        placeholder="Choose a Time Type"
                         help="Must require allocation and be selectable in time off requests."/>
+                </div>
+                <div class="text-muted small" colspan="2"
+                    invisible="threshold_operator != 'less_than' or not leave_compensation_rate or not allocation_type_id">
+                    The allocation balance can go negative when the deficit exceeds the available balance.
                 </div>
             </xpath>
         </field>

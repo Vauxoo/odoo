@@ -5,7 +5,6 @@ from . import test_frontend
 from . import test_backend
 from . import test_digest
 from . import test_performances
-from . import test_point_of_sale_ui
 from . import test_point_of_sale
 from . import test_pos_controller
 from . import test_pos_invoice_consolidation
@@ -26,3 +25,4 @@ from . import test_order_receipt
 from . import test_pos_accounting
 from . import test_pos_accounting_http
 from . import test_pos_accounting_currency
+from . import test_pos_printer

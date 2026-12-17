@@ -100,13 +100,10 @@ class TestConfiguratorCommon(odoo.tests.HttpCase):
 class TestConfigurator(TestConfiguratorCommon):
 
     def test_ai_recommend_themes(self):
-        def iap_jsonrpc_mocked_olg(*args, **kwargs):
-            return {
-                'status': 'success',
-                'content': '["theme_clean", "theme_cobalt", "theme_unknown"]',
-            }
+        def olg_request_mocked(self, route, params):
+            return {'status': 'success', 'themes': ['theme_clean', 'theme_cobalt']}
 
-        with patch('odoo.addons.iap.tools.iap_tools.iap_jsonrpc', iap_jsonrpc_mocked_olg):
+        with patch.object(WebsiteModel, '_configurator_olg_request', olg_request_mocked):
             themes = self.env['website']._ai_recommend_themes(
                 {
                     'theme_clean': 'Clean theme',
@@ -120,26 +117,19 @@ class TestConfigurator(TestConfiguratorCommon):
 
         self.assertEqual(themes, ['theme_clean', 'theme_cobalt'])
 
-    def test_ai_recommend_themes_wrong_answer(self):
-        def iap_jsonrpc_mocked_olg(*args, **kwargs):
-            return {
-                'status': 'success',
-                'content': '[{"name": "New Arrivals", "description": "Fresh styles"}]',
-            }
-
-        with patch('odoo.addons.iap.tools.iap_tools.iap_jsonrpc', iap_jsonrpc_mocked_olg):
-            themes = self.env['website']._ai_recommend_themes(
-                {
-                    'theme_clean': 'Clean theme',
-                    'theme_cobalt': 'Cobalt theme',
-                },
-                'restaurant',
-                'business',
-                'premium',
-                6,
-            )
-
-        self.assertEqual(themes, [])
+    def test_configurator_apply_fills_brief(self):
+        website = self.env['website'].create({'name': "New website"})
+        self.env['website'].with_context(website_id=website.id).configurator_apply(
+            theme_name='theme_default',
+            industry_id=-1,
+            industry_name='youtuber',
+            website_type='business',
+            website_purpose='eco-friendly',
+            skip_ai=True,
+        )
+        self.assertIn("Industry: youtuber", website.brief)
+        self.assertIn("Website aim: present the business and get contacted", website.brief)
+        self.assertIn("Vibe: eco-friendly", website.brief)
 
     def test_configurator_params_step(self):
         self.start_tour('/website/configurator/2', 'configurator_params_step', login='admin')
@@ -148,7 +138,7 @@ class TestConfigurator(TestConfiguratorCommon):
         website = self.env['website'].create({
             'name': "New website",
         })
-        self.start_tour('/website/force/%s?path=%%2Fwebsite%%2Fconfigurator' % website.id, 'configurator_page_creation', login='admin')
+        self.start_tour('/website/force/%s?path=%%2Fwebsite%%2Fconfigurator' % website.id, 'configurator_page_creation', login='admin', timeout=120)
 
 @odoo.tests.common.tagged('post_install', '-at_install')
 class TestConfiguratorTranslation(TestConfiguratorCommon):
@@ -184,9 +174,11 @@ class TestConfiguratorPreview(odoo.tests.HttpCase):
     """The preview route renders a static theme file with request parameters."""
 
     PREVIEW_HTML = '<html><head><title>preview marker</title></head><body></body></html>'
+    LISTED_PREVIEW_URL = '/ecommerce_previews/cards.html'
 
-    def setUp(self):
-        super().setUp()
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
 
         def preview_url_mocked(website, theme_name):
             # No module in the test addons path ships a preview file.
@@ -194,8 +186,8 @@ class TestConfiguratorPreview(odoo.tests.HttpCase):
                 return '/theme_default/static/description/preview.html'
             return None
 
-        self.patch(WebsiteModel, '_get_configurator_theme_preview_url', preview_url_mocked)
-        self.patch(WebsiteController, '_load_configurator_preview_html', lambda controller, url: self.PREVIEW_HTML)
+        cls.classPatch(WebsiteModel, '_get_configurator_theme_preview_url', preview_url_mocked)
+        cls.classPatch(WebsiteController, '_load_configurator_preview_html', lambda controller, url: cls.PREVIEW_HTML)
 
     def _preview(self, **params):
         params.setdefault('theme_name', 'theme_default')
@@ -229,3 +221,93 @@ class TestConfiguratorPreview(odoo.tests.HttpCase):
         dropped = self._preview(color1='red;--x:y')
         self.assertNotIn('--o-color-1', dropped.text)
         self.assertNotIn('red;--x:y', dropped.text)
+
+    def test_preview_only_renders_a_listed_preview_url(self):
+        # website doesn't depend on website_sale: fake its allow-listing of
+        # the eCommerce preview pages instead of relying on the real module.
+        self.patch(
+            WebsiteModel, '_get_configurator_preview_urls',
+            lambda website: {self.LISTED_PREVIEW_URL},
+        )
+        self.authenticate('admin', 'admin')
+
+        self.assertEqual(self._preview(preview_url=self.LISTED_PREVIEW_URL).status_code, 200)
+        for preview_url in (
+            '/website/static/description/preview.html',  # not in the allow-list
+            '/ecommerce_previews/../x.html',  # traversal attempt
+        ):
+            self.assertEqual(self._preview(preview_url=preview_url).status_code, 404, repr(preview_url))
+
+    def test_preview_substitutes_catalog_texts(self):
+        catalog_html = (
+            '<html><head><title>preview marker</title></head><body>'
+            '<span industry_text_key="website.prod_sq_1.product_name">Desk</span>'
+            '<span industry_text_key="website.prod_sq_1.price">10.00</span>'
+            '<span industry_text_key="website.prod_sq_2.product_name">Chair</span>'
+            '</body></html>'
+        )
+        self.patch(WebsiteController, '_load_configurator_preview_html', lambda controller, url: catalog_html)
+        self.patch(
+            WebsiteController, '_get_configurator_preview_resources',
+            lambda controller, theme_name, industry_id: {
+                'images': {},
+                'catalog': {'website.prod_sq_1': {'product_name': '<b>Pizza</b>', 'price': 12.5}},
+            },
+        )
+        self.authenticate('admin', 'admin')
+
+        text = self._preview().text
+        self.assertIn(
+            '<span industry_text_key="website.prod_sq_1.product_name">&lt;b&gt;Pizza&lt;/b&gt;</span>',
+            text,
+        )
+        self.assertIn('<span industry_text_key="website.prod_sq_1.price">12.50</span>', text)
+        self.assertIn('<span industry_text_key="website.prod_sq_2.product_name">Chair</span>', text)
+
+    def test_preview_resources_receive_a_theme_name_only_without_a_preview_url(self):
+        received_theme_names = []
+
+        def preview_resources_mocked(controller, theme_name, industry_id):
+            received_theme_names.append(theme_name)
+            return {}
+
+        self.patch(WebsiteController, '_get_configurator_preview_resources', preview_resources_mocked)
+        self.patch(
+            WebsiteModel, '_get_configurator_preview_urls',
+            lambda website: {self.LISTED_PREVIEW_URL},
+        )
+        self.authenticate('admin', 'admin')
+
+        self._preview(preview_url=self.LISTED_PREVIEW_URL, industry_id=1)
+        self._preview(industry_id=1)
+
+        self.assertEqual(received_theme_names, ['', 'theme_default'])
+
+
+@odoo.tests.common.tagged('post_install', '-at_install')
+class TestConfiguratorDone(TestConfiguratorCommon):
+
+    def test_configurator_skip_changes_nothing(self):
+        """ Ensure that reaching the configurator once it has already been
+        completed does not modify anything (e.g. does not reset the theme).
+        """
+        website = self.env.ref('base.default_website')
+        theme = self.env['ir.module.module'].create([{
+            'name': 'fake_theme',
+            'state': 'installed',
+        }])
+        website.write({
+            'theme_id': theme.id,
+            'configurator_done': True,
+        })
+        self.env.flush_all()
+
+        # Test that the database does not change (throws otherwise)
+        with self.env.registry.cursor(readonly=True) as cr:
+            Website = self.env(cr=cr)['website'].with_context(website_id=website.id)
+            # Mimic the configurator client action, which skips the
+            # configurator if it is already done.
+            self.assertTrue(Website.configurator_init()['configurator_done'])
+            result = Website.configurator_skip()
+
+        self.assertEqual(result['params']['path'], '/')

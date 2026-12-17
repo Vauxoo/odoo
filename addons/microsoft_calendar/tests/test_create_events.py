@@ -589,8 +589,8 @@ class TestCreateEvents(TestCommon):
             'department_id': self.rd_dept.id,
         })
         self.hr_work_entry_type = self.env['hr.work.entry.type'].with_user(self.user_hrmanager).create({  # noqa: OLS03001
-            'name': 'Time Off Type',
-            'code': 'Time Off Type',
+            'name': 'Time Type',
+            'code': 'Time Type',
             'requires_allocation': False,
             'request_unit': 'day',
             'unit_of_measure': 'day',
@@ -612,7 +612,7 @@ class TestCreateEvents(TestCommon):
         ]
         record = self.env['calendar.event'].search(search_domain)
         self.assertTrue(record, "The time off event should exist.")
-        self.assertEqual(record.name, "Marc Demo on Time Off : 1 days",
+        self.assertEqual(record.name, "Marc Demo on Time Off : 1 day",
                         "The event name should match the employee's time off description.")
         self.assertEqual(record.start_date, datetime(2020, 1, 15).date(),
                         "The start date should match the time off request.")

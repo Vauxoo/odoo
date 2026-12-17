@@ -38,7 +38,7 @@ class AccountMove(models.Model):
             domain = [('country_id.code', '=', 'CL')]
             if self.move_type in ['in_invoice', 'out_invoice']:
                 domain += [('internal_type', 'in', ['invoice', 'debit_note', 'invoice_in'])]
-            elif self.move_type in ['in_refund', 'out_refund']:
+            elif self.is_refund():
                 domain += [('internal_type', '=', 'credit_note')]
             if self.company_id.partner_id.l10n_cl_sii_taxpayer_type == '1':
                 domain += [('code', '!=', '71')]  # Companies with VAT Affected doesn't have "Boleta de honorarios Electrónica"
@@ -74,8 +74,8 @@ class AccountMove(models.Model):
             country_id = rec.partner_id.country_id
             latam_document_type_code = rec.l10n_latam_document_type_id.code
             if (rec.journal_id.type == 'purchase' and tax_payer_type == '4' and country_id.code != 'CL' and
-                latam_document_type_code == '61' and
-               '46' in rec.l10n_cl_reference_ids.mapped('l10n_cl_reference_doc_type_selection')):
+                latam_document_type_code == '61' and 'l10n_cl_reference_ids' in rec._fields and
+               '46' in rec.l10n_cl_reference_ids.mapped('l10n_cl_reference_doc_type_id.code')):
                 continue
             if (not tax_payer_type or not vat) and (country_id.code == "CL" and latam_document_type_code
                                                   and latam_document_type_code not in ['35', '38', '39', '41']):

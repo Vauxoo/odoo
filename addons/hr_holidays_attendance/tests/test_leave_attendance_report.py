@@ -1,5 +1,6 @@
-from datetime import datetime, time, timedelta, timezone
+from datetime import UTC, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
+from freezegun import freeze_time
 
 from odoo import fields
 from odoo.tests import tagged
@@ -293,6 +294,26 @@ class TestLeaveAttendanceReport(TestHrHolidaysCommon):
         self.assertRecordValues(row(monday), [{'expected_hours': 8.0, 'difference_hours': -8.0}])
         self.assertRecordValues(row(tuesday), [{'expected_hours': 4.0, 'difference_hours': -4.0}])
 
+        # A leave over both days (12h) must be split following each day's
+        # scheduled hours, not evenly (6h / 6h).
+        leave_type = self.env['hr.work.entry.type'].create({
+            'name': 'Uneven schedule leave',
+            'code': 'LEAVE',
+            'count_as': 'absence',
+            'requires_allocation': False,
+        })
+        self.env['hr.leave'].create({
+            'employee_id': emp.id,
+            'work_entry_type_id': leave_type.id,
+            'request_date_from': monday,
+            'request_date_to': monday + timedelta(days=2),
+        }).action_approve()
+        # the report rows were already read above: drop their cached values
+        self.env.invalidate_all()
+
+        self.assertRecordValues(row(monday), [{'leave_hours': 8.0, 'difference_hours': 0.0}])
+        self.assertRecordValues(row(tuesday), [{'leave_hours': 4.0, 'difference_hours': 0.0}])
+
     def test_expected_hours_follow_variable_schedule(self):
         """ On a variable calendar the hours belong to real dates, not to
             weekdays: each day must show what that date is scheduled for, and a
@@ -453,6 +474,38 @@ class TestLeaveAttendanceReport(TestHrHolidaysCommon):
             'difference_hours': -round(calendar.hours_per_day, 2),
         }])
 
+    def test_attendance_validated_and_local_date(self):
+        """ Only the validated attendances count, on the local day of the employee. """
+        emp = self.employee_emp
+        today = fields.Date.today()
+        monday = today - timedelta(days=today.weekday() + 7 * 8)
+        tuesday = monday + timedelta(days=1)
+        emp.contract_date_start = monday - timedelta(days=7)
+        emp.version_id.tz = 'Pacific/Auckland'
+        Report = self.env['hr.leave.attendance.report']
+
+        def row(d):
+            return Report.search([('employee_id', '=', emp.id), ('date', '=', d)])
+
+        tz = ZoneInfo('Pacific/Auckland')
+
+        def local(d, hour):
+            return datetime.combine(d, time(hour), tzinfo=tz).astimezone(UTC).replace(tzinfo=None)
+
+        # Monday 8:00-12:00 in Auckland is still Sunday in UTC
+        validated = self.env['hr.attendance'].create({
+            'employee_id': emp.id, 'check_in': local(monday, 8), 'check_out': local(monday, 12)})
+        refused = self.env['hr.attendance'].create({
+            'employee_id': emp.id, 'check_in': local(tuesday, 8), 'check_out': local(tuesday, 12)})
+        validated.state = 'validated'
+        refused.state = 'refused'
+        self.env.flush_all()
+
+        self.assertEqual(row(monday).worked_hours, round(validated.worked_hours, 2))
+        self.assertEqual(row(monday).attendance_ids, validated)
+        self.assertEqual(row(tuesday).worked_hours, 0.0)
+        self.assertFalse(row(tuesday).attendance_ids)
+
     def test_overlap_leave_and_public_holiday_excluded(self):
         """ When the leave type excludes public holidays from its duration,
             the holiday is dropped from the leave's pro-rated working-day
@@ -497,3 +550,121 @@ class TestLeaveAttendanceReport(TestHrHolidaysCommon):
             'leave_hours': 8.0,
             'difference_hours': 0.0,
         } for _ in range(2)])
+
+    def test_automatic_checkout_working_time_leave(self):
+        """
+        Checks that when an employee has no contract, and they take a leave considered as working time, the automatic
+        checkout action doesn't check the employee out, as they're supposed to be working during the entire day.
+        """
+        self.env.company.write({
+            'auto_check_out': True,
+            'auto_check_out_tolerance': 2
+        })
+        employee = self.env['hr.employee'].create({
+            'name': 'Test User Without Version',
+            'company_id': self.env.company.id,
+            'resource_calendar_id': self.employee_emp.resource_calendar_id.id
+        })
+        homework_type = self.env['hr.work.entry.type'].create({
+            'name': 'Homework Time',
+            'code': 'Test homework Time',
+            'count_as': 'working_time',
+            'requires_allocation': False,
+        })
+        with freeze_time('2025-09-01 10:00:00'):
+            leave = self.env['hr.leave'].create({
+                'name': 'Some leave',
+                'work_entry_type_id': homework_type.id,
+                'employee_id': employee.id,
+                'request_date_from': '2025-09-01',
+                'request_date_to': '2025-09-01',
+            })
+            self.env['resource.calendar.leaves'].create({
+                'resource_id': employee.resource_id.id,
+                'calendar_id': employee.resource_calendar_id.id,
+                'date_from': datetime(2025, 9, 1, 8),
+                'date_to': datetime(2025, 9, 1, 17),
+                'holiday_id': leave.id
+            })
+            attendance = self.env['hr.attendance'].create(
+                {'employee_id': employee.id, 'check_in': datetime(2025, 9, 1, 9, 0, 0)}
+            )
+            self.env['hr.attendance']._cron_auto_check_out()
+        self.assertFalse(attendance.check_out)
+
+    def test_attendance_issues_follow_time_off(self):
+        """A day off approved over a worked afternoon changes its issues: it is not late any more, and all its hours
+        are overtime. Refusing the day off brings the late check-in back."""
+        employee = self.employee_emp
+        today = fields.Date.today()
+        monday = today - timedelta(days=today.weekday() + 7 * 8)
+        employee.contract_date_start = monday - timedelta(days=7)
+        attendance = self.env['hr.attendance'].create({
+            'employee_id': employee.id,
+            'check_in': datetime.combine(monday, time(13, 0)),
+            'check_out': datetime.combine(monday, time(17, 0)),
+            'in_mode': 'kiosk',
+            'out_mode': 'kiosk',
+        })
+        self.assertRecordValues(attendance, [{'is_late_check_in': True, 'overtime_hours': -4.0, 'state': 'draft'}])
+        day_off = self.env['hr.leave'].create({
+            'name': 'Day off',
+            'work_entry_type_id': self.env['hr.work.entry.type'].create({
+                'code': 'DAY_OFF_ISSUES',
+                'name': 'Day off',
+                'count_as': 'absence',
+                'requires_allocation': False,
+            }).id,
+            'employee_id': employee.id,
+            'request_date_from': monday,
+            'request_date_to': monday,
+        })
+        self.assertEqual(day_off.state, 'validate', "Created by a time off officer for another employee: approved")
+        self.assertRecordValues(attendance, [{'is_late_check_in': False, 'overtime_hours': 4.0, 'state': 'draft'}])
+        day_off.action_refuse()
+        self.assertRecordValues(attendance, [{'is_late_check_in': True, 'overtime_hours': -4.0, 'state': 'draft'}])
+
+    def test_attendance_reviewed_after_morning_off(self):
+        """A morning off approved after the afternoon was worked: the afternoon is no longer late nor short, so it is
+        reviewed. The approval skips the time rules of the time off, but the review runs those of the attendance."""
+        employee = self.employee_emp
+        today = fields.Date.today()
+        monday = today - timedelta(days=today.weekday() + 7 * 8)
+        employee.version_id.write({
+            'date_version': monday - timedelta(days=7),
+            'contract_date_start': monday - timedelta(days=7),
+            'work_entry_source': 'attendance',
+        })
+        # Only an overtime rule on the employee's schedule, as the localizations add their own rules
+        self.env['hr.time.rule'].search([]).write({'active': False})
+        self.env['hr.time.rule'].create({
+            'name': 'Employee schedule',
+            'work_entry_type_id': self.env.ref('hr_work_entry.l10n_us_work_entry_type_overtime').id,
+        })
+        tz = ZoneInfo(employee._get_tz(monday))
+        afternoon = self.env['hr.attendance'].create({
+            'employee_id': employee.id,
+            'check_in': datetime.combine(monday, time(13, 0), tz).astimezone(UTC).replace(tzinfo=None),
+            'check_out': datetime.combine(monday, time(17, 10), tz).astimezone(UTC).replace(tzinfo=None),
+            'in_mode': 'kiosk',
+            'out_mode': 'kiosk',
+        })
+        self.assertRecordValues(afternoon, [{'is_late_check_in': True, 'state': 'draft'}])
+        self.assertLess(afternoon.overtime_hours, 0)
+        morning_off = self.env['hr.leave'].create({
+            'name': 'Morning off',
+            'work_entry_type_id': self.env['hr.work.entry.type'].create({
+                'code': 'MORNING_OFF_ISSUES',
+                'name': 'Morning off',
+                'count_as': 'absence',
+                'requires_allocation': False,
+                'request_unit': 'half_day',
+            }).id,
+            'employee_id': employee.id,
+            'request_date_from': monday,
+            'request_date_to': monday,
+            'request_duration': 'am',
+        })
+        self.assertEqual(morning_off.state, 'validate')
+        self.assertRecordValues(afternoon, [{'is_late_check_in': False, 'overtime_hours': 0.0, 'state': 'validated'}])
+        self.assertTrue(afternoon.related_leave_ids, "The time rules wrote the extra 10 minutes as an output")

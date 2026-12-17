@@ -10,6 +10,7 @@ from odoo.exceptions import AccessError, MissingError, UserError
 from odoo.fields import Domain
 from odoo.http import request
 from odoo.tools import groupby as groupbyelem, consteq
+from odoo.tools.misc import hmac
 
 from odoo.addons.portal.controllers.portal import CustomerPortal, pager as portal_pager
 
@@ -152,6 +153,7 @@ class ProjectCustomerPortal(CustomerPortal):
             project_id=project.id,
             project_name=project.name,
             portal_is_readonly=collaborator.access_mode == 'view' if collaborator else False,
+            portal_can_advanced_edit=collaborator.access_mode == 'advanced_edit' if collaborator else True,
             user_companies={
                 'current_company': project_company.id,
                 'allowed_companies': {
@@ -174,17 +176,24 @@ class ProjectCustomerPortal(CustomerPortal):
         return session_info
 
     @http.route(['/my/projects/<int:project_id>/project_sharing', '/my/projects/<int:project_id>/project_sharing/<path:subpath>'], type='http', auth='user', methods=['GET'])
-    def render_project_backend_view(self, project_id, subpath=None):
+    def render_project_backend_view(self, project_id, subpath=None, *, highlight_message_id=None):
+        # highlight_message_id is used JS side by parsing the query string
         project = request.env['project.project'].sudo().browse(project_id)
         if not (
             project.exists()
             and project.with_user(request.env.user)._check_project_sharing_access()
         ):
             return request.not_found()
-        return request.render(
+        session_info = self._prepare_project_sharing_session_info(project)
+        hmac_payload = request.env.user._session_token_get_values()
+        session_info['browser_cache_secret'] = hmac(request.env(su=True), 'browser_cache_key', hmac_payload)
+
+        response = request.render(
             'project.project_sharing_portal',
-            {'session_info': self._prepare_project_sharing_session_info(project)},
+            {'session_info': session_info},
         )
+        response.headers['Cache-Control'] = 'no-store'
+        return response
 
     @http.route('/my/projects/<int:project_id>/task/<int:task_id>', type='http', auth='public', website=True)
     def portal_my_project_task(self, project_id=None, task_id=None, access_token=None, **kw):
@@ -400,8 +409,7 @@ class ProjectCustomerPortal(CustomerPortal):
             return self._task_get_name_search_domain(search)
 
     def _concat_tasks(self, task_sudo, groupby, tasks):
-        tasks_project_allow_milestone = tasks.filtered(lambda t: t.allow_milestones)
-        tasks_no_milestone = tasks - tasks_project_allow_milestone
+        tasks_project_allow_milestone, tasks_no_milestone = tasks.partitioned(lambda t: t.allow_milestones)
         if groupby == 'milestone_id':
             grouped_tasks = [task_sudo.concat(g) for k, g in groupbyelem(tasks_project_allow_milestone, itemgetter(groupby))]
 
@@ -428,7 +436,7 @@ class ProjectCustomerPortal(CustomerPortal):
             domain &= Task._access_domain('read').optimize_full(Task.sudo())
         Task_sudo = Task.sudo()
         milestone_domain = domain & Domain('allow_milestones', '=', True) & Domain('milestone_id', '!=', False)
-        milestones_allowed = bool(Task_sudo.search_count(milestone_domain, limit=80))  # limit=80 prevents postgresql from making a bad "fast-exit" assumption
+        milestones_allowed = bool(Task_sudo.search_count(milestone_domain, limit=1))
         searchbar_sortings = dict(sorted(self._task_get_searchbar_sortings(milestones_allowed, project).items(),
                                          key=lambda item: item[1]["sequence"]))
         searchbar_inputs = dict(sorted(self._task_get_searchbar_inputs(milestones_allowed, project).items(), key=lambda item: item[1]['sequence']))

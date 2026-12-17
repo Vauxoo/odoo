@@ -4,6 +4,7 @@ import { rpc } from "@web/core/network/rpc";
 import { user } from "@web/core/user";
 import { useService } from "@web/core/utils/hooks";
 import { CalendarModel } from "@web/views/calendar/calendar_model";
+import { getBadgeColorClass } from "@web/views/calendar/utils";
 import { askRecurrenceUpdatePolicy } from "@calendar/views/ask_recurrence_update_policy_hook";
 import { unique } from "@web/core/utils/arrays";
 
@@ -117,12 +118,14 @@ export class AttendeeCalendarModel extends CalendarModel {
     }
 
     /**
-     * Load the filter section and add both 'user' and 'everybody' filters to the context.
+     * Load the filter section and keep the state of the 'user' and 'everybody' filters
+     * for the list view.
      * @override
      */
     async loadFilterSection(fieldName, filterInfo, previousSection) {
         const result = await super.loadFilterSection(fieldName, filterInfo, previousSection);
         if (result?.fieldName === "calendar_id") {
+            result.label = _t("My Calendars");  // Override the string from the field definition ("Calendar").
             result?.filters?.forEach(f => {
                 if (f.isPrimary) {
                     // reuse existing canRemove field on parent component
@@ -132,12 +135,10 @@ export class AttendeeCalendarModel extends CalendarModel {
         }
         if (result?.fieldName === "partner_ids") {
             if (result?.filters) {
-                user.updateContext({
-                    calendar_filters: {
-                        all: result?.filters?.find((f) => f.type === "all")?.active ?? false,
-                        user: result?.filters?.find((f) => f.type === "user")?.active ?? false,
-                    },
-                });
+                this.selectedFilters = {
+                    all: result?.filters?.find((f) => f.type === "all")?.active ?? false,
+                    user: result?.filters?.find((f) => f.type === "user")?.active ?? false,
+                };
             }
             result.filters = result?.filters?.filter(f => f.type !== "user");
         }
@@ -211,8 +212,6 @@ export class AttendeeCalendarModel extends CalendarModel {
 
     /**
      * Split the events to display an event for each attendee with the correct status.
-     * If the all filter is activated, we don't display an event for each attendee and keep
-     * the previous behavior to display a single event.
      *
      * If any calendar filters are activated, we consider the current user as an attendee
      * even if they are not selected in the attendee filters.
@@ -221,15 +220,10 @@ export class AttendeeCalendarModel extends CalendarModel {
         const attendeeFilters = data.filterSections.partner_ids;
         const calendarFilters = data.filterSections.calendar_id;
         const currentPartnerId = user.partnerId;
-        let isEveryoneFilterActive = false;
         let attendeeIds = [];
         const eventIds = Object.keys(data.records).map((id) => Number.parseInt(id));
         if (attendeeFilters) {
-            const allFilter = attendeeFilters.filters.find((filter) => filter.type === "all");
-            isEveryoneFilterActive = (allFilter && allFilter.active) || false;
-            attendeeIds = attendeeFilters.filters
-                .filter((filter) => filter.type !== "all" && filter.value)
-                .map((filter) => filter.value);
+            attendeeIds = attendeeFilters.filters.map((filter) => filter.value);
         }
         // If we show events based on calendar filters, we want to get the current
         // user's attendee data even if they are not selected in attendee filters
@@ -241,32 +235,42 @@ export class AttendeeCalendarModel extends CalendarModel {
             attendeeIds,
             eventIds,
         ]);
-        if (!isEveryoneFilterActive && attendeeFilters) {
+        if (attendeeFilters) {
             const activeAttendeeIds = new Set(this.getActivePartnerIds(data));
             // Duplicate records per attendee
             const newRecords = {};
             let duplicatedRecordIdx = -1;
             for (const event of Object.values(data.records)) {
                 const eventData = event.rawRecord;
-                const attendees =
+                const eventAttendeeIds =
                     eventData.partner_ids && eventData.partner_ids.length
                         ? eventData.partner_ids
                         : [eventData.partner_id[0]];
                 let duplicatedRecords = 0;
-                for (const attendee of attendees) {
-                    if (!activeAttendeeIds.has(attendee)) {
+                const isInternalUserAttending = data.attendees.some(
+                    (a) => a.event_id === event.id && a.is_internal
+                );
+                for (const eventAttendeeId of eventAttendeeIds) {
+                    if (!activeAttendeeIds.has(eventAttendeeId)) {
                         continue;
                     }
                     // Records will share the same rawRecord.
                     const record = { ...event };
                     const attendeeInfo = data.attendees.find(
-                        (a) => a.id === attendee && a.event_id === event.id
+                        (a) => a.id === eventAttendeeId && a.event_id === event.id
                     );
-                    record.attendeeId = attendee;
+                    // External attendees don't get their own duplicate when the current
+                    // user is attending: the current user's version represents the event.
+                    if (isInternalUserAttending && attendeeInfo && !attendeeInfo.is_internal) {
+                        continue;
+                    }
+                    record.attendeeId = eventAttendeeId;
                     // Records which are fetched based on the calendar filters should match calendar colors
-                    if (attendee !== user.partnerId) {
+                    if (eventAttendeeId !== user.partnerId) {
                         // If a color doesn't belong to the user's calendar, it is instead based on the attendeeId
-                        record.colorIndex = attendee;
+                        record.colorIndex = eventAttendeeId;
+                        // An id is no index of the color list: no badge tones
+                        record.badgeColorClass = "";
                     }
                     if (attendeeInfo) {
                         record.attendeeStatus = attendeeInfo.status;
@@ -332,8 +336,13 @@ export class AttendeeCalendarModel extends CalendarModel {
         const colorValue = rawRecord[colorFieldName]
         if (colorValue) {
             filterRecord.colorIndex = colorValue;
+            filterRecord.badgeColorClass = this.hasBadgeColors
+                ? getBadgeColorClass(colorValue)
+                : "";
         } else if (rawRecord.partner_id) {
             filterRecord.colorIndex = rawRecord.partner_id[0];
+            // An id is no index of the color list: no badge tones
+            filterRecord.badgeColorClass = "";
         }
         // Add flags to calendar filters
         if (rawRecord['access_role']) {

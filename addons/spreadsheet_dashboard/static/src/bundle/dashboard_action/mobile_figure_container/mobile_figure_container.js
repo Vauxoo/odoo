@@ -1,11 +1,9 @@
-import * as spreadsheet from "@odoo/o-spreadsheet";
+import { constants, hooks, registries } from "@odoo/o-spreadsheet";
 import { Component, onMounted, onWillUnmount, signal, t, useProps } from "@odoo/owl";
-import { render, useSubEnv } from "@web/owl2/utils";
 
-const { registries, stores, constants, helpers } = spreadsheet;
 const { figureRegistry } = registries;
-const { ModelStore, useStoreProvider } = stores;
-const { isMobileOS } = helpers;
+
+const { useSpreadsheetProviders } = hooks;
 
 const EMPTY_FIGURE = { tag: "empty" };
 const { DARK_MODE_FILTER_STRING } = constants;
@@ -20,26 +18,18 @@ export class MobileFigureContainer extends Component {
     containerWidth = signal(0);
 
     setup() {
-        const stores = useStoreProvider();
-        stores.inject(ModelStore, this.props.spreadsheetModel);
-        const onUpdate = () => render(this, true);
+        useSpreadsheetProviders({
+            model: this.props.spreadsheetModel,
+            spreadsheetRef: this.figureContainer,
+        });
         const resizeObserver = new ResizeObserver(() => {
             this.containerWidth.set(this.figureContainer()?.offsetWidth || 0);
         });
         onMounted(() => {
             resizeObserver.observe(this.figureContainer());
-            stores.on("store-updated", this, onUpdate);
         });
         onWillUnmount(() => {
             resizeObserver.disconnect();
-            stores.off("store-updated", this, onUpdate);
-        });
-
-        useSubEnv({
-            model: this.props.spreadsheetModel,
-            isDashboard: () => this.props.spreadsheetModel.getters.isDashboard(),
-            openSidePanel: () => {},
-            isMobile: isMobileOS,
         });
     }
 

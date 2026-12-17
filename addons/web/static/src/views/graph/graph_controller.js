@@ -51,9 +51,9 @@ export class GraphController extends Component {
      */
     getContext() {
         // expand context object? change keys?
-        const { measure, groupBy, mode } = this.model.metaData;
+        const { activeMeasures, groupBy, mode } = this.model.metaData;
         const context = {
-            graph_measure: measure,
+            graph_measure: activeMeasures,
             graph_mode: mode,
             graph_groupbys: groupBy.map((gb) => gb.spec),
         };
@@ -62,6 +62,8 @@ export class GraphController extends Component {
             context.graph_stacked = this.model.metaData.stacked;
             if (mode === "line") {
                 context.graph_cumulated = this.model.metaData.cumulated;
+            } else if (mode === "bar") {
+                context.graph_all_dates = this.model.metaData.allDates;
             }
         }
         return context;

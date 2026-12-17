@@ -15,6 +15,7 @@
         'resource',
         'web',
         'web_tour',
+        'web_tutorial',
         'digest',
     ],
     'data': [
@@ -42,7 +43,6 @@
         'views/project_sharing_project_task_views.xml',
         'views/project_portal_project_project_templates.xml',
         'views/project_portal_project_task_templates.xml',
-        'views/project_task_templates.xml',
         'views/project_sharing_project_task_templates.xml',
         'report/project_report_views.xml',
         'report/project_time_by_stage_report_views.xml',
@@ -57,6 +57,7 @@
         'wizard/project_template_create_wizard.xml',
         'views/project_menus.xml',
         'security/ir.access.csv',
+        'data/project_tutorial.xml',
     ],
     'demo': [
         'data/mail_template_demo.xml',
@@ -74,9 +75,9 @@
             'project/static/src/components/**/*',
             'project/static/src/views/**/*',
             'project/static/src/js/tours/project.js',
-            'project/static/src/scss/project_dashboard.scss',
-            'project/static/src/scss/project_form.scss',
-            'project/static/src/scss/project_widgets.scss',
+            'project/static/src/scss/project_dashboard.css',
+            'project/static/src/scss/project_form.css',
+            'project/static/src/scss/project_widgets.css',
             'project/static/src/xml/**/*',
             'project/static/src/webclient/**/*',
             ('remove', 'project/static/src/views/project_task_activity/**'),
@@ -89,7 +90,6 @@
             ('remove', 'project/static/src/views/project_project_activity/**'),
         ],
         'web.assets_backend_lazy': [
-            'project/static/src/views/project_task_model_mixin',
             'project/static/src/views/project_task_activity/**',
             'project/static/src/views/project_task_graph/**',
             'project/static/src/views/project_task_pivot/**',
@@ -100,7 +100,7 @@
             'project/static/src/views/project_project_activity/**',
         ],
         'web.assets_frontend': [
-            'project/static/src/scss/portal_rating.scss',
+            'project/static/src/scss/portal_rating.css',
         ],
         'web.assets_unit_tests': [
             'project/static/tests/mock_server/**/*',
@@ -116,12 +116,11 @@
 
             'web/static/src/scss/pre_variables.scss',
             'web/static/lib/bootstrap/scss/_variables.scss',
-            'web/static/lib/bootstrap/scss/_variables-dark.scss',
             'web/static/lib/bootstrap/scss/_maps.scss',
             ('include', 'web._assets_bootstrap_backend'),
 
             ('include', 'web.icons_fonts'),
-            'web/static/src/webclient/navbar/navbar.scss',
+            'web/static/src/webclient/navbar/navbar.css',
             'web/static/src/scss/animation.scss',
             'web/static/src/scss/mimetypes.scss',
             'web/static/src/scss/ui.scss',
@@ -167,16 +166,19 @@
 
             'base/static/src/css/modules.css',
 
-            'web/static/src/core/utils/transitions.scss',
             'web/static/src/core/**/*',
+            ('remove', 'web/static/src/core/**/*.dark.css'),
+            'web/static/src/css/**/*',
             'web/static/src/model/**/*',
             'web/static/src/search/**/*',
             'web/static/src/webclient/icons.scss', # variables required in list_controller.scss
             'web/static/src/views/**/*.js',
             'web/static/src/views/*.xml',
-            'web/static/src/views/*.scss',
+            'web/static/src/views/*.css',
             'web/static/src/views/fields/**/*',
             'web/static/src/views/form/**/*',
+            ('remove', 'web/static/src/views/form/**/*.dark.css'),
+            'web/static/src/views/help/**/*',
             'web/static/src/views/card/**/*',
             'web/static/src/views/kanban/**/*',
             'web/static/src/views/list/**/*',
@@ -186,7 +188,7 @@
             'web/static/src/views/widgets/**/*',
             'web/static/src/webclient/**/*',
             ('remove', 'web/static/src/webclient/clickbot/clickbot.js'), # lazy loaded
-            ('remove', 'web/static/src/views/form/button_box/*.scss'),
+            ('remove', 'web/static/src/views/form/button_box/*.css'),
             ('remove', 'web/static/src/core/emoji_picker/emoji_data.js'),
 
             # remove the report code and whitelist only what's needed
@@ -196,16 +198,16 @@
 
             'web/static/src/env.js',
 
-            'base/static/src/scss/res_partner.scss',
+            'base/static/src/scss/res_partner.css',
 
             # Form style should be computed before
-            'web/static/src/views/form/button_box/*.scss',
+            'web/static/src/views/form/button_box/*.css',
 
             'bus/static/src/**/*.js',
 
             # To be able to launch tour js in project sharing
             ('include', 'web_tour.assets'),
-            'web_tour/static/src/tour_pointer/tour_pointer.scss',
+            'web_tour/static/src/tour_pointer/tour_pointer.css',
 
             ('include', 'html_editor.assets_editor'),
             'html_editor/static/src/backend/**/*',
@@ -213,15 +215,15 @@
             'html_editor/static/src/scss/html_editor.common.scss',
             'html_editor/static/src/scss/base_style.scss',
 
-            'mail/static/src/scss/variables/*.scss',
-            'mail/static/src/chatter/web/form_renderer.scss',
+            'mail/static/src/chatter/web/form_renderer.css',
             'mail/static/src/views/fields/**/*',
 
             'project/static/src/components/project_task_name_with_subtask_count_char_field/*',
             'project/static/src/components/project_task_state_selection/*',
+            'project/static/src/utils/project_utils.js',
             'project/static/src/components/project_many2one_field/*',
-            'project/static/src/views/project_task_form/*.scss',
-            'project/static/src/views/project_task_kanban/*.scss',
+            'project/static/src/views/project_task_form/*.css',
+            'project/static/src/views/project_task_kanban/*.css',
             'project/static/src/views/project_task_control_panel/*',
             'project/static/src/views/project_task_model_mixin.js',
             'project/static/src/views/project_task_relational_model.js',

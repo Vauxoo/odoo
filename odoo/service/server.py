@@ -10,6 +10,7 @@ import os
 import os.path
 import platform
 import random
+import re
 import select
 import signal
 import socket
@@ -110,8 +111,19 @@ def empty_pipe(fd):
 
 
 def cron_database_list():
+    if dbs := config['db_name']:
+        # run cron only on the selected databases
+        return dbs
+
     from odoo.modules.db import list_dbs  # noqa: PLC0415
-    return config['db_name'] or list_dbs(force=True)
+    dbs = list_dbs(force=True)
+    if config['dbfilter']:
+        # cron run outside any request: there is no host to substitute
+        # %h and %d with, let them match any database name instead.
+        dbfilter_re = re.compile(config['dbfilter'].replace('%h', '.*').replace('%d', '.*'))
+        return [db for db in dbs if dbfilter_re.match(db)]
+
+    return dbs
 
 
 # ----------------------------------------------------------
@@ -681,9 +693,14 @@ class GeventServer(CommonServer):
             gevent.sleep(beat)
 
     def http_client_greenlet(self, client, address, prelude=b''):
+        from gevent import GreenletExit  # noqa: PLC0415
+
         try:
             http_socket = HTTPSocket(client, address, prelude=prelude)
             http_socket.process_request()
+        except GreenletExit:
+            # Killed by the server, e.g. once the stop timeout is reached.
+            _logger.warning("Connection from %s:%s killed", address[0], address[1])
         except BaseException:  # noqa: BLE001
             _logger.critical(
                 "Uncaught error in longpolling greenlet, processing request from %s:%s",
@@ -895,6 +912,8 @@ class PreforkServer(CommonServer):
                     (now - worker.watchdog_time) >= worker.watchdog_timeout:
                 self.logger.error("%s (%s) timeout after %ss",
                     worker.__class__.__name__, pid, worker.watchdog_timeout)
+                self.worker_kill(pid, signal.SIGQUIT)  # dump stack
+                time.sleep(0.1)
                 self.worker_kill(pid, signal.SIGKILL)
 
     def process_spawn(self):
@@ -1048,12 +1067,10 @@ class PreforkServer(CommonServer):
             if respawn_time:
                 # gevent servers take a bit longer to start so sleep a bit as a best effort to avoid downtime
                 time.sleep(respawn_time + 1)
-                for pid in self.servers_gevent:
-                    self.worker_kill(pid, signal.SIGINT)
+            for pid in self.servers_gevent:
+                self.worker_kill(pid, signal.SIGINT)
 
-        timeout_gevent = time.monotonic()
-        if respawn_time:
-            timeout_gevent += config['limit_time_real']
+        timeout_gevent = time.monotonic() + config['limit_time_real']
 
         self.beat = 0.1
         while self.workers or self.servers_gevent:

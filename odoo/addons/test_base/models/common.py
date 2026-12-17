@@ -28,7 +28,7 @@ class TestOrmMixed(models.Model):
 
     # Reference Fields
     reference = fields.Reference(selection='_get_reference_selection')
-    many2one_reference = fields.Many2oneReference(model_field='res_model')
+    many2one_reference = fields.Many2oneReference(model_field='res_model', ondelete='ignore')
 
     # Relational Fields
     many2one_id = fields.Many2one('test_orm.mixed_relations')
@@ -38,6 +38,10 @@ class TestOrmMixed(models.Model):
     # Selection Fields
     selection = fields.Selection(selection=[('option_1', 'Option 1')])
     selection_str = fields.Selection(selection='_get_selection')
+    selection_ordered_by_key = fields.Selection(
+        selection=[('a', 'A'), ('z', 'Z'), ('b', 'B')],
+        order_by_key=True,
+    )
 
     # Temporal Fields
     date = fields.Date()

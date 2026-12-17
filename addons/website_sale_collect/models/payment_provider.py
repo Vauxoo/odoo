@@ -22,11 +22,9 @@ class PaymentProvider(models.Model):
 
     def copy_data(self, default=None):
         vals_list = super().copy_data(default=default)
-        if self.custom_mode != "on_site":
-            return vals_list
-
-        for vals in vals_list:
-            vals["is_live"] = True
+        for provider, vals in zip(self, vals_list):
+            if provider.custom_mode == "on_site":
+                vals["is_live"] = True
         return vals_list
 
     # === BUSINESS METHODS === #
@@ -81,3 +79,9 @@ class PaymentProvider(models.Model):
             )
 
         return available_providers
+
+    @api.model
+    def _get_pay_on_delivery_provider_codes(self):
+        codes = super()._get_pay_on_delivery_provider_codes()
+        codes.add('on_site')
+        return codes

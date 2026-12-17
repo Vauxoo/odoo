@@ -1,16 +1,19 @@
 import { ActionList } from "@mail/core/common/action_list";
 import { ImStatus } from "@mail/core/common/im_status";
+import { PopoverCard } from "@mail/core/common/popover_card/popover_card";
 
-import { Component, computed, signal, t, useListener, useProps } from "@odoo/owl";
+import { Component, computed, signal, t, useListener, usePlugin, useProps } from "@odoo/owl";
 
 import { Dropdown } from "@web/core/dropdown/dropdown";
 import { DropdownItem } from "@web/core/dropdown/dropdown_item";
 import { usePopover } from "@web/core/popover/popover_hook";
 import { useService } from "@web/core/utils/hooks";
+import { DialogPlugin } from "@web/core/dialog/dialog_plugin";
+import { ActionPlugin } from "@web/webclient/actions/action_plugin";
 
 export class AvatarCard extends Component {
     static template = "mail.AvatarCard";
-    static components = { ActionList, Dropdown, DropdownItem, ImStatus };
+    static components = { ActionList, Dropdown, DropdownItem, ImStatus, PopoverCard };
     static get allowedModels() {
         return ["res.users", "res.partner"];
     }
@@ -23,9 +26,9 @@ export class AvatarCard extends Component {
             id: t.number(),
             model: t.selection(AvatarCard.allowedModels),
         });
-        this.actionService = useService("action");
+        this.action = usePlugin(ActionPlugin);
         this.store = useService("mail.store");
-        this.dialog = useService("dialog");
+        this.dialog = usePlugin(DialogPlugin);
         this.store.fetchStoreData("avatar_card", {
             id: this.props.id,
             model: this.props.model,
@@ -71,7 +74,7 @@ export class AvatarCard extends Component {
     }
 
     get email() {
-        return this.partner?.email;
+        return this.partner?.displayEmail;
     }
 
     get phone() {
@@ -82,8 +85,12 @@ export class AvatarCard extends Component {
         return Boolean(this.partner);
     }
 
-    get hasFooter() {
+    get hasDetails() {
         return false;
+    }
+
+    get hasFooter() {
+        return this.hasDetails;
     }
 
     async getProfileAction() {
@@ -108,7 +115,7 @@ export class AvatarCard extends Component {
         if (!action) {
             return;
         }
-        this.actionService.doAction(action, { newWindow });
+        this.action.doAction(action, { newWindow });
     }
 }
 
@@ -120,7 +127,7 @@ export function usePartnerAvatarCardOnClick(ref, getPartner) {
     const avatarCard = usePopover(AvatarCard);
     useListener(ref, "click", () => {
         const partner = getPartner();
-        if (!partner || avatarCard.isOpen) {
+        if (!partner || avatarCard.isOpen()) {
             return;
         }
         avatarCard.open(ref(), {

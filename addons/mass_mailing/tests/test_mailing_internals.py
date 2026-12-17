@@ -9,14 +9,12 @@ from unittest.mock import patch
 
 from freezegun import freeze_time
 from psycopg2 import IntegrityError
-from unittest.mock import patch
 
 from odoo import Command
 from odoo.addons.base.tests.test_ir_cron import CronMixinCase
 from odoo.addons.mass_mailing.tests.common import MassMailCommon
-from odoo.exceptions import ValidationError, UserError
+from odoo.exceptions import AccessError, ValidationError, UserError
 from odoo.fields import Domain
-from odoo.sql_db import Cursor
 from odoo.tests import Form, HttpCase, users, tagged
 from odoo.tools import mute_logger
 
@@ -31,6 +29,36 @@ class TestMassMailValues(MassMailCommon):
     def setUpClass(cls):
         super(TestMassMailValues, cls).setUpClass()
         cls._create_mailing_list()
+
+    def test_mail_composer_mailing_name(self):
+        """ Only email marketing users can create a mailing from the mass mail composer:
+        the mailing name is hidden from other users, and no sudo gives the right away. """
+        recipients = self.env['res.partner'].create([
+            {'name': f'Recipient {idx}', 'email': f'recipient.{idx}@example.com'} for idx in range(2)
+        ])
+        ctx = {
+            'default_body': '<p>Hello</p>',
+            'default_composition_mode': 'mass_mail',
+            'default_model': 'res.partner',
+            'default_res_ids': recipients.ids,
+            'default_subject': 'Composer Mailing',
+        }
+        composer_form = Form(self.env['mail.compose.message'].with_user(self.user_employee).with_context(ctx))
+        with self.assertRaisesRegex(AssertionError, "invisible field 'mass_mailing_create'"):
+            composer_form.mass_mailing_create = True
+        composer = composer_form.save()
+        # filled anyway, e.g. through RPC
+        composer.mass_mailing_create = True
+        with self.assertRaises(AccessError):
+            composer._action_send_mail()
+
+        composer_form = Form(self.env['mail.compose.message'].with_user(self.user_marketing).with_context(ctx))
+        composer_form.mass_mailing_create = True
+        composer = composer_form.save()
+        composer._action_send_mail()
+        mailing = self.env['mailing.mailing'].search([('subject', '=', 'Composer Mailing')])
+        self.assertEqual(composer.mass_mailing_id, mailing)
+        self.assertEqual(len(mailing), 1)
 
     @users('user_marketing')
     def test_mailing_body_cropped_vml_image(self):
@@ -844,8 +872,8 @@ class TestMailingHeaders(MassMailCommon, HttpCase):
 
     @users('user_marketing')
     def test_mailing_unsubscribe_headers(self):
-        """ Check unsubscribe headers are present in outgoing emails and work
-        as one-click """
+        """ Check unsubscribe headers are present in outgoing emails, are not
+        folded when sent to the SMTP server and work as one-click """
         test_mailing = self.test_mailing.with_env(self.env)
         test_mailing.action_put_in_queue()
 
@@ -867,6 +895,13 @@ class TestMailingHeaders(MassMailCommon, HttpCase):
             self.assertEqual(headers.get("List-Unsubscribe"), f"<{unsubscribe_oneclick_url}>")
             self.assertEqual(headers.get("List-Unsubscribe-Post"), "List-Unsubscribe=One-Click")
             self.assertEqual(headers.get("Precedence"), "list")
+
+            # check List-Unsubscribe is not folded (no encoded-words) in the message sent to the SMTP server
+            smtp_message = next(
+                sent['message'] for sent in self.emails
+                if sent['smtp_to_list'] == [contact.email_normalized]
+            )
+            self.assertIn(f"List-Unsubscribe: <{unsubscribe_oneclick_url}>\r\n", smtp_message)
 
             # check outgoing email has real links
             self.assertNotIn("/unsubscribe_from_list", email["body"])

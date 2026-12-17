@@ -1,8 +1,8 @@
 import { expect, test } from "@odoo/hoot";
-import { click, waitFor } from "@odoo/hoot-dom";
+import { click, queryOne, waitFor, waitForNone } from "@odoo/hoot-dom";
 import { animationFrame } from "@odoo/hoot-mock";
 import { setupEditor } from "@html_editor/../tests/_helpers/editor";
-import { defineMailModels } from "@mail/../tests/mail_test_helpers";
+import { setSelection } from "@html_editor/../tests/_helpers/selection";
 import { expandToolbar } from "@html_editor/../tests/_helpers/toolbar";
 import { HighlightPlugin } from "@website/builder/plugins/highlight/highlight_plugin";
 import { contains } from "@web/../tests/web_test_helpers";
@@ -11,8 +11,12 @@ import { Plugin } from "@html_editor/plugin";
 import { highlightIdToName } from "@website/builder/plugins/highlight/highlight_configurator";
 import { textHighlightFactory } from "@website/js/highlight_utils";
 import { unformat } from "@html_editor/../tests/_helpers/format";
+import {
+    defineWebsiteModels,
+    setupWebsiteBuilder,
+} from "@website/../tests/builder/website_helpers";
 
-defineMailModels();
+defineWebsiteModels();
 
 class FakeEditInteractionPlugin extends Plugin {
     static id = "edit_interaction";
@@ -33,8 +37,8 @@ test("Can highlight a selected text", async () => {
     });
 
     await expandToolbar();
-    expect(".o-select-highlight").toHaveCount(1);
-    await click(".o-we-toolbar .o-select-highlight");
+    expect(".o_hb_select_highlight").toHaveCount(1);
+    await click(".o-we-toolbar .o_hb_select_highlight");
     await waitFor(".o_popover .o_text_highlight_underline");
 
     expect("p>.o_text_highlight_underline").toHaveCount(0);
@@ -55,8 +59,8 @@ test("Check no highlight color is displayed in colorpicker when text with multip
 
     // Open highlight toolbar
     await expandToolbar();
-    expect(".o-select-highlight").toHaveCount(1);
-    await contains(".o-we-toolbar .o-select-highlight").click();
+    expect(".o_hb_select_highlight").toHaveCount(1);
+    await contains(".o-we-toolbar .o_hb_select_highlight").click();
     expect("#colorButton").not.toHaveAttribute("style");
 });
 
@@ -69,8 +73,8 @@ test("Can set a color to a highlight", async () => {
         { config: { includePlugins: [HighlightPlugin, FakeEditInteractionPlugin] } }
     );
     await expandToolbar();
-    expect(".o-select-highlight").toHaveCount(1);
-    await click(".o-we-toolbar .o-select-highlight");
+    expect(".o_hb_select_highlight").toHaveCount(1);
+    await click(".o-we-toolbar .o_hb_select_highlight");
     await animationFrame();
     await click("#colorButton");
     await animationFrame();
@@ -90,8 +94,8 @@ test("Changing highlight keep the color and the width", async () => {
         { config: { includePlugins: [HighlightPlugin, FakeEditInteractionPlugin] } }
     );
     await expandToolbar();
-    expect(".o-select-highlight").toHaveCount(1);
-    await contains(".o-we-toolbar .o-select-highlight").click();
+    expect(".o_hb_select_highlight").toHaveCount(1);
+    await contains(".o-we-toolbar .o_hb_select_highlight").click();
     await contains("#highlightPicker").click();
 
     expect("p>.o_text_highlight_underline").toHaveCount(0);
@@ -103,6 +107,22 @@ test("Changing highlight keep the color and the width", async () => {
     });
 });
 
+test("should show the current highlight as active when opening the picker", async () => {
+    await setupEditor(
+        `<p>
+            <span class="o_text_highlight o_text_highlight_freehand_2" style="--text-highlight-color: #E79C9C; --text-highlight-width: 2px;">[highlight 3]</span>
+        </p>`,
+        { config: { includePlugins: [HighlightPlugin, FakeEditInteractionPlugin] } }
+    );
+    await expandToolbar();
+    await contains(".o-we-toolbar .o_hb_select_highlight").click();
+    await contains("#highlightPicker").click();
+    expect(".o_popover .border-primary .o_text_highlight").toHaveCount(1);
+    expect(".o_popover .border-primary .o_text_highlight").toHaveClass(
+        "o_text_highlight_freehand_2"
+    );
+});
+
 test("Selecting partially a highlight select all the highlight", async () => {
     const { editor } = await setupEditor(
         ` 
@@ -112,11 +132,11 @@ test("Selecting partially a highlight select all the highlight", async () => {
         { config: { includePlugins: [HighlightPlugin, FakeEditInteractionPlugin] } }
     );
     await expandToolbar();
-    expect(".o-select-highlight").toHaveCount(1);
+    expect(".o_hb_select_highlight").toHaveCount(1);
     let selectionData = editor.shared.selection.getEditableSelection();
     expect(selectionData.anchorOffset).toBe(1);
     expect(selectionData.focusOffset).toBe(2);
-    await click(".o-we-toolbar .o-select-highlight");
+    await click(".o-we-toolbar .o_hb_select_highlight");
     selectionData = editor.shared.selection.getEditableSelection();
     expect(selectionData.anchorOffset).toBe(0);
     expect(selectionData.focusOffset).toBe(9);
@@ -131,10 +151,10 @@ test("Can remove an highlight with the trash button", async () => {
         { config: { includePlugins: [HighlightPlugin, FakeEditInteractionPlugin] } }
     );
     await expandToolbar();
-    expect(".o-select-highlight").toHaveCount(1);
-    expect(".o-select-highlight").toHaveClass("active");
+    expect(".o_hb_select_highlight").toHaveCount(1);
+    expect(".o_hb_select_highlight").toHaveClass("active");
     expect(".o_text_highlight").toHaveCount(1);
-    await click(".o-we-toolbar .o-select-highlight");
+    await click(".o-we-toolbar .o_hb_select_highlight");
     await waitFor("button[title='Reset']");
     await click("button[title='Reset']");
     expect(".o_text_highlight").toHaveCount(0);
@@ -148,8 +168,8 @@ test("Similar adjacent highlights are merged", async () => {
         { config: { includePlugins: [HighlightPlugin, FakeEditInteractionPlugin] } }
     );
     await expandToolbar();
-    expect(".o-select-highlight").toHaveCount(1);
-    await contains(".o-we-toolbar .o-select-highlight").click();
+    expect(".o_hb_select_highlight").toHaveCount(1);
+    await contains(".o-we-toolbar .o_hb_select_highlight").click();
 
     expect("p>.o_text_highlight_freehand_2").toHaveCount(1);
     expect("p>.o_text_highlight_freehand_1").toHaveCount(1);
@@ -189,9 +209,9 @@ test("Can modify multiple highlights", async () => {
         { config: { includePlugins: [HighlightPlugin, FakeEditInteractionPlugin] } }
     );
     await expandToolbar();
-    expect(".o-select-highlight").toHaveCount(1);
+    expect(".o_hb_select_highlight").toHaveCount(1);
     expect(".o_text_highlight").toHaveCount(2);
-    await contains(".o-we-toolbar .o-select-highlight").click();
+    await contains(".o-we-toolbar .o_hb_select_highlight").click();
     expect("#highlightPicker").toHaveText("");
     expect("#colorButton").toHaveStyle({
         "background-color": "rgb(231, 156, 156)",
@@ -225,7 +245,7 @@ test("Should override existing highlight", async () => {
         { config: { includePlugins: [HighlightPlugin, FakeEditInteractionPlugin] } }
     );
     await expandToolbar();
-    await contains(".o-we-toolbar .o-select-highlight").click();
+    await contains(".o-we-toolbar .o_hb_select_highlight").click();
     await contains("#highlightPicker").click();
     await contains(".o_popover .o_text_highlight_underline").click();
     expect(el.innerHTML).toBe(
@@ -239,4 +259,47 @@ test("Should override existing highlight", async () => {
             </p>`
         )
     );
+});
+
+test("Highlight wraps each line of a multi-line text", async () => {
+    const { el } = await setupEditor(
+        "<p>[<strong>Text content line A</strong><br><i>Text content line B</i>]</p>",
+        { config: { includePlugins: [HighlightPlugin, FakeEditInteractionPlugin] } }
+    );
+    await expandToolbar();
+    await contains(".o-we-toolbar .o_hb_select_highlight").click();
+    await contains(".o_popover .o_text_highlight_underline").click();
+    expect("span:contains(Text content line A)").toHaveClass("o_text_highlight_underline");
+    expect("span:contains(Text content line B)").toHaveClass("o_text_highlight_underline");
+
+    await contains("#highlightPicker").click();
+    await contains(".o_popover .o_text_highlight_jagged").click();
+    expect("span:contains(Text content line A)").toHaveClass("o_text_highlight_jagged");
+    expect("span:contains(Text content line B)").toHaveClass("o_text_highlight_jagged");
+
+    await contains("button[title='Reset']").click();
+    expect(el.querySelector("p")).toHaveInnerHTML(
+        "<strong>Text content line A</strong><br><i>Text content line B</i>"
+    );
+});
+
+test("Edit mode interaction draws, redraws and removes the highlight svgs", async () => {
+    await setupWebsiteBuilder("<h1>Catchy Headline</h1>", {
+        loadIframeBundles: true,
+        interactions: ["website.text_highlight"],
+    });
+    const h1 = queryOne(":iframe h1");
+    setSelection({ anchorNode: h1, anchorOffset: 0, focusNode: h1, focusOffset: 1 });
+    await expandToolbar();
+    await contains(".o-we-toolbar button[title='Apply highlight']").click();
+    await contains(".o_popover .o_text_highlight_underline").click();
+    await waitFor(":iframe h1 span.o_text_highlight_underline svg.o_text_highlight_svg");
+
+    await contains(".o_popover #highlightPicker").click();
+    await contains(".o_popover .o_text_highlight_jagged").click();
+    await waitFor(":iframe h1 span.o_text_highlight_jagged svg.o_text_highlight_svg");
+
+    await contains(".o_popover button[title='Reset']").click();
+    await waitForNone(":iframe h1 svg");
+    expect(":iframe h1").toHaveInnerHTML("Catchy Headline");
 });

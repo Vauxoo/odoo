@@ -33,34 +33,30 @@ class ResCompany(models.Model):
     auto_check_out_mode = fields.Selection([('tolerance', 'Tolerance'), ('specific_time', 'Specific Time')], default='tolerance')
     auto_check_out_tolerance = fields.Float(default=2, export_string_translation=False)
     auto_check_out_specific_time = fields.Float(default=20.0, export_string_translation=False)
-    absence_management = fields.Boolean(string="Absence Management", default=False)
     attendance_validation = fields.Selection([
-        ('no_validation', 'Worked days are automatically approved'),
-        ('manual_validation', 'Worked days require manual approval'),
-        ('tolerance_validation', 'Worked days require approval if outside tolerance'),
-    ], string="Attendance Validation", default='no_validation')
-    attendance_validation_tolerance = fields.Float(
-        string="Validation Tolerance (Hours)",
-        default=0.0,
-    )
-    attendance_work_entry_type_id = fields.Many2one(
-        'hr.work.entry.type',
-        string="Attendance Time Type",
-        domain=[('count_as', '=', 'working_time')],
-        store=True,
-        compute='_compute_attendance_work_entry_type_id',
-        readonly=False,
-        groups="hr.group_hr_user",
-        help="Work entry type assigned to attendances and read by the time rule engine.",
+        ('manual_validation', 'Review everything'),
+        ('exception_validation', 'Review exceptions only'),
+    ], string="Attendance Validation", default='exception_validation', required=True)
+    attendance_validation_tolerance = fields.Integer(
+        string="Validation Tolerance (Minutes)",
+        default=15,
     )
 
-    attendance_device_tracking = fields.Boolean(string="Device & Location Tracking", default=False)
+    attendance_tolerance = fields.Boolean(
+        string="Check-In/Out Tolerance",
+        help="A check-in or a check-out close enough to the planned time (the planning shift if any, else the working "
+             "schedule) is recorded at the planned time.",
+    )
+    attendance_tolerance_early_check_in = fields.Integer(string="Early Arrivals (Minutes)", default=15)
+    attendance_tolerance_late_check_in = fields.Integer(string="Late Arrivals (Minutes)", default=0)
+    attendance_tolerance_early_check_out = fields.Integer(string="Early Departures (Minutes)", default=15)
+    attendance_tolerance_late_check_out = fields.Integer(string="Late Departures (Minutes)", default=0)
+    attendance_device_tracking = fields.Boolean(string="Precise Location Tracking", default=False)
     attendance_capture_check_in = fields.Boolean(string="Take Pictures on Check-In", default=False)
     attendance_break_management = fields.Boolean(
         string="Break Management on Checkout",
         help="If enabled, employees can record their total break duration after checking out.",
     )
-    attendance_based = fields.Boolean(default=False, groups="hr.group_hr_user")
 
     _check_auto_check_out_specific_time_range = models.Constraint(
         "CHECK (NOT (auto_check_out = true AND auto_check_out_mode = 'specific_time') OR (auto_check_out_specific_time >= 0 AND auto_check_out_specific_time < 24))",
@@ -71,23 +67,6 @@ class ResCompany(models.Model):
     def _compute_attendance_kiosk_url(self):
         for company in self:
             company.attendance_kiosk_url = url_join(self.env['res.company'].get_base_url(), '/hr_attendance/%s' % company.attendance_kiosk_key)
-
-    @api.depends('country_id')
-    def _compute_attendance_work_entry_type_id(self):
-        fallback = self.env.ref('hr_work_entry.generic_work_entry_type_attendance', raise_if_not_found=False)
-        country_codes = self.mapped('country_id.code')
-        country_types = self.env['hr.work.entry.type'].sudo().search([
-            ('count_as', '=', 'working_time'),
-            ('code', '=', '002.00'),
-            ('country_code', 'in', country_codes),
-        ])
-        type_by_country = {t.country_code: t for t in country_types}
-        for company in self:
-            current = company.attendance_work_entry_type_id
-            country_specific = type_by_country.get(company.country_id.code)
-            if current and (not country_specific or current != fallback):
-                continue
-            company.attendance_work_entry_type_id = country_specific or fallback
 
     # ---------------------------------------------------------
     # ORM Overrides
@@ -101,12 +80,20 @@ class ResCompany(models.Model):
         """, SQL.identifier(self._table)))
 
     def _regenerate_attendance_kiosk_key(self):
+        """Replace the kiosk key, which invalidates the current kiosk URL."""
         self.ensure_one()
         self.write({
             'attendance_kiosk_key': uuid.uuid4().hex
         })
 
     def _check_hr_presence_control(self, at_install):
+        """Switch the presence control of the companies on install and uninstall.
+
+        At install, the companies controlling presence by login also control it by attendance;
+        at uninstall, the companies controlling it by attendance fall back to the login.
+
+        :param bool at_install: ``True`` at install, ``False`` at uninstall
+        """
         companies = self.env.companies
         for company in companies:
             if at_install and company.hr_presence_control_login:
@@ -116,6 +103,8 @@ class ResCompany(models.Model):
                 company.hr_presence_control_attendance = False
 
     def _action_open_kiosk_mode(self):
+        """Return an action opening the kiosk of the current company, through the route that
+        logs the user out first."""
         return {
             'type': 'ir.actions.act_url',
             'target': 'self',

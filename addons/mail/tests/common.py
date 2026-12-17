@@ -9,7 +9,7 @@ import werkzeug
 
 from ast import literal_eval
 from contextlib import contextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta
 from functools import partial
 from lxml import html
 from markupsafe import Markup
@@ -23,13 +23,13 @@ from odoo.addons.base.models.ir_mail_server import MailDeliveryException
 from odoo.addons.base.tests.common import MockSmtplibCase
 from odoo.addons.bus.models.bus import BusBus
 from odoo.addons.bus.tests.common import BusCase, BusResult
-from odoo.addons.mail.models import mail_thread
+from odoo.addons.mail.models import mail_push_device
 from odoo.addons.mail.models.mail_mail import MailMail
 from odoo.addons.mail.models.mail_message import MailMessage
 from odoo.addons.mail.models.mail_notification import MailNotification
 from odoo.addons.mail.models.res_users import ResUsers
 from odoo.addons.mail.tools.discuss import Store
-from odoo.tests import common, RecordCapturer, new_test_user
+from odoo.tests import common, RecordCapturer, new_test_user, tagged
 from odoo.tools import LazyTranslate, mute_logger, mail as mail_lib
 from odoo.tools.mail import email_normalize, email_split_and_format_normalize, formataddr
 from odoo.tools.misc import formatLang, format_amount
@@ -68,8 +68,8 @@ class MockEmail(common.BaseCase, MockSmtplibCase):
 
     @contextmanager
     def mock_push_to_end_point(self, max_direct_push=5):
-        with patch.object(mail_thread, 'push_to_end_point') as patched_push, \
-             patch('odoo.addons.mail.models.mail_thread.MAX_DIRECT_PUSH', max_direct_push):
+        with patch.object(mail_push_device, 'push_to_end_point') as patched_push, \
+             patch('odoo.addons.mail.models.mail_push_device.MAX_DIRECT_PUSH', max_direct_push):
             self.push_to_end_point_mocked = patched_push
             yield
 
@@ -120,7 +120,7 @@ class MockEmail(common.BaseCase, MockSmtplibCase):
              patch.object(MailMail, 'create', autospec=True, wraps=MailMail, side_effect=_mail_mail_create) as mail_mail_create_mocked, \
              patch.object(MailMail, '_send', autospec=True, wraps=MailMail, side_effect=mail_private_send_origin) as mail_mail_private_send_mocked, \
              patch.object(MailMail, 'unlink', autospec=True, wraps=MailMail, side_effect=_mail_mail_unlink), \
-             patch.object(mail_thread, 'push_to_end_point') as patched_push:
+             patch.object(mail_push_device, 'push_to_end_point') as patched_push:
             self.build_email_mocked = build_email_mocked
             self.send_email_mocked = send_email_mocked
             self.mail_mail_create_mocked = mail_mail_create_mocked
@@ -1241,8 +1241,8 @@ class MockEmail(common.BaseCase, MockSmtplibCase):
             self.assertEqual(tracking.old_value_char, (old_value and old_value.display_name) or '')
             self.assertEqual(tracking.new_value_char, (new_value and new_value.display_name) or '')
         elif value_type == 'monetary':
-            currency = (additional_info or {})['currency']
-            self.assertEqual(tracking.field_info['currency_id'], currency.id)
+            currency = (additional_info or {}).get('currency')
+            self.assertEqual(tracking.field_info['currency_id'], currency.id if currency else False)
             self.assertEqual(tracking.old_value_float, old_value)
             self.assertEqual(tracking.new_value_float, new_value)
         else:
@@ -1281,21 +1281,27 @@ class MockEmail(common.BaseCase, MockSmtplibCase):
             old_value = old_value or 'None'
             new_value = new_value or 'None'
         elif value_type == 'date':
+            # dates are tracked as datetimes at midnight: format their date, not their local time
+            old_value, new_value = (value.date() if isinstance(value, datetime) else value for value in (old_value, new_value))
             old_value = TrackingMixin._format_tracking_date(old_value) if old_value else 'None'
             new_value = TrackingMixin._format_tracking_date(new_value) if new_value is not False else 'None'
         elif value_type == 'datetime':
             old_value = TrackingMixin._format_tracking_datetime(old_value) if old_value else 'None'
             new_value = TrackingMixin._format_tracking_datetime(new_value) if new_value is not False else 'None'
         elif value_type == 'float':
-            old_value = formatLang(TrackingMixin.env, old_value) if old_value is not False else '0.00'
-            new_value = formatLang(TrackingMixin.env, new_value) if new_value is not False else '0.00'
+            old_value = formatLang(TrackingMixin.env, old_value or 0)
+            new_value = formatLang(TrackingMixin.env, new_value or 0)
         elif value_type == 'integer':
             old_value = formatLang(TrackingMixin.env, old_value, rounding_unit='units') if old_value is not False else '0'
             new_value = formatLang(TrackingMixin.env, new_value, rounding_unit='units') if new_value is not False else '0'
         elif value_type == 'monetary':
-            currency = (additional_info or {})['currency']
-            old_value = format_amount(TrackingMixin.env, float(old_value or 0.0), currency, trailing_zeroes=True)
-            new_value = format_amount(TrackingMixin.env, float(new_value or 0.0), currency, trailing_zeroes=True)
+            currency = (additional_info or {}).get('currency')
+            if not currency:
+                old_value = formatLang(TrackingMixin.env, old_value or 0)
+                new_value = formatLang(TrackingMixin.env, new_value or 0)
+            else:
+                old_value = format_amount(TrackingMixin.env, float(old_value or 0.0), currency, trailing_zeroes=True)
+                new_value = format_amount(TrackingMixin.env, float(new_value or 0.0), currency, trailing_zeroes=True)
             # TDE to check: &nbsp; versus \xa0
             old_value = old_value.replace('\xa0', ' ')
             new_value = new_value.replace('\xa0', ' ')
@@ -1511,6 +1517,7 @@ class MailCase(common.TransactionCase, MockEmail, BusCase):
              'share': partner.partner_share,
              'type': 'user' if partner.main_user_id and partner.main_user_id._is_internal() else 'customer',
              'uid': partner.main_user_id.id,
+             'uids': partner.user_ids.sorted(lambda user: (user.share, user.id)).ids,
              'ushare': all(user.share for user in partner.user_ids) if partner.user_ids else False,
             } for partner in partners
         ]
@@ -1665,7 +1672,7 @@ class MailCase(common.TransactionCase, MockEmail, BusCase):
               * ``email_to`` -- email if sent without partner
               * ``email_to_recipients`` -- propagated to ``assertMailMail``
               * ``failure_type`` -- ``failure_type`` on ``mail.notification``
-              * ``is_read`` -- ``is_read`` on ``mail.notification``
+              * ``is_read`` -- whether ``read_date`` is set on ``mail.notification``
               * ``partner`` -- ``res.partner`` record (may be empty)
               * ``status`` -- ``notification_status`` on ``mail.notification``
               * ``type`` -- ``notification_type`` on ``mail.notification``
@@ -1784,7 +1791,7 @@ class MailCase(common.TransactionCase, MockEmail, BusCase):
                 self.assertEqual(len(notif), 1,
                                  f'Mail: not found notification for {partner or email_to_lst} (type: {ntype}, message: {message.id})\n{debug_info}')
                 self.assertEqual(notif.author_id, notif.mail_message_id.author_id)
-                self.assertEqual(notif.is_read, nis_read)
+                self.assertEqual(bool(notif.read_date), nis_read)
                 if 'failure_reason' in recipient:
                     self.assertEqual(notif.failure_reason, recipient['failure_reason'])
                 if 'failure_type' in recipient:
@@ -1899,7 +1906,7 @@ class MailCase(common.TransactionCase, MockEmail, BusCase):
             * ``partner`` -- ``res.partner`` record (may be empty or unset)
             * ``email`` -- single normalized email address as a string (may be empty or unset)
             * ``type`` -- ``notification_type`` to check
-            * ``is_read`` -- ``is_read`` to check
+            * ``is_read`` -- whether ``read_date`` is set
         """
         notifications = self._new_notifs.filtered(lambda notif: notif in message.notification_ids)
         if is_complete:
@@ -1918,10 +1925,11 @@ class MailCase(common.TransactionCase, MockEmail, BusCase):
             # in case multiple would match the same recipient
             notifications -= recipient_notif
             self.assertTrue(recipient_notif)
-            self.assertEqual(recipient_notif.is_read, rinfo['is_read'])
+            self.assertEqual(bool(recipient_notif.read_date), rinfo['is_read'])
             self.assertEqual(recipient_notif.notification_type, rinfo['type'])
 
 
+@tagged('MailCommon')
 class MailCommon(MailCase):
     """ Almost-void class definition setting the savepoint case + mock of mail.
     Used mainly for class inheritance in other applications and test modules. """
@@ -1937,6 +1945,7 @@ class MailCommon(MailCase):
             'country_id': cls.env.ref("base.be").id,
             'email': 'your.company@example.com',  # ensure email for various fallbacks
             'name': 'YourTestCompany',  # force for reply_to computation
+            'state_id': False,  # demo data sets a US state, inconsistent with country
         })
         with patch.object(ResUsers, '_notify_security_setting_update', side_effect=lambda *args, **kwargs: None):
             cls.user_admin.write({
@@ -2023,15 +2032,20 @@ class MailCommon(MailCase):
         cls._mc_enabled = True
 
         # new companies
-        cls.company_2 = cls.env['res.company'].create({
+        cls.company_2 = cls.env.ref('base.test_company_template')
+        # TODO add check for potential double use of test_company_template
+        cls.env.user.company_ids |= cls.company_2
+
+        cls.company_2.write({
             'country_id': cls.env.ref('base.ca').id,
             'currency_id': cls.env.ref('base.CAD').id,
             'email': 'company_2@test.example.com',
             'name': 'Company 2',
         })
-        cls.company_3 = cls.env['res.company'].create({
+        cls.company_3 = cls.env.ref('base.test_company')
+
+        cls.company_3.write({
             'country_id': cls.env.ref('base.be').id,
-            'currency_id': cls.env.ref('base.EUR').id,
             'email': 'company_3@test.example.com',
             'name': 'Company 3',
         })
@@ -2171,6 +2185,7 @@ class MailCommon(MailCase):
             if "ai.agent" not in self.env or data.get("channel_type") == "livechat" and not ai_livechat_installed:
                 data.pop("ai_agent_id", None)
                 data.pop("ai_session_ids", None)
+                data.pop("livechat_channel_has_agents", None)
         return list(channels_data)
 
     def _filter_messages_fields(self, /, *messages_data):

@@ -51,7 +51,7 @@ afterEach(() => {
 
 test("callPhoneNumber reports that it opened the native phone link", () => {
     patchWithCleanup(user, { isSystem: false });
-    const callMade = callPhoneNumber({ services: {} }, { phoneNumber: "+12 345 67 89" });
+    const callMade = callPhoneNumber({ services: {} }, { phoneNumber: "+12 (345) 67-89" });
 
     expect(callMade).toBe(true);
     expect.verifySteps(["tel:+123456789"]);
@@ -108,6 +108,7 @@ test("PhoneField in form view on normal screens (readonly)", async () => {
     expect(".o_field_phone .o_phone_form_link").toHaveCount(1);
     expect(".o_field_phone span:first-child").toHaveText("yop");
     await assertUrl(`.o_field_phone .o_phone_form_link`, "tel:yop");
+    expect(".o_field_phone span:first-child").toHaveClass("o_force_ltr");
 });
 
 test("PhoneField in form view on normal screens (edit)", async () => {
@@ -138,6 +139,21 @@ test("PhoneField in form view on normal screens (edit)", async () => {
     expect(`input[type="tel"]`).toHaveValue("new");
 });
 
+test("PhoneField can hide action buttons", async () => {
+    await mountView({
+        type: "form",
+        resModel: "partner",
+        arch: /* xml */ `
+            <form>
+                <field name="foo" widget="phone" options="{'display_buttons': False}"/>
+            </form>`,
+        resId: 1,
+    });
+
+    expect(".o_field_widget[name='foo'] input").toHaveValue("yop");
+    expect(".o_field_widget[name='foo'] .o_phone_form_link").toHaveCount(0);
+});
+
 test("PhoneField in editable list view on normal screens", async () => {
     onRpc("has_group", () => true);
     await mountView({
@@ -159,7 +175,7 @@ test("PhoneField in editable list view on normal screens", async () => {
     await click(`tbody td:not(.o_list_record_selector) input`);
     await edit("new");
     await animationFrame();
-    await click(".o_control_panel_main_buttons .o_list_button_save");
+    await click(".o_control_panel_main .o_form_button_save");
     await animationFrame();
 
     expect(".o_selected_row").toHaveCount(0);

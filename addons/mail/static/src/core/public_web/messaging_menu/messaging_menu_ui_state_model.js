@@ -1,9 +1,21 @@
 import { fields } from "@mail/model/misc";
 import { Record } from "@mail/model/record";
+import { LIST_LOADER_STATUS } from "@mail/utils/common/list_loader";
 
 export class MessagingMenuUIState extends Record {
     setup() {
         super.setup(...arguments);
+        this.onChange(
+            function computeActiveTab() {
+                const activeTab = this.activeTab?.canBeShown
+                    ? this.activeTab
+                    : this.store.messagingMenu?.sortedVisibleTabs[0];
+                // The field too: another flow can write a tab this gives back unchanged.
+                return [activeTab, this.activeTab];
+            },
+            (activeTab) => (this.activeTab = activeTab),
+            { immediate: true }
+        );
         this.onChange(
             () => [this.activeTab],
             function onChangeActiveTab(activeTab) {
@@ -27,14 +39,7 @@ export class MessagingMenuUIState extends Record {
 
     static id = "id";
 
-    activeTab = fields.One("MessagingMenuTab", {
-        compute() {
-            if (this.activeTab?.canBeShown) {
-                return this.activeTab;
-            }
-            return this.store.messagingMenu?.sortedVisibleTabs[0];
-        },
-    });
+    activeTab = fields.One("MessagingMenuTab");
     /**
      * The active chip filter (e.g. "Unread"), if any: rendered as a filter chip, sourced
      * from `tab.filters`.
@@ -105,7 +110,10 @@ export class MessagingMenuUIState extends Record {
     }
 
     _ensureTabOrFilterInitialLoad() {
-        if (this.activeTab.getLoadStatus(this.selectedFilter, this.activePluginFilters) === "new") {
+        if (
+            this.activeTab.getLoadStatus(this.selectedFilter, this.activePluginFilters) ===
+            LIST_LOADER_STATUS.NEW
+        ) {
             this.activeTab.loadMore({
                 filter: this.selectedFilter,
                 pluginFilters: this.activePluginFilters,

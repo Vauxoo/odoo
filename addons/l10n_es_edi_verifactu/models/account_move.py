@@ -79,6 +79,10 @@ class AccountMove(models.Model):
 
         return super()._l10n_es_get_tax_applicability()
 
+    def _l10n_es_is_substitute(self):
+        # EXTENDS 'l10n_es'
+        return super()._l10n_es_is_substitute() or bool(self.l10n_es_edi_verifactu_substituted_entry_id)
+
     @api.depends('l10n_es_edi_verifactu_document_ids', 'l10n_es_edi_verifactu_document_ids.state')
     def _compute_l10n_es_edi_verifactu_state(self):
         for move in self:
@@ -149,6 +153,7 @@ class AccountMove(models.Model):
         }
 
     def l10n_es_edi_verifactu_button_cancel(self):
+        self.check_access('write')
         if self.l10n_es_edi_verifactu_state not in ('registered_with_errors', 'accepted'):
             raise ValidationError(self.env._(
                 "Veri*Factu Cancellation Request is only allowed for the invoice in either 'Registered with Errors' or 'Accepted' Veri*Factu Status."
@@ -229,15 +234,16 @@ class AccountMove(models.Model):
             'l10n_es_applicability': tax_applicability,
         })
 
-        base_amls = self.line_ids.filtered(lambda x: x.display_type == 'product')
-        base_lines = [self._prepare_product_base_line_for_taxes_computation(x) for x in base_amls]
-        epd_amls = self.line_ids.filtered(lambda line: line.display_type == 'epd')
+        base_amls, epd_amls, cash_rounding_amls, tax_amls, _other_amls = self.line_ids.partitioned(
+            lambda line: line.display_type == 'product',
+            lambda line: line.display_type == 'epd',
+            lambda line: line.display_type == 'rounding' and not line.tax_repartition_line_id,
+            'tax_repartition_line_id',
+        )
+        base_lines = [self._prepare_product_base_line_for_taxes_computation(line) for line in base_amls]
         base_lines += [self._prepare_epd_base_line_for_taxes_computation(line) for line in epd_amls]
-        cash_rounding_amls = self.line_ids \
-            .filtered(lambda line: line.display_type == 'rounding' and not line.tax_repartition_line_id)
         base_lines += [self._prepare_cash_rounding_base_line_for_taxes_computation(line) for line in cash_rounding_amls]
-        tax_amls = self.line_ids.filtered('tax_repartition_line_id')
-        tax_lines = [self._prepare_tax_line_for_taxes_computation(x) for x in tax_amls]
+        tax_lines = [self._prepare_tax_line_for_taxes_computation(line) for line in tax_amls]
         vals['tax_details'] = self.env['l10n_es_edi_verifactu.document']._get_tax_details(base_lines, company, tax_lines=tax_lines)
 
         return vals

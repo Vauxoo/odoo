@@ -1,9 +1,9 @@
 import { describe, expect, press, test } from "@odoo/hoot";
-import { click, queryAll, tick, waitFor, waitForNone } from "@odoo/hoot-dom";
+import { click, queryAll, waitFor, waitForNone } from "@odoo/hoot-dom";
 import { setupEditor, testEditor } from "./_helpers/editor";
 import { animationFrame } from "@odoo/hoot-mock";
 import { getContent, setContent, setSelection } from "./_helpers/selection";
-import { insertText, splitBlock, undo } from "./_helpers/user_actions";
+import { insertText, splitBlock, tripleClick, undo } from "./_helpers/user_actions";
 import { contains, onRpc } from "@web/../tests/web_test_helpers";
 import { expectElementCount } from "./_helpers/ui_expectations";
 import { execCommand } from "./_helpers/userCommands";
@@ -271,29 +271,38 @@ test("Should be able to undo after adding spin effect to an icon", async () => {
 });
 
 describe("selection", () => {
-    test("selection inside icon gets expanded to its outer boundaries", async () => {
+    test("clicking an icon selects it", async () => {
         const { el } = await setupEditor(
             `<p>abc<span class="oi" data-icon="local_bar"></span>def</p>`
         );
-        const icon = el.querySelector("span[data-icon='local_bar']");
-        setSelection({ anchorNode: icon, anchorOffset: 0 });
-        await tick();
+        await click("span[data-icon='local_bar']");
+        await animationFrame();
         expect(getContent(el)).toBe(
             `<p>abc\ufeff[<span class="oi" data-icon="local_bar" contenteditable="false">\u200b</span>]\ufeffdef</p>`
         );
     });
 
-    test("selection inside icon gets expanded around it, but not around its contenteditable=false ancestor", async () => {
+    test("clicking an icon selects it, but not its contenteditable=false ancestor", async () => {
         const { el } = await setupEditor(
             `<p contenteditable="false">abc<span class="oi" data-icon="local_bar"></span>def</p>`
         );
-        const icon = el.querySelector("span[data-icon='local_bar']");
-        setSelection({ anchorNode: icon, anchorOffset: 0 });
-        await tick();
+        await click("span[data-icon='local_bar']");
+        await animationFrame();
         expect(getContent(el)).toBe(
             '<p data-selection-placeholder=""><br></p>' +
                 '<p contenteditable="false">abc[<span class="oi" data-icon="local_bar" contenteditable="false">\u200b</span>]def</p>' +
                 '<p data-selection-placeholder="" style="margin: -9px 0px 8px;"><br></p>'
+        );
+    });
+
+    test.tags("desktop");
+    test("triple clicking an icon selects the whole paragraph", async () => {
+        const { el } = await setupEditor(
+            `<p>abc<span class="oi" data-icon="local_bar"></span>def</p>`
+        );
+        await tripleClick(el.querySelector("span[data-icon='local_bar']"));
+        expect(getContent(el)).toBe(
+            `<p>[abc\ufeff<span class="oi" data-icon="local_bar" contenteditable="false">\u200b</span>\ufeffdef]</p>`
         );
     });
 });
@@ -364,6 +373,20 @@ test("should be able to unlink an icon", async () => {
     await waitFor(".o-we-toolbar");
     await click('[name="unlink"]');
     expect(".my_link").toHaveCount(0);
+});
+
+test("should hide title replace icon on popover for an icon link", async () => {
+    const { el } = await setupEditor(
+        `<p>[<span class="oi" data-icon="local_bar" contenteditable="false"></span>]</p>`
+    );
+    await waitFor(".o-we-toolbar");
+    await click('.o-we-toolbar button[name="link"]');
+    await expectElementCount(".o-we-linkpopover", 1);
+    await contains(".o-we-linkpopover input.o_we_href_input_link").edit("http://test.com/");
+    expect(getContent(el)).toBe(
+        `<p>\ufeff<a href="http://test.com/" class="o_link_in_selection">\ufeff<span class="oi" data-icon="local_bar" contenteditable="false">\u200b</span>\ufeff[]</a>\ufeff</p>`
+    );
+    expect(".o-we-linkpopover .o_we_replace_title_btn").toHaveCount(0);
 });
 
 test("icon toolbar when only an icon is selected", async () => {

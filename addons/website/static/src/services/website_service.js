@@ -45,6 +45,7 @@ export const websiteService = {
         const modelNames = {};
         let invalidateSnippetCache = false;
         let lastWebsiteId = null;
+        let isNavigatingToAnotherPage = null;
 
         const context = proxy({
             showResourceEditor: false,
@@ -157,6 +158,7 @@ export const websiteService = {
                     const {
                         mainObject,
                         seoObject,
+                        isErrorPage,
                         isPublished,
                         publishOn,
                         canOptimizeSeo,
@@ -185,6 +187,7 @@ export const websiteService = {
                         path: document.location.href,
                         mainObject: unslugHtmlDataObject(mainObject),
                         seoObject: unslugHtmlDataObject(seoObject),
+                        isErrorPage: isErrorPage === "True",
                         isPublished: isPublished === "True",
                         publishOn: publishOn || false,
                         canOptimizeSeo: canOptimizeSeo === "True",
@@ -262,6 +265,12 @@ export const websiteService = {
             },
             set invalidateSnippetCache(value) {
                 invalidateSnippetCache = value;
+            },
+            set isNavigatingToAnotherPage(promise) {
+                isNavigatingToAnotherPage = promise;
+            },
+            get isNavigatingToAnotherPage() {
+                return isNavigatingToAnotherPage;
             },
 
             async goToWebsite({ websiteId, path, edition, translation, lang } = {}) {

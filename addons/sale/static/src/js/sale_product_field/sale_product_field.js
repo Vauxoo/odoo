@@ -36,7 +36,7 @@ export class SaleOrderLineProductField extends AccountProductField {
                 if (this.relation === "product.template" || this.isCombo) {
                     this._onProductTemplateUpdate();
                 } else {
-                    this._onProductUpdate();
+                    this._onProductVariantUpdate();
                 }
             }
             this.isInternalUpdate = false;
@@ -61,10 +61,6 @@ export class SaleOrderLineProductField extends AccountProductField {
             (this.props.record.model.root.activeFields.order_line &&
                 this.props.record.model.root._isReadonly("order_line"))
         );
-    }
-
-    get isDownpayment() {
-        return this.props.record.data.is_downpayment;
     }
 
     get m2oProps() {
@@ -107,6 +103,7 @@ export class SaleOrderLineProductField extends AccountProductField {
         return "";
     }
     _onProductTemplateUpdate() {}
+    _onProductVariantUpdate() {}
     _onProductUpdate() {}
     onEditConfiguration() {}
 }

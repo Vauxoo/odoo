@@ -51,9 +51,13 @@ patch(PosStore.prototype, {
 
         if (this.config.module_pos_hr) {
             if (!this.data.network.offline && this.session?.id) {
-                this.data.write("pos.session", [this.session.id], {
-                    employee_id: employee.id,
-                });
+                this.data
+                    .ormWrite("pos.session", [this.session.id], {
+                        employee_id: employee.id,
+                    })
+                    .catch(async (error) => {
+                        await this.reloadIfSessionDeleted(error);
+                    });
             } else {
                 this.employeeBuffer.push(employee);
             }
@@ -80,6 +84,17 @@ patch(PosStore.prototype, {
             super.checkPreviousLoggedCashier(...arguments);
         }
     },
+    async setCashierFromBadge(employee, { needsPin = () => true, allowSameCashier = false } = {}) {
+        if (
+            employee &&
+            (allowSameCashier || employee !== this.accessRight.loggedCashier) &&
+            (!employee._pin || !needsPin(employee) || (await this.accessRight.checkPin(employee)))
+        ) {
+            this.setCashier(employee);
+            return true;
+        }
+        return false;
+    },
     async selectCashier(pin = false, login = false, list = false) {
         if (!this.config.module_pos_hr) {
             return;
@@ -93,9 +108,9 @@ patch(PosStore.prototype, {
         };
 
         let employee = false;
-        const allEmployees = this.models["hr.employee"].filter(
-            (employee) => employee.id !== this.accessRight.loggedCashier?.id
-        );
+        const allEmployees = this.accessRight
+            .getPosEmployees()
+            .filter((employee) => employee.id !== this.accessRight.loggedCashier?.id);
         const pinMatchEmployees = this.accessRight.getEmployeeByPinCode(allEmployees, pin);
         if (!pinMatchEmployees.length && !pin) {
             await ask(this.dialog, {

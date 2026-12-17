@@ -6,14 +6,12 @@ from collections import defaultdict
 from datetime import timedelta, datetime, time, UTC
 from random import shuffle
 
-from lxml import html
-
 from odoo import api, fields, models, tools, SUPERUSER_ID, _
 from odoo.fields import Command, Date, Domain
 from odoo.addons.rating.models import rating_data
 from odoo.addons.html_editor.tools import handle_history_divergence
 from odoo.exceptions import UserError, ValidationError, AccessError
-from odoo.tools import format_list, SQL, LazyTranslate, html_sanitize
+from odoo.tools import format_list, SQL, LazyTranslate
 from odoo.addons.project.controllers.project_sharing_chatter import ProjectSharingChatter
 from odoo.addons.mail.tools.discuss import Store
 
@@ -158,12 +156,12 @@ class ProjectTask(models.Model):
         ('1', 'Medium priority'),
         ('2', 'High priority'),
         ('3', 'Urgent'),
-    ], default='0', index=True, string="Priority", tracking=2)
+    ], default='0', index=True, string="Priority", tracking=2, required=True)
     sequence = fields.Integer(string='Sequence', default=10, export_string_translation=False)
     stage_id = fields.Many2one('project.task.type', string='Stage', compute='_compute_stage_id',
        store=True, readonly=False, ondelete='restrict', tracking=6, index=True,
        default=_get_default_stage_id, group_expand='_read_group_stage_ids',
-       domain="[('project_ids', '=', project_id)]")
+       ui_domain="[('project_ids', '=', project_id)]")
     tag_ids = fields.Many2many('project.tags', string='Tags')
 
     state = fields.Selection([
@@ -190,7 +188,7 @@ class ProjectTask(models.Model):
         help="Date on which the state of your task has last been modified.\n"
             "Based on this information you can identify tasks that are stalling and get statistics on the time it usually takes to move tasks from one stage/state to another.")
 
-    project_id = fields.Many2one('project.project', string='Project', domain="['|', ('company_id', '=', False), ('company_id', '=?',  company_id)]",
+    project_id = fields.Many2one('project.project', string='Project', ui_domain="['|', ('company_id', '=', False), ('company_id', '=?',  company_id)]",
                                  compute="_compute_project_id", store=True, precompute=True, recursive=True, readonly=False, index=True, tracking=4, change_default=True)
     display_in_project = fields.Boolean(compute='_compute_display_in_project', store=True, export_string_translation=False)
     task_properties = fields.Properties('Properties', definition='project_id.task_properties_definition', copy=True)
@@ -205,14 +203,14 @@ class ProjectTask(models.Model):
     # Tracking of this field is done in the write function
     user_ids = fields.Many2many('res.users', relation='project_task_user_rel', column1='task_id', column2='user_id',
         string='Assignees', context={'active_test': False}, tracking=3, default=_default_user_ids,
-        domain="['|', ('share', '=', False), ('id', 'in', project_sharing_portal_user_ids), ('active', '=', True), '|', ('company_id', '=?', company_id), ('company_ids', 'in', company_id)]", falsy_value_label=_lt("👤 Unassigned"))
+        ui_domain="['|', ('share', '=', False), ('id', 'in', project_sharing_portal_user_ids), ('active', '=', True), '|', ('company_id', '=?', company_id), ('company_ids', 'in', company_id)]", falsy_value_label=_lt("👤 Unassigned"))
     # User names displayed in project sharing views
     portal_user_names = fields.Char(compute='_compute_portal_user_names', compute_sudo=True, search='_search_portal_user_names', export_string_translation=False)
     # Second Many2many containing the actual personal stage for the current user
     # See project_task_stage_personal.py for the model defininition
     personal_stage_type_ids = fields.Many2many('project.task.type', 'project_task_user_rel', column1='task_id', column2='stage_id',
         ondelete='restrict', group_expand='_read_group_personal_stage_type_ids', copy=False,
-        domain="[('user_id', '=', uid)]", string='Personal Stages', export_string_translation=False)
+        ui_domain="[('user_id', '=', uid)]", string='Personal Stages', export_string_translation=False)
     # Personal Stage computed from the user
     personal_stage_id = fields.Many2one('project.task.stage.personal', string='Personal Stage State', compute_sudo=False,
         compute='_compute_personal_stage_id',
@@ -222,11 +220,11 @@ class ProjectTask(models.Model):
     personal_stage_type_id = fields.Many2one('project.task.type', string='Personal Stage',
         related='personal_stage_id.stage_id',
         readonly=False, store=False,
-        domain="[('user_id', '=', uid)]",
+        ui_domain="[('user_id', '=', uid)]",
         group_expand='_read_group_personal_stage_type_ids')
     partner_id = fields.Many2one('res.partner',
         string='Customer', recursive=True, tracking=10, compute='_compute_partner_id', store=True, readonly=False, index='btree_not_null',
-        domain="['|', ('company_id', '=?', company_id), ('company_id', '=', False)]", )
+        ui_domain="['|', ('company_id', '=?', company_id), ('company_id', '=', False)]")
     partner_phone = fields.Char(
         compute='_compute_partner_phone', inverse='_inverse_partner_phone',
         string="Contact Number", readonly=False, store=True, copy=False
@@ -244,9 +242,9 @@ class ProjectTask(models.Model):
         help="Attachments that don't come from a message",
     )
     # In the domain of displayed_image_id, we couln't use attachment_ids because a one2many is represented as a list of commands so we used res_model & res_id
-    displayed_image_id = fields.Many2one('ir.attachment', domain="[('res_model', '=', 'project.task'), ('res_id', '=', id), ('mimetype', 'ilike', 'image')]", string='Cover Image')
+    displayed_image_id = fields.Many2one('ir.attachment', ui_domain="[('res_model', '=', 'project.task'), ('res_id', '=', id), ('mimetype', 'ilike', 'image')]", string='Cover Image')
 
-    parent_id = fields.Many2one('project.task', string='Parent Task', inverse="_inverse_parent_id", index=True, domain="['!', ('id', 'child_of', id), '|', ('project_id', '!=', False), ('is_template', '=' , True)]", tracking=20)
+    parent_id = fields.Many2one('project.task', string='Parent Task', inverse="_inverse_parent_id", index=True, ui_domain="['!', ('id', 'child_of', id), '|', ('project_id', '!=', False), ('is_template', '=' , True)]", tracking=20)
     child_ids = fields.One2many('project.task', 'parent_id', string="Sub-tasks", domain=[('recurring_task', '=', False), '|', ('parent_id.is_template', '=', True), ('is_template', '=', False)], export_string_translation=False)
     subtask_count = fields.Integer("Sub-task Count", compute='_compute_subtask_count', export_string_translation=False)
     closed_subtask_count = fields.Integer("Closed Sub-tasks Count", compute='_compute_subtask_count', export_string_translation=False)
@@ -261,7 +259,7 @@ class ProjectTask(models.Model):
     milestone_id = fields.Many2one(
         'project.milestone',
         'Milestone',
-        domain="[('project_id', '=', project_id)]",
+        ui_domain="[('project_id', '=', project_id)]",
         compute='_compute_milestone_id',
         readonly=False,
         store=True,
@@ -279,12 +277,12 @@ class ProjectTask(models.Model):
     # Tracking of this field is done in the write function
     depend_on_ids = fields.Many2many('project.task', relation="task_dependencies_rel", column1="task_id",
                                      column2="depends_on_id", string="Blocked By", tracking=22, copy=False,
-                                     domain="[('project_id', '!=', False), ('id', '!=', id), ('is_template', '=', False)]")
+                                     ui_domain="[('project_id', '!=', False), ('id', '!=', id), ('is_template', '=', False)]")
     depend_on_count = fields.Integer(string="Depending on Tasks", compute='_compute_depend_on_count', compute_sudo=True)
     closed_depend_on_count = fields.Integer(string="Closed Depending on Tasks", compute='_compute_depend_on_count', compute_sudo=True)
     dependent_ids = fields.Many2many('project.task', relation="task_dependencies_rel", column1="depends_on_id",
                                      column2="task_id", string="Block", copy=False,
-                                     domain="[('project_id', '!=', False), ('id', '!=', id), ('is_template', '=', False)]", export_string_translation=False)
+                                     ui_domain="[('project_id', '!=', False), ('id', '!=', id), ('is_template', '=', False)]", export_string_translation=False)
     dependent_tasks_count = fields.Integer(string="Dependent Tasks", compute='_compute_dependent_tasks_count', export_string_translation=False)
 
     # Project sharing fields
@@ -293,6 +291,7 @@ class ProjectTask(models.Model):
     project_sharing_portal_user_ids = fields.Many2many(
         'res.users',
         compute='_compute_project_sharing_portal_user_ids',
+        compute_sudo=True,
         string="Assignable Portal Users"
     )
     # recurrence fields
@@ -357,11 +356,11 @@ class ProjectTask(models.Model):
 
     @property
     def TASK_PORTAL_READABLE_FIELDS(self):
-        return PROJECT_TASK_READABLE_FIELDS
+        return set(PROJECT_TASK_READABLE_FIELDS)
 
     @property
     def TASK_PORTAL_WRITABLE_FIELDS(self):
-        return PROJECT_TASK_WRITABLE_FIELDS
+        return set(PROJECT_TASK_WRITABLE_FIELDS)
 
     @api.depends('parent_id.project_id')
     def _compute_project_id(self):
@@ -514,7 +513,8 @@ class ProjectTask(models.Model):
             for project_follower in project_followers:
                 project_subtypes = project_follower.subtype_ids
                 task_subtypes = (project_subtypes.mapped('parent_id') | project_subtypes.filtered(lambda sub: sub.internal or sub.default)).ids if project_subtypes else None
-                partner_ids.remove(project_follower.partner_id.id)
+                if project_follower.partner_id.id in partner_ids:
+                    partner_ids.remove(project_follower.partner_id.id)
                 super().message_subscribe(project_follower.partner_id.ids, task_subtypes)
         return super().message_subscribe(partner_ids, subtype_ids)
 
@@ -562,8 +562,7 @@ class ProjectTask(models.Model):
 
     @api.depends('depend_on_ids')
     def _compute_depend_on_count(self):
-        tasks_with_dependency = self.filtered('allow_task_dependencies')
-        tasks_without_dependency = self - tasks_with_dependency
+        tasks_with_dependency, tasks_without_dependency = self.partitioned('allow_task_dependencies')
         tasks_without_dependency.depend_on_count = 0
         tasks_without_dependency.closed_depend_on_count = 0
         if not any(self._ids):
@@ -715,6 +714,11 @@ class ProjectTask(models.Model):
             else:
                 task.stage_id = False
 
+    @api.onchange('stage_id')
+    def _onchange_stage_id(self):
+        if self.state not in CLOSED_STATES and self.state != '04_waiting_normal' and self.stage_id != self._origin.stage_id:
+            self.state = '01_in_progress'
+
     @api.depends('user_ids')
     def _compute_portal_user_names(self):
         """ This compute method allows to see all the names of assigned users to each task contained in `self`.
@@ -751,9 +755,10 @@ class ProjectTask(models.Model):
         for task in self:
             task.display_parent_task_button = task.parent_id in accessible_parent_tasks
 
+    @api.depends_context('uid')
     def _compute_display_follow_button(self):
         if not self.env.user.share:
-            self.display_follow_button = False
+            self.display_follow_button = self.env.user.has_group('project.group_project_user')
             return
         collaborator_projects = self.env['project.collaborator'].sudo().search([
             ('project_id', 'in', self.project_id.ids),
@@ -908,7 +913,15 @@ class ProjectTask(models.Model):
                 if copy_from_template:
                     current_task = current_task.with_context(active_test=True)
                 child_ids = current_task.child_ids
-                vals['child_ids'] = [Command.create(child_id.copy_data(default)[0]) for child_id in child_ids.filtered(lambda c: c.active)]
+                default_without_project = {key: value for key, value in default.items() if key != 'project_id'}
+                vals['child_ids'] = [
+                    Command.create(child.copy_data(
+                        default_without_project
+                        if child.project_id and child.project_id != current_task.project_id
+                        else default,
+                    )[0])
+                    for child in child_ids.filtered('active')
+                ]
             if not has_default_users and vals['user_ids']:
                 task_active_users = task.user_ids & active_users
                 vals['user_ids'] = [Command.set(task_active_users.ids)]
@@ -972,7 +985,9 @@ class ProjectTask(models.Model):
         return task_mapping, task_dependencies
 
     def _portal_get_parent_hash_token(self, pid):
-        return self.project_id._sign_token(pid)
+        if self.project_id:
+            return self.project_id._sign_token(pid)
+        return super()._portal_get_parent_hash_token(pid)
 
     def _resolve_copied_dependencies(self, copied_tasks):
         task_mapping, task_dependencies = self._create_task_mapping(copied_tasks)
@@ -1009,19 +1024,18 @@ class ProjectTask(models.Model):
         return copied_tasks
 
     @api.model
-    def get_empty_list_help(self, help_message):
-        tname = _("task")
-        project_id = self.env.context.get('default_project_id', False)
-        if project_id:
-            name = self.env['project.project'].browse(project_id).label_tasks
-            if name: tname = name.lower()
-
-        self = self.with_context(
-            empty_list_help_id=self.env.context.get('default_project_id'),
-            empty_list_help_model='project.project',
-            empty_list_help_document_name=tname,
-        )
-        return super().get_empty_list_help(help_message)
+    def get_help_data(self, domain):
+        # used by the help view (see `project_task_view_help`): alias of the project
+        data = {}
+        project_id = self.env.context.get('default_project_id')
+        project = self.env['project.project'].browse(project_id if isinstance(project_id, int) else []).exists()
+        if not project.has_access('read'):
+            return data
+        alias = project.sudo().alias_id
+        if alias.alias_name and alias.alias_domain and alias.alias_model_id.model == self._name and not alias.alias_force_thread_id:
+            data['alias_email'] = alias.display_name
+            data['document_name'] = (project.label_tasks or _("task")).lower()
+        return data
 
     # ------------------------------------------------
     # CRUD overrides
@@ -1184,13 +1198,15 @@ class ProjectTask(models.Model):
             # remove user_ids if we have no access to it
             new_context.pop('default_user_ids', False)
         self_ctx = self_with_restrict_context = self.with_context(new_context)
-        is_portal_user = self.env.user._is_portal()
+        is_portal_user = self.env.user._is_portal() and not self.env.su
         if default_project_id:
             # when subtask is created in form view of task in project sharing
             self_ctx = self_ctx.with_context(default_project_id=default_project_id, project_sharing_create=is_portal_user)
 
         self_ctx.browse().check_access('create')
         default_stage = dict()
+        if is_portal_user:
+            child_ids_list = []
         for vals, additional_vals in zip(vals_list, additional_vals_list):
             project_id = vals.get('project_id') or default_project_id
 
@@ -1205,7 +1221,8 @@ class ProjectTask(models.Model):
             if not vals.get('name') and vals.get('display_name'):
                 vals['name'] = vals['display_name']
 
-            if is_portal_user and not self.env.su:
+            if is_portal_user:
+                child_ids_list.append(vals.pop('child_ids', None))
                 self_with_restrict_context._ensure_fields_write(vals, defaults=True)
 
             if project_id and not "company_id" in vals:
@@ -1261,6 +1278,10 @@ class ProjectTask(models.Model):
                 task.message_subscribe(follower.partner_id.ids, follower.subtype_ids.ids)
             if current_partner not in task.message_partner_ids:
                 task.message_subscribe(current_partner.ids)
+        if is_portal_user and child_ids_list:
+            for task, child_ids in zip(tasks, child_ids_list):
+                if child_ids:
+                    task.write({'child_ids': child_ids})
         return tasks
 
     def write(self, vals):
@@ -1294,6 +1315,8 @@ class ProjectTask(models.Model):
                 if valid_milestone_tasks:
                     valid_milestone_tasks.sudo().write({'milestone_id': vals['milestone_id']})
                 del vals['milestone_id']
+                # the sub-tasks have already been handled by the writes above
+                valid_milestone_tasks = self.env['project.task']
 
             # 2. Parent's milestone is set to subtask with no milestone recursively
             subtasks_to_update = valid_milestone_tasks.child_ids.filtered(
@@ -1458,16 +1481,17 @@ class ProjectTask(models.Model):
                 )
         return result
 
-    def unlink(self):
+    def _delete_extra(self):
+        yield from super()._delete_extra()
         # Add subtasks to batch of tasks to delete
-        self |= self._get_all_subtasks()
-        last_task_id_per_recurrence_id = self.recurrence_id._get_last_task_id_per_recurrence_id()
-        for task in self:
+        all_tasks = self | self._get_all_subtasks()
+        yield all_tasks
+        last_task_id_per_recurrence_id = all_tasks.recurrence_id._get_last_task_id_per_recurrence_id()
+        for task in all_tasks:
             if task.id == last_task_id_per_recurrence_id.get(task.recurrence_id.id):
                 remaining_tasks = task.recurrence_id.task_ids - self
-                task.recurrence_id.unlink()
+                yield task.recurrence_id
                 remaining_tasks.recurring_task = False
-        return super().unlink()
 
     def update_date_end(self, stage_id):
         project_task_type = self.env['project.task.type'].browse(stage_id)
@@ -1641,7 +1665,7 @@ class ProjectTask(models.Model):
     def _creation_message(self):
         self.ensure_one()
         if self.project_id:
-            return _('This new task has been created in the "%(project_name)s" project.',
+            return self.env._('This new task has been created in the "%(project_name)s" project.',
                      project_name=self.project_id.display_name)
         return _('This new task is not part of any project.')
 
@@ -1700,8 +1724,9 @@ class ProjectTask(models.Model):
         project_user_group_id = self.env.ref('project.group_project_user').id
         new_group = ('group_project_user', lambda pdata: pdata['type'] == 'user' and project_user_group_id in pdata['groups'], {})
         groups = [new_group] + groups
+        portal_privacy = self.project_id.privacy_visibility in ['invited_users', 'portal']
 
-        if self.project_privacy_visibility in ['invited_users', 'portal']:
+        if portal_privacy:
             groups.insert(0, (
                 'allowed_portal_users',
                 lambda pdata: pdata['type'] in ['invited_users', 'portal'],
@@ -1710,7 +1735,6 @@ class ProjectTask(models.Model):
                     'has_button_access': True,
                 }
             ))
-        portal_privacy = self.project_id.privacy_visibility in ['invited_users', 'portal']
         for group_name, _group_method, group_data in groups:
             if group_name in ('customer', 'user') or group_name == 'portal_customer' and not portal_privacy:
                 group_data['has_button_access'] = False
@@ -1801,23 +1825,8 @@ class ProjectTask(models.Model):
            and message.subtype_id == self._creation_subtype()
            and self.partner_id == message.author_id
            and message.message_type == 'email'
-           and message.body  # TDE FIXME: use html empty
         ):
-            # Remove the signature from the email body
-            source_html = message.body
-            doc = html.fromstring(source_html)
-
-            signature_xpath = (
-                '//*[@data-o-mail-quote="1"] | '
-                '//span[normalize-space(.) = "--"]'
-            )
-
-            for element in doc.xpath(signature_xpath):
-                element.getparent().remove(element)
-
-            cleaned_html = html.tostring(doc, encoding='unicode').strip()
-            self.description = html_sanitize(cleaned_html)
-
+            self.description = message.body
         return super()._message_post_after_hook(message)
 
     def _get_projects_to_make_billable_domain(self, additional_domain=None):
@@ -1898,6 +1907,7 @@ class ProjectTask(models.Model):
             return {}
         action = self.with_context({
             'search_view_ref': 'project.project_sharing_project_task_view_search',
+            'default_project_id': self.project_id.id,
         }).action_open_parent_task()
         action['views'] = [(self.env.ref('project.project_sharing_project_task_view_form').id, 'form')]
         action['search_view_id'] = self.env.ref("project.project_sharing_project_task_view_search").id
@@ -2274,8 +2284,28 @@ class ProjectTask(models.Model):
             )
             task.project_sharing_portal_user_ids = valid_collabs.mapped('partner_id.user_ids').filtered('share')
 
+    def _search_message_partner_ids(self, operator, operand):
+        """`project_task_rule_portal` OR's two sub-queries, which makes postgresql
+        seq-scan project_task instead of using its indexes. Materialize the ids of
+        each branch when there are few enough, so that it can BitmapOr them.
+        """
+        domain = super()._search_message_partner_ids(operator, operand)
+        if domain is NotImplemented or self.env.user._is_internal():
+            return domain
+        task_ids = self._search(
+            domain,
+            limit=self.env.cr.IN_MAX,
+            active_test=False,
+            bypass_access=True,
+            order=self._order,  # reason: postgresql chooses a bad plan without explicit order
+        ).get_result_ids()
+        if len(task_ids) < self.env.cr.IN_MAX:
+            domain = Domain('id', 'in', task_ids)
+        return domain
+
     def project_sharing_toggle_is_follower(self):
         self.ensure_one()
+        self.check_access('read')
         is_follower = self.message_is_follower
         if is_follower:
             self.sudo().message_unsubscribe(self.env.user.partner_id.ids)
@@ -2305,10 +2335,9 @@ class ProjectTask(models.Model):
     @api.model
     def _get_thread_with_access(self, thread_id, *, project_sharing_id=None, token=None, **kwargs):
         if project_sharing_id:
-            if token := ProjectSharingChatter._check_project_access_and_get_token(
+            token = ProjectSharingChatter._check_project_access_and_get_token(
                 self, project_sharing_id, self._name, thread_id, token
-            ):
-                token = token
+            )
         return super()._get_thread_with_access(thread_id, project_sharing_id=project_sharing_id, token=token, **kwargs)
 
     def get_mention_suggestions(self, search, limit=8):
@@ -2339,11 +2368,11 @@ class ProjectTask(models.Model):
             ),
         )
 
-    def _get_share_url(self, redirect=False, signup_partner=False, pid=None, share_token=True):
+    def _get_share_url(self, redirect=False, signup_partner=False, pid=None, include_token=True):
         self.ensure_one()
         if self.sudo().project_privacy_visibility != 'portal':
-            return super()._get_share_url(redirect=redirect, signup_partner=signup_partner, pid=pid, share_token=False)
-        return super()._get_share_url(redirect=redirect, signup_partner=signup_partner, pid=pid, share_token=share_token)
+            return super()._get_share_url(redirect=redirect, signup_partner=signup_partner, pid=pid, include_token=False)
+        return super()._get_share_url(redirect=redirect, signup_partner=signup_partner, pid=pid, include_token=include_token)
 
     def _portal_ensure_token(self):
         self.ensure_one()
@@ -2351,14 +2380,14 @@ class ProjectTask(models.Model):
             return ''
         return super()._portal_ensure_token()
 
-    def get_portal_url(self, suffix=None, report_type=None, download=None, query_string=None, anchor=None, share_token=True):
+    def get_portal_url(self, suffix=None, report_type=None, download=None, query_string=None, anchor=None, include_token=True):
         return super().get_portal_url(
             suffix=suffix,
             report_type=report_type,
             download=download,
             query_string=query_string,
             anchor=anchor,
-            share_token=share_token and self.sudo().project_privacy_visibility == 'portal',
+            include_token=include_token and self.sudo().project_privacy_visibility == 'portal',
         )
 
     def action_open_share_task_wizard(self):
@@ -2374,7 +2403,7 @@ class ProjectTask(models.Model):
             error_notification['params']['message'] = self.env._('Task templates cannot be shared.')
             return error_notification
         if self.project_privacy_visibility in ['followers', 'employees']:
-            error_notification['params']['message'] = self.env._('This project can’t be shared with external people.')
+            error_notification['params']['message'] = self.env._('This task can’t be shared with external people.')
             return error_notification
         return self.env['ir.actions.actions']._for_xml_id('project.portal_share_action')
 

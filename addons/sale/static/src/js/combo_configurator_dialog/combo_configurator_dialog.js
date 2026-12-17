@@ -1,16 +1,14 @@
 import { useSubEnv } from "@web/owl2/utils";
-import { Component, onMounted, onWillUnmount, proxy, t, useProps } from '@odoo/owl';
+import { Component, proxy, t, useProps } from '@odoo/owl';
 import { formatCurrency } from '@web/core/currency';
 import { Dialog } from '@web/core/dialog/dialog';
 import { _t } from '@web/core/l10n/translation';
 import { rpc } from '@web/core/network/rpc';
+import { registry } from '@web/core/registry';
 import { useService } from '@web/core/utils/hooks';
 import { ProductCombo } from '../models/product_combo';
 import { ProductTemplateAttributeLine } from '../models/product_template_attribute_line';
 import { ProductCard } from '../product_card/product_card';
-import {
-    ProductConfiguratorDialog
-} from '../product_configurator_dialog/product_configurator_dialog';
 import { QuantityButtons } from '../quantity_buttons/quantity_buttons';
 
 export class ComboConfiguratorDialog extends Component {
@@ -57,12 +55,6 @@ export class ComboConfiguratorDialog extends Component {
         this.getPriceUrl = '/sale/combo_configurator/get_price';
         this.getValuesUrl = '/sale/product_configurator/get_values';
         useSubEnv({ currencyId: this.props.currency_id });
-
-        this.unconfigurableCombos = this.props.combos.filter(combo => !combo.isConfigurable);
-        this.configurableCombos = this.props.combos.filter(combo => combo.isConfigurable);
-
-        onMounted(() => this.env.bus.trigger("FORM-CONTROLLER:FORM-IN-DIALOG:ADD"));
-        onWillUnmount(() => this.env.bus.trigger("FORM-CONTROLLER:FORM-IN-DIALOG:REMOVE"));
     }
 
     /**
@@ -77,6 +69,7 @@ export class ComboConfiguratorDialog extends Component {
         comboItem = this.getSelectedOrProvidedComboItem(comboId, comboItem);
         let product = comboItem.product;
         if (comboItem.is_configurable) {
+            const ProductConfiguratorDialog = registry.category('sale_configurator_dialogs').get('product');
             const productConfiguratorData = await rpc(this.getValuesUrl,
                 {
                     product_template_id: product.product_tmpl_id,
@@ -237,7 +230,10 @@ export class ComboConfiguratorDialog extends Component {
      * @return {Object} Data about the combo product.
      */
     get _comboProductData() {
-        return { 'quantity': this.state.quantity };
+        return {
+            quantity: this.state.quantity,
+            price: this._comboPrice,
+        };
     }
 
     /**
@@ -272,3 +268,5 @@ export class ComboConfiguratorDialog extends Component {
         return {};
     }
 }
+
+registry.category('sale_configurator_dialogs').add('combo', ComboConfiguratorDialog);

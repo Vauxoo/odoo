@@ -33,7 +33,9 @@ export class DataResponse extends Record {
                 if (!_resolve) {
                     return;
                 }
-                const result = { ...this };
+                const result = Object.fromEntries(
+                    [...this.Model._.fields.keys()].map((name) => [name, this[name]])
+                );
                 for (const [name, value] of Object.entries(result)) {
                     if (Array.isArray(value)) {
                         result[name] = [...value];
@@ -77,8 +79,6 @@ export class DataResponse extends Record {
     channels = fields.Many("discuss.channel");
     /** @type {number} */
     count;
-    /** @type {boolean} */
-    is_fully_loaded;
     message = fields.One("mail.message");
     messages = fields.Many("mail.message");
     partners = fields.Many("res.partner");

@@ -165,7 +165,15 @@
                                 Odoo opens a PDF preview by default. If you want to print instantly,
                                 install the IoT App on a computer that is on the same local network as the
                                 barcode operator and configure the routing of the reports.
-                                <widget name="documentation_link" path="/applications/productivity/iot/devices/printer.html" label="Documentation" icon="arrow_forward"/>
+                                <a
+                                    href="/web/documentation/applications/productivity/iot/devices/printer.html"
+                                    class="o_doc_link"
+                                    target="_blank"
+                                    aria-label="Documentation"
+                                >
+                                    <span>Documentation</span>
+                                    <i class="oi ps-1" data-icon="arrow_forward" aria-hidden="true"/>
+                                </a>
                             </div>
                         </group>
                         <group string='Print when "Create new Lot/SN"' groups="stock.group_production_lot">
@@ -190,7 +198,7 @@
     </record>
 
     <record id="action_picking_tree_mrp_operation" model="ir.actions.act_window">
-        <field name="name">Manufacturings</field>
+        <field name="name">Manufacturing Orders</field>
         <field name="res_model">mrp.production</field>
         <field name="path">manufacturings</field>
         <field name="view_mode">list,kanban,form,calendar,activity</field>
@@ -200,7 +208,7 @@
     </record>
 
     <record id="action_picking_tree_mrp_operation_graph" model="ir.actions.act_window">
-        <field name="name">Manufacturings</field>
+        <field name="name">Manufacturing Orders</field>
         <field name="res_model">mrp.production</field>
         <field name="view_mode">list,kanban,form,calendar,activity</field>
         <field name="domain"></field>
@@ -208,7 +216,7 @@
         <field name="search_view_id" ref="mrp.view_mrp_production_filter"/>
     </record>
 
-    <menuitem id="mrp_operation_picking" name="Manufacturings" parent="stock.menu_stock_transfers"
+    <menuitem id="mrp_operation_picking" name="Manufacturing Orders" parent="stock.menu_stock_transfers"
         action="action_picking_tree_mrp_operation" sequence="25"
         groups="stock.group_stock_manager,stock.group_stock_user"/>
 </odoo>

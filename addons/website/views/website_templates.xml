@@ -39,7 +39,7 @@
             t-if="submenu.is_mega_menu and is_vertical_nav"
             t-attf-class="o_mega_nav o_cc1 position-fixed top-0 #{offcanvas_is_leftside and 'start-0' or 'end-0'} invisible d-flex align-items-center w-100"
         >
-            <button class="btn nav-link oi ms-n2 px-2" data-icon="chevron_backward"/>
+            <button class="btn nav-link oi ms-n2 px-2" data-icon="chevron_backward" aria-label="Go back to main menu"/>
         </div>
         <!-- Is a dropdown in desktop -> becomes accordion in Mobile / Sidebar / Hamburger -->
         <div t-elif="is_accordion_nav" class="accordion-item">
@@ -89,6 +89,7 @@
             'data-tracking-enabled': website._is_tracking_enabled(main_object) if main_object else None,
         }"/>
         <t t-if="not env.user._is_public()" t-set="nothing" t-value="html_data.update({
+            'data-is-error-page': is_error_page,
             'data-is-published': 'website_published' in main_object._fields and main_object.sudo().website_published,
             'data-publish-on': 'publish_on' in main_object._fields and (main_object.sudo().publish_on or ''),
             'data-can-optimize-seo': 'website_meta_description' in main_object._fields,
@@ -392,7 +393,7 @@
             </svg>
             <div class="o_frontend_to_backend_buttons d-flex">
                 <a href="#" title="Go to your Odoo Apps" class="o_frontend_to_backend_apps_btn d-flex align-items-center justify-content-center text-decoration-none" data-bs-toggle="dropdown" data-bs-display="static" data-hotkey="h">
-                    <i class="oi oi-lg" data-icon="apps" aria-hidden="true"/>
+                    <i class="oi oi-lg" data-icon="apps" role="img" aria-hidden="true"/>
                 </a>
                 <div class="dropdown-menu o_frontend_to_backend_apps_menu" role="menu">
                     <a role="menuitem" class="dropdown-item" t-out="menu['name']"
@@ -1043,7 +1044,7 @@
                     <!-- Brand -->
                     <t t-call="website.placeholder_header_brand"
                         _link_class.f="mw-100 mx-auto"/>
-                    <ul class="o_header_search_right_col navbar-nav align-items-center gap-2 ms-auto ps-4 w-75">
+                    <ul class="o_header_search_right_col navbar-nav align-items-center justify-content-end gap-2 ms-auto ps-4 w-75">
                         <!-- Search bar -->
                         <t t-call="website.placeholder_header_search_box"
                             _submit_classes.f="rounded-end-pill pe-3 bg-o-color-3"
@@ -1077,11 +1078,11 @@
     <xpath expr="//t[@t-call='website.navbar_nav']" position="attributes">
         <attribute name="_nav_class.f">order-2 justify-content-end ms-auto w-100 ps-4</attribute>
     </xpath>
-    <xpath expr="//t[@t-call='website.placeholder_header_brand']" position="inside" >
+    <xpath expr="//t[@t-call='website.placeholder_header_brand']" position="attributes">
         <attribute name="_link_class.f">order-1 mx-auto mw-100</attribute>
     </xpath>
     <xpath expr="//ul[hasclass('o_header_search_right_col')]" position="attributes">
-        <attribute name="class" add="order-0 me-4" remove="ps-3 ms-auto" separator=" "/>
+        <attribute name="class" add="order-0 me-4" remove="ps-4 ms-auto justify-content-end" separator=" "/>
     </xpath>
 </template>
 
@@ -1658,7 +1659,7 @@
 
 <template id="option_header_disclaimer" inherit_id="website.placeholder_header_disclaimer" name="Header Disclaimer" active="False">
     <xpath expr="//*[@id='o_fake_header_disclaimer']" position="replace">
-        <div class="s_headline oe_no_drop_above o_colored_level o_cc o_cc5 pt4 pb4">
+        <div class="s_headline oe_no_drop_above o_colored_level o_cc o_cc5 pt4 pb4" data-name="Banner">
             <div style="text-align: center;">
                 <small> Free Returns and Standard Shipping </small>
             </div>
@@ -1807,23 +1808,23 @@
                         <div class="col-lg-4 offset-lg-1 pt24 pb24">
                             <h5>Connect with us</h5>
                             <ul class="list-unstyled">
-                                <li><i class="oi oi-filled oi-fw me-2" data-icon="chat_bubble"/><a href="/contactus">Contact us</a></li>
-                                <li><i class="oi oi-filled oi-fw me-2" data-icon="mail"/><a href="mailto:info@yourcompany.example.com">info@yourcompany.example.com</a></li>
-                                <li><i class="oi oi-filled oi-fw me-2" data-icon="phone"/><a href="tel:+1 555-555-5556"><span class="o_force_ltr">+1 555-555-5556</span></a></li>
+                                <li><i class="oi oi-filled oi-fw me-2" data-icon="chat_bubble" role="img" aria-hidden="true"/><a href="/contactus">Contact us</a></li>
+                                <li><i class="oi oi-filled oi-fw me-2" data-icon="mail" role="img" aria-hidden="true"/><a href="mailto:info@yourcompany.example.com">info@yourcompany.example.com</a></li>
+                                <li><i class="oi oi-filled oi-fw me-2" data-icon="phone" role="img" aria-hidden="true"/><a href="tel:+1 555-555-5556"><span class="o_force_ltr">+1 555-555-5556</span></a></li>
                             </ul>
                             <div class="s_social_media text-start o_not_editable" data-snippet="s_social_media" data-name="Social Media" contenteditable="false">
                                 <h5 class="s_social_media_title d-none" contenteditable="true">Follow us</h5>
-                                <a href="#" class="s_social_media_facebook" target="_blank" aria-label="Facebook">
-                                    <i class="oi rounded-circle shadow-sm o_editable_media" data-icon="oi_facebook"/>
+                                <a t-att-href="res_company.social_facebook or '#'" class="s_social_media_facebook" target="_blank" aria-label="Facebook">
+                                    <i class="oi rounded-circle shadow-sm o_editable_media" data-icon="oi_facebook" role="img" aria-hidden="true"/>
                                 </a>
-                                <a href="#" class="s_social_media_twitter" target="_blank" aria-label="X">
-                                    <i class="oi rounded-circle shadow-sm o_editable_media" data-icon="oi_x"/>
+                                <a t-att-href="res_company.social_twitter or '#'" class="s_social_media_twitter" target="_blank" aria-label="X">
+                                    <i class="oi rounded-circle shadow-sm o_editable_media" data-icon="oi_x" role="img" aria-hidden="true"/>
                                 </a>
-                                <a href="#" class="s_social_media_linkedin" target="_blank" aria-label="LinkedIn">
-                                    <i class="oi rounded-circle shadow-sm o_editable_media" data-icon="oi_linkedin"/>
+                                <a t-att-href="res_company.social_linkedin or '#'" class="s_social_media_linkedin" target="_blank" aria-label="LinkedIn">
+                                    <i class="oi rounded-circle shadow-sm o_editable_media" data-icon="oi_linkedin" role="img" aria-hidden="true"/>
                                 </a>
                                 <a href="/" class="text-800" aria-label="Extra page">
-                                    <i class="oi rounded-circle shadow-sm o_editable_media" data-icon="home"/>
+                                    <i class="oi rounded-circle shadow-sm o_editable_media" data-icon="home" role="img" aria-hidden="true"/>
                                 </a>
                             </div>
                         </div>
@@ -1851,22 +1852,22 @@
                         <div class="col-lg-4 offset-lg-3 pb48">
                             <p><b>My Company</b><br/>8000 Marina Blvd, Suite 300 <br/> Brisbane CA 94005 <br/>United States</p>
                             <ul class="list-unstyled mb-2">
-                                <li><i class="oi oi-filled oi-fw me-2" data-icon="phone"/><span class="o_force_ltr"><a href="tel:+1 555-555-5556">+1 555-555-5556</a></span></li>
-                                <li><i class="oi oi-filled oi-fw me-2" data-icon="mail"/><span><a href="mailto:hello@mycompany.com">hello@mycompany.com</a></span></li>
+                                <li><i class="oi oi-filled oi-fw me-2" data-icon="phone" role="img" aria-hidden="true"/><span class="o_force_ltr"><a href="tel:+1 555-555-5556">+1 555-555-5556</a></span></li>
+                                <li><i class="oi oi-filled oi-fw me-2" data-icon="mail" role="img" aria-hidden="true"/><span><a href="mailto:hello@mycompany.com">hello@mycompany.com</a></span></li>
                             </ul>
                             <div class="s_social_media text-start o_not_editable" data-snippet="s_social_media" data-name="Social Media" contenteditable="false">
                                 <h5 class="s_social_media_title d-none" contenteditable="true">Follow us</h5>
-                                <a href="#" class="s_social_media_facebook" target="_blank">
-                                    <i class="oi rounded-circle shadow-sm o_editable_media" data-icon="oi_facebook"/>
+                                <a t-att-href="res_company.social_facebook or '#'" class="s_social_media_facebook" target="_blank" aria-label="Facebook">
+                                    <i class="oi rounded-circle shadow-sm o_editable_media" data-icon="oi_facebook" role="img" aria-hidden="true"/>
                                 </a>
-                                <a href="#" class="s_social_media_twitter" target="_blank">
-                                    <i class="oi rounded-circle shadow-sm o_editable_media" data-icon="oi_x"/>
+                                <a t-att-href="res_company.social_twitter or '#'" class="s_social_media_twitter" target="_blank" aria-label="X">
+                                    <i class="oi rounded-circle shadow-sm o_editable_media" data-icon="oi_x" role="img" aria-hidden="true"/>
                                 </a>
-                                <a href="#" class="s_social_media_instagram" target="_blank">
-                                    <i class="oi rounded-circle shadow-sm o_editable_media" data-icon="oi_instagram"/>
+                                <a t-att-href="res_company.social_instagram or '#'" class="s_social_media_instagram" target="_blank" aria-label="Instagram">
+                                    <i class="oi rounded-circle shadow-sm o_editable_media" data-icon="oi_instagram" role="img" aria-hidden="true"/>
                                 </a>
-                                <a href="#" class="s_social_media_linkedin" target="_blank">
-                                    <i class="oi rounded-circle shadow-sm o_editable_media" data-icon="oi_linkedin"/>
+                                <a t-att-href="res_company.social_linkedin or '#'" class="s_social_media_linkedin" target="_blank" aria-label="LinkedIn">
+                                    <i class="oi rounded-circle shadow-sm o_editable_media" data-icon="oi_linkedin" role="img" aria-hidden="true"/>
                                 </a>
                             </div>
                         </div>
@@ -1886,14 +1887,14 @@
                         <div class="col-lg-12 order-lg-0" style="order: 0;">
                             <div class="s_social_media text-center o_not_editable no_icon_color" data-snippet="s_social_media" data-name="Social Media" contenteditable="false">
                                 <h5 class="s_social_media_title d-none" contenteditable="true">Follow us</h5>
-                                <a href="#" class="s_social_media_facebook" target="_blank" aria-label="Facebook">
-                                    <i class="oi rounded-empty-circle shadow-sm o_editable_media" data-icon="oi_facebook"/>
+                                <a t-att-href="res_company.social_facebook or '#'" class="s_social_media_facebook" target="_blank" aria-label="Facebook">
+                                    <i class="oi rounded-empty-circle shadow-sm o_editable_media" data-icon="oi_facebook" role="img" aria-hidden="true"/>
                                 </a>
-                                <a href="#" class="s_social_media_twitter" target="_blank" aria-label="X">
-                                    <i class="oi rounded-empty-circle shadow-sm o_editable_media" data-icon="oi_x"/>
+                                <a t-att-href="res_company.social_twitter or '#'" class="s_social_media_twitter" target="_blank" aria-label="X">
+                                    <i class="oi rounded-empty-circle shadow-sm o_editable_media" data-icon="oi_x" role="img" aria-hidden="true"/>
                                 </a>
-                                <a href="#" class="s_social_media_linkedin" target="_blank" aria-label="LinkedIn">
-                                    <i class="oi rounded-empty-circle shadow-sm o_editable_media" data-icon="oi_linkedin"/>
+                                <a t-att-href="res_company.social_linkedin or '#'" class="s_social_media_linkedin" target="_blank" aria-label="LinkedIn">
+                                    <i class="oi rounded-empty-circle shadow-sm o_editable_media" data-icon="oi_linkedin" role="img" aria-hidden="true"/>
                                 </a>
                             </div>
                             <div class="s_hr pt24 pb24" data-snippet="s_hr" data-name="Separator">
@@ -1953,17 +1954,17 @@
                         <div class="col-lg-2 col-10 offset-1 offset-lg-0 pb16">
                             <h5>Follow us</h5>
                             <ul class="list-unstyled">
-                                <li><i class="oi oi-fw me-2" data-icon="oi_facebook-square"/><a href="#" target="_blank">Facebook</a></li>
-                                <li><i class="oi oi-fw me-2" data-icon="oi_x-square"/><a href="#" target="_blank">X</a></li>
-                                <li><i class="oi oi-fw me-2" data-icon="oi_linkedin-square"/><a href="#" target="_blank">Linkedin</a></li>
-                                <li><i class="oi oi-fw me-2" data-icon="oi_instagram"/><a href="#" target="_blank">Instagram</a></li>
+                                <li><i class="oi oi-fw me-2" role="img" aria-hidden="true" data-icon="oi_facebook-square"/><a t-att-href="res_company.social_facebook or '#'" target="_blank">Facebook</a></li>
+                                <li><i class="oi oi-fw me-2" role="img" aria-hidden="true" data-icon="oi_x-square"/><a t-att-href="res_company.social_twitter or '#'" target="_blank">X</a></li>
+                                <li><i class="oi oi-fw me-2" role="img" aria-hidden="true" data-icon="oi_linkedin-square"/><a t-att-href="res_company.social_linkedin or '#'" target="_blank">LinkedIn</a></li>
+                                <li><i class="oi oi-fw me-2" role="img" aria-hidden="true" data-icon="oi_instagram"/><a t-att-href="res_company.social_instagram or '#'" target="_blank">Instagram</a></li>
                             </ul>
                         </div>
                         <div class="col-lg-3 col-10 offset-1 offset-lg-0 pb16">
                             <h5>Get in touch</h5>
                             <ul class="list-unstyled">
-                                <li><i class="oi oi-fw oi-filled me-2" data-icon="mail"/><a href="mailto:info@yourcompany.com">info@yourcompany.com</a></li>
-                                <li><i class="oi oi-fw oi-filled me-2" data-icon="phone"/><a href="tel:+1 555-555-5556"><span class="o_force_ltr">+1 555-555-5556"</span></a></li>
+                                <li><i class="oi oi-fw oi-filled me-2" data-icon="mail" role="img" aria-hidden="true"/><a href="mailto:info@yourcompany.com">info@yourcompany.com</a></li>
+                                <li><i class="oi oi-fw oi-filled me-2" data-icon="phone" role="img" aria-hidden="true"/><a href="tel:+1 555-555-5556"><span class="o_force_ltr">+1 555-555-5556"</span></a></li>
                             </ul>
                         </div>
                         <div class="col-lg-3 col-10 offset-1 offset-lg-0 pb16">
@@ -2002,14 +2003,14 @@
                         <div class="col-lg-2 pt16 pb16">
                             <div class="s_social_media no_icon_color o_not_editable text-center" data-snippet="s_social_media" data-name="Social Media" contenteditable="false">
                                 <h5 class="s_social_media_title d-none" contenteditable="true">Follow us</h5>
-                                <a href="#" class="s_social_media_facebook" target="_blank">
-                                    <i class="oi oi-stack o_editable_media" data-icon="oi_facebook"/>
+                                <a t-att-href="res_company.social_facebook or '#'" class="s_social_media_facebook" target="_blank" aria-label="Facebook">
+                                    <i class="oi oi-stack o_editable_media" data-icon="oi_facebook" role="img" aria-hidden="true"/>
                                 </a>
-                                <a href="#" class="s_social_media_twitter" target="_blank">
-                                    <i class="oi oi-stack o_editable_media" data-icon="oi_x"/>
+                                <a t-att-href="res_company.social_twitter or '#'" class="s_social_media_twitter" target="_blank" aria-label="X">
+                                    <i class="oi oi-stack o_editable_media" data-icon="oi_x" role="img" aria-hidden="true"/>
                                 </a>
-                                <a href="#" class="s_social_media_instagram" target="_blank">
-                                    <i class="oi oi-stack o_editable_media" data-icon="oi_instagram"/>
+                                <a t-att-href="res_company.social_instagram or '#'" class="s_social_media_instagram" target="_blank" aria-label="Instagram">
+                                    <i class="oi oi-stack o_editable_media" data-icon="oi_instagram" role="img" aria-hidden="true"/>
                                 </a>
                             </div>
                         </div>
@@ -2041,14 +2042,14 @@
                         <div class="col-lg-3 o_grid_item g-col-lg-3 g-height-2 offset-1 offset-lg-0 col-10 o_cc o_cc1 rounded pt16 pb16" style="z-index: 4; grid-area: 1 / 10 / 3 / 13; --grid-item-padding-x: 30px; --grid-item-padding-y: 30px; border-radius: 24px !important;">
                             <div class="s_social_media text-start no_icon_color o_not_editable" data-snippet="s_social_media" data-name="Social Media" contenteditable="false">
                                 <h6 class="s_social_media_title d-block mb-2" contenteditable="true">Follow us</h6>
-                                <a href="#" class="s_social_media_twitter" target="_blank">
-                                    <i class="oi oi-stack o_editable_media" data-icon="oi_x"/>
+                                <a t-att-href="res_company.social_twitter or '#'" class="s_social_media_twitter" target="_blank" aria-label="X">
+                                    <i class="oi oi-stack o_editable_media" data-icon="oi_x" role="img" aria-hidden="true"/>
                                 </a>
-                                <a href="#" class="s_social_media_linkedin" target="_blank">
-                                    <i class="oi oi-stack o_editable_media" data-icon="oi_linkedin"/>
+                                <a t-att-href="res_company.social_linkedin or '#'" class="s_social_media_linkedin" target="_blank" aria-label="LinkedIn">
+                                    <i class="oi oi-stack o_editable_media" data-icon="oi_linkedin" role="img" aria-hidden="true"/>
                                 </a>
-                                <a href="#" class="s_social_media_instagram" target="_blank">
-                                    <i class="oi oi-stack o_editable_media" data-icon="oi_instagram"/>
+                                <a t-att-href="res_company.social_instagram or '#'" class="s_social_media_instagram" target="_blank" aria-label="Instagram">
+                                    <i class="oi oi-stack o_editable_media" data-icon="oi_instagram" role="img" aria-hidden="true"/>
                                 </a>
                             </div>
                         </div>
@@ -2134,22 +2135,22 @@
                             <a href="#" class="o_translate_inline btn btn-primary">Get in touch</a>
                         </div>
                         <div class="col-lg-4">
-                            <i class="oi oi-filled oi-fw me-2" data-icon="mail"/><a href="mailto:info@yourcompany.example.com">info@yourcompany.example.com</a>
+                            <i class="oi oi-filled oi-fw me-2" data-icon="mail" role="img" aria-hidden="true"/><a href="mailto:info@yourcompany.example.com">info@yourcompany.example.com</a>
                         </div>
                         <div class="col-lg-4 pb24">
-                            <i class="oi oi-filled oi-fw me-2" data-icon="phone"/><a href="tel:+1 555-555-5556"><span class="o_force_ltr">+1 555-555-5556</span></a>
+                            <i class="oi oi-filled oi-fw me-2" data-icon="phone" role="img" aria-hidden="true"/><a href="tel:+1 555-555-5556"><span class="o_force_ltr">+1 555-555-5556</span></a>
                         </div>
                         <div class="col-lg-2 offset-lg-2 pb24">
                             <div class="s_social_media text-start o_not_editable" data-snippet="s_social_media" data-name="Social Media" contenteditable="false">
                                 <h5 class="s_social_media_title d-none" contenteditable="true">Follow Us</h5>
-                                <a href="#" class="s_social_media_facebook" target="_blank" aria-label="Facebook">
-                                    <i class="oi rounded-circle shadow-sm o_editable_media" data-icon="oi_facebook"/>
+                                <a t-att-href="res_company.social_facebook or '#'" class="s_social_media_facebook" target="_blank" aria-label="Facebook">
+                                    <i class="oi rounded-circle shadow-sm o_editable_media" data-icon="oi_facebook" role="img" aria-hidden="true"/>
                                 </a>
-                                <a href="#" class="s_social_media_twitter" target="_blank" aria-label="X">
-                                    <i class="oi rounded-circle shadow-sm o_editable_media" data-icon="oi_x"/>
+                                <a t-att-href="res_company.social_twitter or '#'" class="s_social_media_twitter" target="_blank" aria-label="X">
+                                    <i class="oi rounded-circle shadow-sm o_editable_media" data-icon="oi_x" role="img" aria-hidden="true"/>
                                 </a>
-                                <a href="#" class="s_social_media_instagram" target="_blank" aria-label="Instagram">
-                                    <i class="oi rounded-circle shadow-sm o_editable_media" data-icon="oi_instagram"/>
+                                <a t-att-href="res_company.social_instagram or '#'" class="s_social_media_instagram" target="_blank" aria-label="Instagram">
+                                    <i class="oi rounded-circle shadow-sm o_editable_media" data-icon="oi_instagram" role="img" aria-hidden="true"/>
                                 </a>
                             </div>
                         </div>
@@ -2218,20 +2219,20 @@
                         <div class="col-lg-6 pt8 pb8">
                             <div class="s_social_media text-start o_not_editable no_icon_color" data-snippet="s_social_media" data-name="Social Media" contenteditable="false">
                                 <p class="s_social_media_title d-none" contenteditable="true">Follow us</p>
-                                <a href="#" class="s_social_media_twitter" target="_blank">
-                                    <i class="oi oi-stack o_editable_media" data-icon="oi_x"/>
+                                <a t-att-href="res_company.social_twitter or '#'" class="s_social_media_twitter" target="_blank" aria-label="X">
+                                    <i class="oi oi-stack o_editable_media" data-icon="oi_x" role="img" aria-hidden="true"/>
                                 </a>
-                                <a href="#" class="s_social_media_linkedin" target="_blank">
-                                    <i class="oi oi-stack o_editable_media" data-icon="oi_linkedin"/>
+                                <a t-att-href="res_company.social_linkedin or '#'" class="s_social_media_linkedin" target="_blank" aria-label="LinkedIn">
+                                    <i class="oi oi-stack o_editable_media" data-icon="oi_linkedin" role="img" aria-hidden="true"/>
                                 </a>
-                                <a href="#" class="s_social_media_instagram" target="_blank">
-                                    <i class="oi oi-stack o_editable_media" data-icon="oi_instagram"/>
+                                <a t-att-href="res_company.social_instagram or '#'" class="s_social_media_instagram" target="_blank" aria-label="Instagram">
+                                    <i class="oi oi-stack o_editable_media" data-icon="oi_instagram" role="img" aria-hidden="true"/>
                                 </a>
-                                <a href="#" class="s_social_media_facebook" target="_blank">
-                                    <i class="oi oi-stack o_editable_media" data-icon="oi_facebook"/>
+                                <a t-att-href="res_company.social_facebook or '#'" class="s_social_media_facebook" target="_blank" aria-label="Facebook">
+                                    <i class="oi oi-stack o_editable_media" data-icon="oi_facebook" role="img" aria-hidden="true"/>
                                 </a>
-                                <a href="#" class="s_social_media_youtube" target="_blank">
-                                    <i class="oi oi-stack o_editable_media" data-icon="oi_youtube-play"/>
+                                <a t-att-href="res_company.social_youtube or '#'" class="s_social_media_youtube" target="_blank" aria-label="YouTube">
+                                    <i class="oi oi-stack o_editable_media" data-icon="oi_youtube-play" role="img" aria-hidden="true"/>
                                 </a>
                             </div>
                         </div>
@@ -2334,20 +2335,20 @@
                             <p>Sign up to receive the best promotions, our events and personal advice.</p>
                             <div class="s_social_media text-start o_not_editable no_icon_color" data-snippet="s_social_media" data-name="Social Media" contenteditable="false">
                                 <p class="s_social_media_title d-none" contenteditable="true">Follow us</p>
-                                <a href="#" class="s_social_media_twitter" target="_blank">
-                                    <i class="oi oi-stack o_editable_media" data-icon="oi_x"/>
+                                <a t-att-href="res_company.social_twitter or '#'" class="s_social_media_twitter" target="_blank" aria-label="X">
+                                    <i class="oi oi-stack o_editable_media" data-icon="oi_x" role="img" aria-hidden="true"/>
                                 </a>
-                                <a href="#" class="s_social_media_linkedin" target="_blank">
-                                    <i class="oi oi-stack o_editable_media" data-icon="oi_linkedin"/>
+                                <a t-att-href="res_company.social_linkedin or '#'" class="s_social_media_linkedin" target="_blank" aria-label="LinkedIn">
+                                    <i class="oi oi-stack o_editable_media" data-icon="oi_linkedin" role="img" aria-hidden="true"/>
                                 </a>
-                                <a href="#" class="s_social_media_instagram" target="_blank">
-                                    <i class="oi oi-stack o_editable_media" data-icon="oi_instagram"/>
+                                <a t-att-href="res_company.social_instagram or '#'" class="s_social_media_instagram" target="_blank" aria-label="Instagram">
+                                    <i class="oi oi-stack o_editable_media" data-icon="oi_instagram" role="img" aria-hidden="true"/>
                                 </a>
-                                <a href="#" class="s_social_media_facebook" target="_blank">
-                                    <i class="oi oi-stack o_editable_media" data-icon="oi_facebook"/>
+                                <a t-att-href="res_company.social_facebook or '#'" class="s_social_media_facebook" target="_blank" aria-label="Facebook">
+                                    <i class="oi oi-stack o_editable_media" data-icon="oi_facebook" role="img" aria-hidden="true"/>
                                 </a>
-                                <a href="#" class="s_social_media_youtube" target="_blank">
-                                    <i class="oi oi-stack o_editable_media" data-icon="oi_youtube-play"/>
+                                <a t-att-href="res_company.social_youtube or '#'" class="s_social_media_youtube" target="_blank" aria-label="YouTube">
+                                    <i class="oi oi-stack o_editable_media" data-icon="oi_youtube-play" role="img" aria-hidden="true"/>
                                 </a>
                             </div>
                         </div>
@@ -2463,20 +2464,20 @@
                         <div class="col-lg-12 pt8 pb8">
                             <div class="s_social_media text-start o_not_editable no_icon_color" data-snippet="s_social_media" data-name="Social Media" contenteditable="false">
                                 <p class="s_social_media_title d-none" contenteditable="true">Follow us</p>
-                                <a href="#" class="s_social_media_twitter" target="_blank">
-                                    <i class="oi oi-stack o_editable_media" data-icon="oi_x"/>
+                                <a t-att-href="res_company.social_twitter or '#'" class="s_social_media_twitter" target="_blank" aria-label="X">
+                                    <i class="oi oi-stack o_editable_media" data-icon="oi_x" role="img" aria-hidden="true"/>
                                 </a>
-                                <a href="#" class="s_social_media_linkedin" target="_blank">
-                                    <i class="oi oi-stack o_editable_media" data-icon="oi_linkedin"/>
+                                <a t-att-href="res_company.social_linkedin or '#'" class="s_social_media_linkedin" target="_blank" aria-label="LinkedIn">
+                                    <i class="oi oi-stack o_editable_media" data-icon="oi_linkedin" role="img" aria-hidden="true"/>
                                 </a>
-                                <a href="#" class="s_social_media_instagram" target="_blank">
-                                    <i class="oi oi-stack o_editable_media" data-icon="oi_instagram"/>
+                                <a t-att-href="res_company.social_instagram or '#'" class="s_social_media_instagram" target="_blank" aria-label="Instagram">
+                                    <i class="oi oi-stack o_editable_media" data-icon="oi_instagram" role="img" aria-hidden="true"/>
                                 </a>
-                                <a href="#" class="s_social_media_facebook" target="_blank">
-                                    <i class="oi oi-stack o_editable_media" data-icon="oi_facebook"/>
+                                <a t-att-href="res_company.social_facebook or '#'" class="s_social_media_facebook" target="_blank" aria-label="Facebook">
+                                    <i class="oi oi-stack o_editable_media" data-icon="oi_facebook" role="img" aria-hidden="true"/>
                                 </a>
-                                <a href="#" class="s_social_media_youtube" target="_blank">
-                                    <i class="oi oi-stack o_editable_media" data-icon="oi_youtube-play"/>
+                                <a t-att-href="res_company.social_youtube or '#'" class="s_social_media_youtube" target="_blank" aria-label="YouTube">
+                                    <i class="oi oi-stack o_editable_media" data-icon="oi_youtube-play" role="img" aria-hidden="true"/>
                                 </a>
                             </div>
                         </div>
@@ -2542,20 +2543,20 @@
                         <div class="o_grid_item g-col-lg-4 col-lg-4 g-height-3 offset-1 offset-lg-0 col-10 o_cc o_cc1" style="z-index: 6; grid-area: 5 / 9 / 8 / 13; --grid-item-padding-y: 24px; --grid-item-padding-x: 24px; border-radius: 24px !important;">
                             <div class="s_social_media text-start o_not_editable" data-snippet="s_social_media" data-name="Social Media" contenteditable="false">
                                 <h5 class="s_social_media_title d-block mb-2" contenteditable="true">Follow us</h5>
-                                <a href="#" class="s_social_media_twitter" target="_blank">
-                                    <i class="oi oi-stack rounded-circle shadow-sm o_editable_media" data-icon="oi_x"/>
+                                <a t-att-href="res_company.social_twitter or '#'" class="s_social_media_twitter" target="_blank" aria-label="X">
+                                    <i class="oi oi-stack rounded-circle shadow-sm o_editable_media" data-icon="oi_x" role="img" aria-hidden="true"/>
                                 </a>
-                                <a href="#" class="s_social_media_linkedin" target="_blank">
-                                    <i class="oi oi-stack rounded-circle shadow-sm o_editable_media" data-icon="oi_linkedin"/>
+                                <a t-att-href="res_company.social_linkedin or '#'" class="s_social_media_linkedin" target="_blank" aria-label="LinkedIn">
+                                    <i class="oi oi-stack rounded-circle shadow-sm o_editable_media" data-icon="oi_linkedin" role="img" aria-hidden="true"/>
                                 </a>
-                                <a href="#" class="s_social_media_instagram" target="_blank">
-                                    <i class="oi oi-stack rounded-circle shadow-sm o_editable_media" data-icon="oi_instagram"/>
+                                <a t-att-href="res_company.social_instagram or '#'" class="s_social_media_instagram" target="_blank" aria-label="Instagram">
+                                    <i class="oi oi-stack rounded-circle shadow-sm o_editable_media" data-icon="oi_instagram" role="img" aria-hidden="true"/>
                                 </a>
-                                <a href="#" class="s_social_media_facebook" target="_blank">
-                                    <i class="oi oi-stack rounded-circle shadow-sm o_editable_media" data-icon="oi_facebook"/>
+                                <a t-att-href="res_company.social_facebook or '#'" class="s_social_media_facebook" target="_blank" aria-label="Facebook">
+                                    <i class="oi oi-stack rounded-circle shadow-sm o_editable_media" data-icon="oi_facebook" role="img" aria-hidden="true"/>
                                 </a>
-                                <a href="#" class="s_social_media_youtube" target="_blank">
-                                    <i class="oi oi-stack rounded-circle shadow-sm o_editable_media" data-icon="oi_youtube-play"/>
+                                <a t-att-href="res_company.social_youtube or '#'" class="s_social_media_youtube" target="_blank" aria-label="YouTube">
+                                    <i class="oi oi-stack rounded-circle shadow-sm o_editable_media" data-icon="oi_youtube-play" role="img" aria-hidden="true"/>
                                 </a>
                             </div>
                         </div>
@@ -2624,9 +2625,10 @@
             <a id="o_footer_scrolltop"
                role="button"
                href="#top"
+               aria-label="Scroll To Top"
                title="Scroll To Top"
                class="btn btn-primary rounded-circle d-flex align-items-center justify-content-center">
-                <span class="oi" data-icon="keyboard_arrow_up"/>
+                <span class="oi" data-icon="keyboard_arrow_up" role="img" aria-hidden="true"/>
             </a>
         </div>
     </xpath>
@@ -2648,27 +2650,29 @@
                  role="dialog"
                  aria-label="Cookie bar">
                 <div class="modal-dialog d-flex s_popup_size_full">
-                    <div class="modal-content oe_structure">
-                        <!-- Keep this section equivalent to the rendering of the `website.cookies_bar.discrete` client template -->
-                        <section class="o_colored_level o_cc o_cc1 pe-5 oe_unremovable">
-                            <div class="container">
-                                <div class="row">
-                                    <div class="col-lg-8 pt16">
-                                        <p>
-                                            <span>We use cookies to provide you a better user experience on this website.</span>
-                                            <a href="/website/cookie-policy" class="o_cookies_bar_text_policy small o_translate_inline">Cookie Policy</a>
-                                        </p>
-                                    </div>
-                                    <div class="col-lg-4 text-end pt16 pb16 oe_unremovable">
-                                        <a href="#" id="cookies-consent-essential" role="button" data-name="Refuse optional cookies"
-                                           class="js_close_popup btn btn-outline-primary rounded-circle btn-sm px-2 mb-2 oe_unremovable">Only essentials</a>
-                                        <a href="#" id="cookies-consent-all" role="button" data-name="Accept all cookies"
-                                           class="js_close_popup btn btn-outline-primary rounded-circle btn-sm mb-2 oe_unremovable">I agree</a>
+                    <div class="s_popup_wrapper position-relative w-100">
+                        <button type="button" class="s_popup_close o_cookies_bar_close border-0 p-0 o_we_no_overlay o_not_editable shadow-none" aria-label="Close">×</button>
+                        <div class="modal-content oe_structure">
+                            <!-- Keep this section equivalent to the rendering of the `website.cookies_bar.discrete` client template -->
+                            <section class="o_colored_level o_cc o_cc1 pe-5 oe_unremovable">
+                                <div class="container">
+                                    <div class="row">
+                                        <div class="col-lg-8 pt16">
+                                            <p>
+                                                <span>We use cookies to provide you a better user experience on this website.</span>
+                                                <a href="/website/cookie-policy" class="o_cookies_bar_text_policy small o_translate_inline">Cookie Policy</a>
+                                            </p>
+                                        </div>
+                                        <div class="col-lg-4 text-end pt16 pb16 oe_unremovable">
+                                            <a href="#" id="cookies-consent-essential" role="button" data-name="Refuse optional cookies"
+                                            class="js_close_popup btn btn-outline-primary rounded-circle btn-sm px-2 mb-2 oe_unremovable">Only essentials</a>
+                                            <a href="#" id="cookies-consent-all" role="button" data-name="Accept all cookies"
+                                            class="js_close_popup btn btn-outline-primary rounded-circle btn-sm mb-2 oe_unremovable">I agree</a>
+                                        </div>
                                     </div>
                                 </div>
-                            </div>
-                            <button type="button" class="s_popup_close o_cookies_bar_close border-0 p-0 o_we_no_overlay o_not_editable shadow-none" aria-label="Close">×</button>
-                        </section>
+                            </section>
+                        </div>
                     </div>
                 </div>
             </div>
@@ -2690,8 +2694,10 @@
         </t>
     </xpath>
 
-    <!-- Add the 'flags' possibility -->
     <xpath expr="//button[contains(@t-attf-class, 'dropdown-toggle')]/span" position="before">
+        <!-- Add the 'icon' possibility -->
+        <i t-if="show_icon" class="oi me-1" data-icon="translate" role="img" aria-hidden="true"/>
+        <!-- Add the 'flags' possibility -->
         <t t-if="flags">
             <t t-if="no_text and not codes" t-set="flag_lang_alt" t-value="active_lang.name.split('/').pop()"/>
             <t t-call="website.lang_flag"
@@ -2724,6 +2730,9 @@
         <t t-if="not lg_last and not no_text">
             <span class="list-inline-item">|</span>
         </t>
+    </xpath>
+    <xpath expr="//t[@t-foreach='frontend_languages.values()']" position="before">
+        <i t-if="show_icon" class="oi list-inline-item" data-icon="translate" role="img" aria-hidden="true"/>
     </xpath>
 </template>
 
@@ -2763,6 +2772,12 @@
     </xpath>
 </template>
 
+<template id="header_language_selector_show_icon" name="Header Language Selector Icon" inherit_id="website.header_language_selector" active="False">
+    <xpath expr="//t[@id='header_language_selector_call']" position="attributes">
+        <attribute name="show_icon">True</attribute>
+    </xpath>
+</template>
+
 <template id="footer_language_selector_inline" name="Footer Language Selector Inline" inherit_id="portal.footer_language_selector" active="True">
     <xpath expr="//t[@id='language_selector_call']" position="attributes">
         <attribute name="t-call">website.language_selector_inline</attribute>
@@ -2784,6 +2799,12 @@
 <template id="footer_language_selector_no_text" name="Footer Language Selector No Text" inherit_id="portal.footer_language_selector" active="False">
     <xpath expr="//t[@id='language_selector_call']" position="attributes">
         <attribute name="no_text">True</attribute>
+    </xpath>
+</template>
+
+<template id="footer_language_selector_show_icon" name="Footer Language Selector Icon" inherit_id="portal.footer_language_selector" active="False">
+    <xpath expr="//t[@id='language_selector_call']" position="attributes">
+        <attribute name="show_icon">True</attribute>
     </xpath>
 </template>
 
@@ -2870,7 +2891,7 @@
         t-attf-class="o_unpublished_badge badge bg-black-75 shadow-sm {{badge_classes}}"
         t-att-title="is_minimal_badge and unpublished_label or ''"
     >
-        <i t-attf-class="oi {{not is_minimal_badge and 'me-2' or ''}}" aria-hidden="true" data-icon="block"/><t t-if="not is_minimal_badge"><t t-out="unpublished_label"/></t>
+        <i t-attf-class="oi {{not is_minimal_badge and 'me-2' or ''}}" role="img" aria-hidden="true" data-icon="block"/><t t-if="not is_minimal_badge"><t t-out="unpublished_label"/></t>
     </small>
 </template>
 
@@ -2881,7 +2902,7 @@
 <asset id="website.ripple_effect_scss" name="Ripple effect SCSS" active="False">
     <field name="key">website.ripple_effect_scss</field>
     <bundle>web.assets_frontend</bundle>
-    <path>/website/static/src/scss/options/ripple_effect.scss</path>
+    <path>/website/static/src/scss/options/ripple_effect.css</path>
 </asset>
 
 <asset id="website.ripple_effect_js" name="Ripple effect JS" active="False">
@@ -2896,12 +2917,21 @@
         <meta name="robots" content="noindex, nofollow"/>
     </t>
     <t t-call="website.layout" head="head">
-        <div id="wrap" class="o_website_info"/>
+        <div id="wrap" class="o_website_info">
+            <section class="container">
+                <div class="alert alert-warning alert-dismissible mt16" groups="website.group_website_designer" role="status">
+                    <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+                    <p>
+                        Note: To view the website information, enable it from the Style tab in edit mode.
+                    </p>
+                </div>
+            </section>
+        </div>
     </t>
 </template>
 
-<template id="show_website_info" inherit_id="website.website_info" name="Show Odoo Information">
-    <xpath expr="//div[@id='wrap']" position="inside">
+<template id="show_website_info" inherit_id="website.website_info" name="Show Odoo Information" active="False">
+    <xpath expr="//div[@id='wrap']/section[hasclass('container')]" position="replace">
         <div class="oe_structure">
             <section class="container">
                 <h1><t t-out="res_company.name"/>
@@ -2911,7 +2941,7 @@
                     Information about the <t t-out="res_company.name"/> instance of Odoo, the <a class="o_translate_inline" target="_blank" href="https://www.odoo.com">Open Source ERP</a>.
                 </p>
 
-                <div class="alert alert-warning alert-dismissable mt16" groups="website.group_website_restricted_editor" role="status">
+                <div class="alert alert-warning alert-dismissible mt16" groups="website.group_website_designer" role="status">
                    <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
                    <p>
                      Note: To hide this page, uncheck it from the Style tab in edit mode.
@@ -2995,6 +3025,7 @@
 
 <!-- PAGE 404 -->
 <template id="page_404" name="Page Not Found">
+    <t t-set="is_error_page" t-value="True"/>
     <t t-call="http_routing.404"/>
 </template>
 
@@ -3011,13 +3042,13 @@
                 <form class="offset-md-3 col-md-6" method="POST">
                     <div class="alert alert-info mt32" t-if="not request.params.get('visibility_password')">
                         <div class="h5 text-center">
-                            <i class="oi oi-2x" data-icon="lock"/><br/>
+                            <i class="oi oi-2x" data-icon="lock" role="img" aria-hidden="true"/><br/>
                             <span class="mt-1">A password is required to access this page.</span>
                         </div>
                     </div>
                     <div class="alert alert-warning mt32" t-else="">
                         <div class="h5 text-center">
-                            <i class="oi oi-2x" data-icon="lock"/><br/>
+                            <i class="oi oi-2x" data-icon="lock" role="img" aria-hidden="true"/><br/>
                             <span class="mt-1">Wrong password</span>
                         </div>
                     </div>
@@ -3026,8 +3057,8 @@
                             <input type="hidden" name="url" t-att-value="path" />
                             <input type="hidden" name="csrf_token" t-att-value="request.csrf_token()" />
                             <input type="password" id="password" class="form-control" required="required" name="visibility_password" />
-                          <button class="btn border border-start-0 o_show_password" type="button">
-                            <i class="oi" data-icon="visibility"></i>
+                          <button class="btn border border-start-0 o_show_password" type="button" aria-label="Show password">
+                            <i class="oi" data-icon="visibility" aria-hidden="true"></i>
                           </button>
                         </div>
                     </div>
@@ -3236,7 +3267,7 @@ Disallow: /*/my/*
             <small t-attf-class="o_search_found_results {{'d-none' if not search else ''}}">
                 <span class="o_search_count" t-out="search_count"/> result(s)
             </small>
-            <i t-attf-class="{{'d-none' if search else ''}} oi" data-icon="search"/>
+            <i t-attf-class="{{'d-none' if search else ''}} oi" data-icon="search" role="img" aria-hidden="true"/>
         </button>
     </div>
 </template>
@@ -3297,8 +3328,8 @@ Disallow: /*/my/*
 </template>
 
 <template id="website.search_image_item_view">
-    <img t-if="result.get('image_url')" t-att-src="result['image_url']" class="o_search_result_image flex-shrink-0 rounded-2"/>
-    <i t-else="" t-attf-class="o_search_result_image flex-shrink-0 align-content-center rounded-2 fs-6 text-center text-muted oi" t-att-data-icon="result['_icon']"/>
+    <img t-if="result.get('image_url')" t-att-src="result['image_url']" class="o_search_result_image flex-shrink-0 rounded-2" t-att-alt="result['group_name']"/>
+    <i t-else="" t-attf-class="o_search_result_image flex-shrink-0 align-content-center rounded-2 fs-6 text-center text-muted oi" t-att-data-icon="result['_icon']" role="img" t-att-aria-label="result['group_name']"/>
 </template>
 
 <template id="website.search_result_items">
@@ -3400,8 +3431,8 @@ Disallow: /*/my/*
         <t t-set="limit" t-value="'6' if limit is None else str(limit)"/>
         <t t-set="order_by" t-value="order_by or 'name asc'"/>
         <form t-attf-class="o_searchbar_form s_searchbar_input #{_form_classes}" t-att-action="action" method="get" t-attf-data-snippet="s_searchbar_input">
-            <a t-if="_simple_button_layout" t-attf-class="o_search_btn {{_simple_button_classes or 'p-1 bg-o-color-3 lh-1'}} btn o_not_editable" role="button" title="Search" href="#">
-                <i class="oi-stack lh-lg oi" data-icon="search" role="img"/>
+            <a t-if="_simple_button_layout" t-attf-class="o_search_btn {{_simple_button_classes or 'p-1 bg-o-color-3 lh-1'}} btn o_not_editable" role="button" aria-label="Search" title="Search" href="#">
+                <i class="oi-stack lh-lg oi" data-icon="search" role="img" aria-hidden="true"/>
             </a>
             <t>$0</t>
             <input name="order" type="hidden" class="o_search_order_by oe_unremovable" t-att-value="order_by"/>
@@ -3461,7 +3492,6 @@ Disallow: /*/my/*
 <template id="iframefallback" inherit_id="web.layout" primary="True">
     <xpath expr="//head/link[last()]" position="after">
         <t t-call-assets="web.assets_frontend" t-js="false"/>
-        <t t-call-assets="website.assets_wysiwyg" t-js="false"/>
     </xpath>
 </template>
 
@@ -3470,27 +3500,30 @@ Disallow: /*/my/*
 <template id="website.header_social_links" inherit_id="website.placeholder_header_social_links" name="Header Social Links" active="False">
     <xpath expr="." position="inside">
         <li t-attf-class="#{_item_class}">
-            <div t-attf-class="o_header_social_links #{_div_class}">
-                <div class="s_social_media o_not_editable oe_unmovable oe_unremovable" data-snippet="s_social_media" data-name="Social Media">
-                    <h5 class="s_social_media_title d-none">Follow us</h5>
-                    <a href="#" class="s_social_media_facebook o_nav-link_secondary nav-link m-0 p-0 text-decoration-none" target="_blank" aria-label="Facebook">
-                        <i class="oi oi-stack p-1 o_editable_media" data-icon="oi_facebook"/>
-                    </a>
-                    <a href="#" class="s_social_media_twitter o_nav-link_secondary nav-link m-0 p-0 text-decoration-none" target="_blank" aria-label="X">
-                        <i class="oi oi-stack p-1 o_editable_media" data-icon="oi_x"/>
-                    </a>
-                    <a href="#" class="s_social_media_linkedin o_nav-link_secondary nav-link m-0 p-0 text-decoration-none" target="_blank" aria-label="LinkedIn">
-                        <i class="oi oi-stack p-1 o_editable_media" data-icon="oi_linkedin"/>
-                    </a>
-                    <a href="#" class="s_social_media_instagram o_nav-link_secondary nav-link m-0 p-0 text-decoration-none" target="_blank" aria-label="Instagram">
-                        <i class="oi oi-stack p-1 o_editable_media" data-icon="oi_instagram"/>
-                    </a>
-                </div>
-            </div>
         </li>
     </xpath>
 </template>
-
+<template id="website.header_social_links_unbranded" inherit_id="website.header_social_links" name="Header Social Links (Unbranded)">
+    <xpath expr=".//li" position="inside">
+        <div t-attf-class="o_header_social_links #{_div_class}" t-ignore="true">
+            <div class="s_social_media o_not_editable oe_unmovable oe_unremovable" data-snippet="s_social_media" data-name="Social Media">
+                <h5 class="s_social_media_title d-none">Follow us</h5>
+                <a t-att-href="res_company.social_facebook or '#'" class="s_social_media_facebook o_nav-link_secondary nav-link m-0 p-0 text-decoration-none" target="_blank" aria-label="Facebook">
+                    <i class="oi oi-stack p-1 o_editable_media" data-icon="oi_facebook" role="img" aria-hidden="true"/>
+                </a>
+                <a t-att-href="res_company.social_twitter or '#'" class="s_social_media_twitter o_nav-link_secondary nav-link m-0 p-0 text-decoration-none" target="_blank" aria-label="X">
+                    <i class="oi oi-stack p-1 o_editable_media" data-icon="oi_x" role="img" aria-hidden="true"/>
+                </a>
+                <a t-att-href="res_company.social_linkedin or '#'" class="s_social_media_linkedin o_nav-link_secondary nav-link m-0 p-0 text-decoration-none" target="_blank" aria-label="LinkedIn">
+                    <i class="oi oi-stack p-1 o_editable_media" data-icon="oi_linkedin" role="img" aria-hidden="true"/>
+                </a>
+                <a t-att-href="res_company.social_instagram or '#'" class="s_social_media_instagram o_nav-link_secondary nav-link m-0 p-0 text-decoration-none" target="_blank" aria-label="Instagram">
+                    <i class="oi oi-stack p-1 o_editable_media" data-icon="oi_instagram" role="img" aria-hidden="true"/>
+                </a>
+            </div>
+        </div>
+    </xpath>
+</template>
 
 <!-- Extra element : Search -->
 <template id="website.placeholder_header_search_box" name="Placeholder Header Search Bar"/>
@@ -3523,15 +3556,15 @@ Disallow: /*/my/*
             <t t-elif="_txt_elt_content == 'list'">
                 <div t-attf-class="s_text_block d-flex flex-column flex-lg-row gap-1 gap-lg-4 align-items-lg-center #{_div_class}" data-name="Text">
                     <small class="d-flex align-items-center">
-                        <i class="oi oi-1x oi-fw oi-stack me-1" data-icon="attach_money"/>
+                        <i class="oi oi-1x oi-fw oi-stack me-1" data-icon="attach_money" role="img" aria-hidden="true"/>
                         Low Price Guarantee
                     </small>
                     <small class="d-flex align-items-center">
-                        <i class="oi oi-1x oi-fw oi-stack me-1" data-icon="shopping_basket"/>
+                        <i class="oi oi-1x oi-fw oi-stack me-1" data-icon="shopping_basket" role="img" aria-hidden="true"/>
                         30 Days Online Returns
                     </small>
                     <small class="d-flex align-items-center">
-                        <i class="oi oi-1x oi-fw oi-stack me-1" data-icon="local_shipping"/>
+                        <i class="oi oi-1x oi-fw oi-stack me-1" data-icon="local_shipping" role="img" aria-hidden="true"/>
                         Standard Shipping
                     </small>
                 </div>
@@ -3540,13 +3573,13 @@ Disallow: /*/my/*
                 <div t-attf-class="s_text_block #{_div_class}" data-name="Text">
                     <a href="tel:+1 555-555-5556" class="nav-link o_nav-link_secondary">
                         <small>
-                            <i class="oi oi-1x oi-fw oi-filled me-1" data-icon="phone"/>͏ <!-- Empty character needed to be able to delete the icon. -->
+                            <i class="oi oi-1x oi-fw oi-filled me-1" data-icon="phone" role="img" aria-hidden="true"/>͏ <!-- Empty character needed to be able to delete the icon. -->
                             <span class="o_force_ltr">+1 555-555-5556</span>
                         </small>
                     </a>
                     <a href="mailto:info@yourcompany.example.com" class="nav-link o_nav-link_secondary">
                         <small>
-                            <i class="oi oi-1x oi-fw oi-filled me-1" data-icon="mail"/>
+                            <i class="oi oi-1x oi-fw oi-filled me-1" data-icon="mail" role="img" aria-hidden="true"/>
                             info@yourcompany.example.com
                         </small>
                     </a>
@@ -3555,14 +3588,14 @@ Disallow: /*/my/*
             <t t-elif="_txt_elt_content == 'mail'">
                 <div t-attf-class="s_text_block #{_div_class}" data-name="Text">
                     <a href="mailto:info@yourcompany.example.com" class="nav-link o_nav-link_secondary">
-                        <small><i class="oi oi-1x oi-fw oi-filled me-1" data-icon="mail"/> info@yourcompany.example.com</small>
+                        <small><i class="oi oi-1x oi-fw oi-filled me-1" data-icon="mail" role="img" aria-hidden="true"/> info@yourcompany.example.com</small>
                     </a>
                 </div>
             </t>
             <t t-elif="_txt_elt_content == 'mail_stretched'">
                 <div t-attf-class="s_text_block #{_div_class}" data-name="Text">
                     <a href="tel:+1 555-555-5556" class="nav-link o_nav-link_secondary p-2 o_navlink_background_hover d-flex align-items-center h-100 text-reset">
-                        <i class="oi oi-1x oi-fw i-filled me-1" data-icon="phone"/>
+                        <i class="oi oi-1x oi-fw i-filled me-1" data-icon="phone" role="img" aria-hidden="true"/>
                         <span class="o_force_ltr"><small>+1 555-555-5556</small></span>
                     </a>
                 </div>
@@ -3570,7 +3603,7 @@ Disallow: /*/my/*
             <t t-else="">
                 <div t-attf-class="s_text_block #{_div_class}" data-name="Text">
                     <a href="tel:+1 555-555-5556" class="nav-link o_nav-link_secondary p-2">
-                        <i class="oi oi-1x oi-fw oi-filled me-1" data-icon="phone"/>
+                        <i class="oi oi-1x oi-fw oi-filled me-1" data-icon="phone" role="img" aria-hidden="true"/>
                         <span class="o_force_ltr"><small>+1 555-555-5556</small></span>
                     </a>
                 </div>

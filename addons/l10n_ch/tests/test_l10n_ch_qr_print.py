@@ -63,6 +63,13 @@ class QRPrintTest(AccountTestInvoicingCommon):
             _logger.warning(str(e))
             return False
 
+    def test_qr_iban_trusted_lock(self):
+        with self.assertRaisesRegex(UserError, "has been trusted"):
+            self.qr_bank_account.l10n_ch_qr_iban = 'CH21 3080 8001 2345 6782 7'
+
+        self.qr_bank_account.write({'allow_out_payment': False, 'l10n_ch_qr_iban': 'CH21 3080 8001 2345 6782 7'})
+        self.assertEqual(self.qr_bank_account.l10n_ch_qr_iban, 'CH21 3080 8001 2345 6782 7')
+
     def test_print_qr(self):
         self.correct_invoice_chf.action_post()
         self.assertTrue(self.print_qr_bill(self.correct_invoice_chf))
@@ -78,6 +85,19 @@ class QRPrintTest(AccountTestInvoicingCommon):
 
         #However, a qr bill can't be printed with those infos
         self.assertFalse(self.wrong_partner_invoice.l10n_ch_is_qr_valid)
+
+    def test_print_draft_invoice_qr_iban(self):
+        """ Test that a draft invoice using a QR-IBAN can be printed even when in draft """
+        address = {'street': 'Rue du Lac 1', 'zip': '1000', 'city': 'Lausanne', 'country_id': self.env.ref('base.ch').id}
+        (self.qr_bank_account.partner_id + self.partner).write(address)
+        invoice = self.correct_invoice_chf
+        report = self.env['ir.actions.report'].with_context(force_report_rendering=True)
+        with self.allow_pdf_render():
+            report._render_qweb_pdf('account.account_invoices', invoice.ids)
+            self.assertFalse(invoice.l10n_ch_is_qr_valid)
+            invoice.action_post()
+            self.assertTrue(invoice.l10n_ch_is_qr_valid)
+            report._render_qweb_pdf('account.account_invoices', invoice.ids)
 
     def _create_invoice_partners_with_incomplete_addresses(self):
         self.creditor_partner = self.qr_bank_account.partner_id
@@ -163,7 +183,7 @@ class QRPrintTest(AccountTestInvoicingCommon):
                 active_ids=[invoice_id.id],
 
                 # In test env, the pdf generation is skipped and switches to html
-                # rendering. However when company.qr_code is not set, the CH QR
+                # rendering. However when company.display_qr_code is not set, the CH QR
                 # code generation is only overriden for pdf rendering.
                 # This forces the pdf rendering to simulate the normal behavior.
                 force_report_rendering=True,
@@ -186,7 +206,7 @@ class QRPrintTest(AccountTestInvoicingCommon):
 
         # No error for Belgian partners
         wizard = get_wizard(self.invoice_be)
-        self.assertEqual(wizard.alerts, False)
+        self.assertFalse(wizard.alerts)
         with self.allow_pdf_render():
             wizard.action_send_and_print()
 
@@ -223,13 +243,13 @@ class QRPrintTest(AccountTestInvoicingCommon):
 
         self.debtor_partner_ch.write({'street': 'Street Name 1'})
         wizard = get_wizard(self.invoice_ch)
-        self.assertEqual(wizard.alerts, False)
+        self.assertFalse(wizard.alerts)
         with self.allow_pdf_render():
             wizard.action_send_and_print()
 
         self.debtor_partner_li.write({'street': 'Street Name 2'})
         wizard = get_wizard(self.invoice_li)
-        self.assertEqual(wizard.alerts, False)
+        self.assertFalse(wizard.alerts)
         with self.allow_pdf_render():
             wizard.action_send_and_print()
 
@@ -268,7 +288,7 @@ class QRPrintTest(AccountTestInvoicingCommon):
             [self.debtor_partner_ch.id, self.debtor_partner_li.id],
         )
         # No invoice is generated or sent yet
-        self.assertEqual(self.invoices.mapped(lambda inv: bool(inv.invoice_pdf_report_id)), [False] * len(self.invoices))
+        self.assertEqual(self.invoices.mapped(lambda inv: bool(inv.invoice_pdf_report_file)), [False] * len(self.invoices))
         # Invoices are not in the queue yet
         self.assertEqual(self.invoices.mapped(lambda inv: bool(inv.sending_data)), [False] * len(self.invoices))
         batch_wizard.action_send_and_print()
@@ -278,9 +298,9 @@ class QRPrintTest(AccountTestInvoicingCommon):
         run_move_send_cron()
 
         # Both Ch and Li invoices are affected by the issue, Be is sent normally.
-        self.assertFalse(self.invoice_ch.invoice_pdf_report_id)
-        self.assertFalse(self.invoice_li.invoice_pdf_report_id)
-        self.assertTrue(self.invoice_be.invoice_pdf_report_id)
+        self.assertFalse(self.invoice_ch.invoice_pdf_report_file)
+        self.assertFalse(self.invoice_li.invoice_pdf_report_file)
+        self.assertTrue(self.invoice_be.invoice_pdf_report_file)
         # All invoices are either sent and/or removed from queue
         self.assertEqual(self.invoices.mapped(lambda inv: bool(inv.sending_data)), [False] * len(self.invoices))
 
@@ -292,8 +312,8 @@ class QRPrintTest(AccountTestInvoicingCommon):
         )
         batch_wizard.action_send_and_print()
         run_move_send_cron()
-        self.assertFalse(self.invoice_ch.invoice_pdf_report_id)
-        self.assertFalse(self.invoice_li.invoice_pdf_report_id)
+        self.assertFalse(self.invoice_ch.invoice_pdf_report_file)
+        self.assertFalse(self.invoice_li.invoice_pdf_report_file)
         # All invoices are either sent and/or removed from queue
         self.assertEqual(self.invoices.mapped(lambda inv: bool(inv.sending_data)), [False] * len(self.invoices))
 
@@ -305,8 +325,8 @@ class QRPrintTest(AccountTestInvoicingCommon):
         )
         batch_wizard.action_send_and_print()
         run_move_send_cron()
-        self.assertTrue(self.invoice_ch.invoice_pdf_report_id)
-        self.assertFalse(self.invoice_li.invoice_pdf_report_id)
+        self.assertTrue(self.invoice_ch.invoice_pdf_report_file)
+        self.assertFalse(self.invoice_li.invoice_pdf_report_file)
         self.assertEqual(self.invoices.mapped(lambda inv: bool(inv.sending_data)), [False] * len(self.invoices))
 
         self.debtor_partner_li.write({'city': 'Vaduz'})
@@ -317,9 +337,9 @@ class QRPrintTest(AccountTestInvoicingCommon):
         )
         batch_wizard.action_send_and_print()
         run_move_send_cron()
-        self.assertTrue(self.invoice_li.invoice_pdf_report_id)
+        self.assertTrue(self.invoice_li.invoice_pdf_report_file)
         self.assertEqual(self.invoices.mapped(lambda inv: bool(inv.sending_data)), [False] * len(self.invoices))
-        self.assertEqual(self.invoices.mapped(lambda inv: bool(inv.invoice_pdf_report_id)), [True] * len(self.invoices))
+        self.assertEqual(self.invoices.mapped(lambda inv: bool(inv.invoice_pdf_report_file)), [True] * len(self.invoices))
 
         self.debtor_partner_ch.write({'street': 'Street Name 1'})
         batch_wizard = get_batch_wizard(self.invoices)
@@ -331,5 +351,5 @@ class QRPrintTest(AccountTestInvoicingCommon):
 
         self.debtor_partner_li.write({'street': 'Street Name 2'})
         batch_wizard = get_batch_wizard(self.invoices)
-        self.assertEqual(batch_wizard.alerts, False)
+        self.assertFalse(batch_wizard.alerts)
         batch_wizard.action_send_and_print()

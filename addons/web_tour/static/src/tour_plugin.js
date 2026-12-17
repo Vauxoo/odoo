@@ -6,6 +6,7 @@ import { ORM } from "@web/core/orm_plugin";
 import { OverlayPlugin } from "@web/core/overlay/overlay_plugin";
 import { registry } from "@web/core/registry";
 import { services } from "@web/core/services";
+import { user } from "@web/core/user";
 import { redirect } from "@web/core/utils/urls";
 import { useEnv } from "@web/owl2/utils";
 import { session } from "@web/session";
@@ -67,6 +68,7 @@ export class TourPlugin extends Plugin {
     recorder = usePlugin(TourRecorderPlugin);
 
     toursEnabled = session?.tour_enabled;
+    dbTours = {};
 
     setup() {
         onWillStart(() => this.bootstrap());
@@ -82,7 +84,7 @@ export class TourPlugin extends Plugin {
 
         const paramsTourName = new URLSearchParams(location.search).get("tour");
         if (paramsTourName) {
-            this.startTour(paramsTourName, { mode: "manual" });
+            this.startTour(paramsTourName, { mode: "manual", fromDB: true });
         }
 
         if (tourState.getCurrentTour()) {
@@ -95,6 +97,7 @@ export class TourPlugin extends Plugin {
         } else if (session.current_tour) {
             this.startTour(session.current_tour.name, {
                 mode: "manual",
+                fromDB: true,
                 redirect: false,
                 rainbowManMessage: session.current_tour.rainbowManMessage,
             });
@@ -126,27 +129,29 @@ export class TourPlugin extends Plugin {
      */
     async getTour(name, options) {
         // Onboarding tour (come from database (.xml files))
-        if (options.mode === "manual") {
-            const tour = await this.orm.call("web_tour.tour", "get_tour_json_by_name", [name]);
+        if (options.fromDB) {
+            const tour = await this.getDBTour(name);
             if (!tour) {
                 console.error(`Tour '${name}' is not found in the database.`);
                 return;
             }
-            if (!tour.steps.length && tourRegistry.contains(tour.name)) {
-                tour.steps = tourRegistry.get(tour.name).steps;
-            }
+            const steps =
+                !tour.steps.length && tourRegistry.contains(tour.name)
+                    ? tourRegistry.get(tour.name).steps
+                    : tour.steps;
             return {
                 ...tour,
-                steps:
-                    typeof tour.steps === "function"
-                        ? tour.steps()
-                        : Array.isArray(tour.steps)
-                        ? tour.steps
-                        : [],
+                steps: typeof steps === "function" ? steps() : Array.isArray(steps) ? steps : [],
             };
         }
-        // Automatic tour (come from registry)
+        // Automatic tour (come from registry, or from database when only defined in .xml files)
         else {
+            if (!tourRegistry.contains(name)) {
+                const dbTour = await this.getDBTour(name);
+                if (dbTour && dbTour.steps.length) {
+                    return { ...dbTour };
+                }
+            }
             await this.waitUntilTourRegistered(name);
             const tour = tourRegistry.get(name, null);
             if (!tour) {
@@ -182,11 +187,36 @@ export class TourPlugin extends Plugin {
     }
 
     /**
-     * Check that the registry contains the tour (only for automatic tour)
      * @param {string} name The name of the tour
+     * @returns {Promise<Object|false>} The tour as defined in the database
+     *   (name, url, custom, steps, rainbowManMessage), or `false` if not found
+     */
+    getDBTour(name) {
+        if (!user.isInternalUser) {
+            return Promise.resolve(false);
+        }
+        this.dbTours[name] ||= this.orm
+            .call("web_tour.tour", "get_tour_json_by_name", [name])
+            .catch(() => {
+                delete this.dbTours[name];
+                return false;
+            });
+        return this.dbTours[name];
+    }
+
+    /**
+     * Check that the tour can be started in automatic mode: registered in the
+     * registry, or defined with its steps in the database (.xml files)
+     * @param {string} name The name of the tour
+     * @returns {boolean|Promise<boolean>}
      */
     isTourReady(name) {
-        return tourRegistry.contains(name);
+        if (tourRegistry.contains(name)) {
+            return true;
+        }
+        return this.getDBTour(name).then(
+            (tour) => Boolean(tour && tour.steps.length) || tourRegistry.contains(name)
+        );
     }
 
     async resumeTour() {
@@ -220,6 +250,7 @@ export class TourPlugin extends Plugin {
                 onChainNextTour: (nextTour) =>
                     this.startTour(nextTour.name, {
                         mode: "manual",
+                        fromDB: true,
                         redirect: false,
                         rainbowManMessage: nextTour.rainbowManMessage,
                     }),

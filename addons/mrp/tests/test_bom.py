@@ -1792,6 +1792,14 @@ class TestBoM(TestMrpCommon):
             "There should be no difference between the MO and BoM")
         self.assertEqual(mo_1.move_byproduct_ids.product_uom_qty, bom.byproduct_ids.product_qty * 10)
 
+        # Updates the BoM again (add a component consumed in the operation).
+        bom.bom_line_ids = [Command.create({'product_id': component_2.id, 'product_qty': 1, 'operation_id': operation.id})]
+        mo_1.action_update_bom()
+        self.assertRecordValues(mo_1.move_raw_ids, [
+            {'product_id': component_1.id, 'operation_id': False, 'workorder_id': False},
+            {'product_id': component_2.id, 'operation_id': operation.id, 'workorder_id': mo_1.workorder_ids.id},
+        ])
+
         # Updates the BoM by multiplying all its quantities by 3.
         bom.product_qty *= 3
         bom.bom_line_ids[0].product_qty *= 3
@@ -1934,7 +1942,7 @@ class TestBoM(TestMrpCommon):
             'product_qty': 1.0,
             'bom_line_ids': [Command.create({'product_id': p.id, 'product_qty': 1}) for p in [component_1, component_2]],
             'operation_ids': [
-                Command.create({'name': 'OP1', 'workcenter_id': self.workcenter_1.id, 'time_cycle': 10, 'sequence': 1}),
+                Command.create({'name': 'OP1', 'workcenter_id': self.workcenter_1.id, 'time_cycle': 10, 'sequence': 1, 'cost_mode': 'estimated'}),
                 Command.create({'name': 'OP2', 'workcenter_id': self.workcenter_1.id, 'time_cycle': 15, 'sequence': 2}),
             ],
         })
@@ -1968,6 +1976,8 @@ class TestBoM(TestMrpCommon):
             {'operation_id': bom.operation_ids[2].id, 'workorder_id': mo_1.workorder_ids[2].id},
             {'operation_id': bom.operation_ids[0].id, 'workorder_id': mo_1.workorder_ids[0].id},
         ])
+        self.assertEqual(mo_1.workorder_ids[0].cost_mode, 'estimated',
+            "The recreated workorder should keep the cost mode of its operation.")
 
         # Modifies the BoM's operations again.
         bom_form = Form(bom)
@@ -2644,6 +2654,15 @@ class TestBoM(TestMrpCommon):
             {'product_id': self.product_4.id, 'product_uom_qty': 1.0},
             ])
 
+        # any onchange on the draft MO recomputes the moves on a new record
+        mo_form = Form(order2)
+        mo_form.bom_id = bom
+        mo_form.save()
+        self.assertRecordValues(order2.move_raw_ids, [
+            {'product_id': self.product_2.id, 'product_uom_qty': 1.0},
+            {'product_id': self.product_4.id, 'product_uom_qty': 1.0},
+            ])
+
     def test_workorders_on_bom_changes(self):
         """
         Check that the workorders of the MO are changed according to the bom
@@ -2920,6 +2939,7 @@ class TestBoM(TestMrpCommon):
 
         # Delete all existing operations, the copy operations buttons shouldn't be visible if there is none.
         self.env['mrp.routing.workcenter'].search([]).unlink()
+        self.env.invalidate_all()  # no depends on show_copy_operations_button
         self.assertFalse(self.bom_1.show_copy_operations_button, "The copy operations button should be visible even if the current BoM is empty.")
 
     def test_exploded_bom_lines_hierarchy_order(self):
@@ -2992,6 +3012,61 @@ class TestBoM(TestMrpCommon):
             [p1_bom.bom_line_ids[2].id, p2_bom.bom_line_ids[1].id],
             "Filtering the exploded BoM list should return only the matching BoM line.",
         )
+
+    def test_bom_cycle_on_component_change(self):
+        """
+        Test that changing a BoM component to a product that creates a BoM cycle
+        raises a ValidationError when saving the BoM.
+        """
+        # bom_2 is already created in setUp for product_5 with product_4 as component
+        bom_form = Form(self.bom_1)
+        with self.assertRaises(exceptions.ValidationError):
+            with bom_form.bom_line_ids.edit(0) as bom_line:
+                bom_line.product_id = self.product_5
+            bom_form.save()
+
+    def test_exploded_bom_lines_apply_on_variants(self):
+        """
+        Check that the exploded BoM lines and the sub-BoM count follow, for each component,
+        only the lines that apply to its variant.
+        """
+        # Sofa BoM
+        # ├── product_1 (applies on red)          has a BoM (product_1 BoM)
+        # │   └── Sofa (blue)                     has a BoM (Sofa BoM)
+        # │       └── product_2 (applies on blue) no BoM
+        # └── product_2 (applies on blue)         no BoM
+        bom_sofa, bom_product_1 = self.env['mrp.bom'].create([{
+            'product_tmpl_id': self.product_template_sofa.id,
+            'bom_line_ids': [
+                Command.create({
+                    'product_id': self.product_1.id,
+                    'bom_product_template_attribute_value_ids': [Command.set(self.product_sofa_red.product_template_attribute_value_ids.ids)]}),
+                Command.create({
+                    'product_id': self.product_2.id,
+                    'bom_product_template_attribute_value_ids': [Command.set(self.product_sofa_blue.product_template_attribute_value_ids.ids)]}),
+            ],
+        }, {
+            'product_tmpl_id': self.product_1.product_tmpl_id.id,
+            'bom_line_ids': [Command.create({'product_id': self.product_sofa_blue.id})],
+        }])
+
+        action = bom_sofa.action_open_exploded_bom_lines()
+        exploded_lines = self.env['mrp.bom.line'].with_context(action['context']).search(action['domain'])
+        self.assertRecordValues(exploded_lines, [
+            {'product_id': self.product_1.id},
+            {'product_id': self.product_sofa_blue.id},
+            {'product_id': self.product_2.id},
+            {'product_id': self.product_2.id},
+        ])
+        self.assertEqual(bom_sofa.subassembly_count, 2)
+
+        action = bom_product_1.action_open_exploded_bom_lines()
+        exploded_lines = self.env['mrp.bom.line'].with_context(action['context']).search(action['domain'])
+        self.assertRecordValues(exploded_lines, [
+            {'product_id': self.product_sofa_blue.id},
+            {'product_id': self.product_2.id},
+        ])
+        self.assertEqual(bom_product_1.subassembly_count, 1)
 
 
 class TestTourBoM(HttpCase):

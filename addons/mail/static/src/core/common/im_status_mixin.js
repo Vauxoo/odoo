@@ -1,4 +1,4 @@
-import { AWAY_DELAY } from "@mail/core/common/im_status_service";
+import { AWAY_DELAY } from "@mail/core/common/im_status_plugin";
 import { fields } from "@mail/model/misc";
 import { Record } from "@mail/model/record";
 
@@ -38,19 +38,16 @@ export class ImStatusMixin extends Record {
             },
             function updateBusPresence(isPresenceOutdated) {
                 if (isPresenceOutdated) {
-                    this.store.env.services.im_status.updateBusPresence();
+                    this.store.imStatus.updateBusPresence();
                 }
             }
         );
         this.onChange(
-            () => [
-                this.monitorPresence ? this.presenceChannel : undefined,
-                this.store.env.services.bus_service,
-            ],
-            function subscribeToPresenceChannel(presenceChannel, busService) {
+            () => [this.monitorPresence ? this.presenceChannel : undefined],
+            function subscribeToPresenceChannel(presenceChannel) {
                 if (presenceChannel) {
-                    busService.addChannel(presenceChannel);
-                    return () => busService.deleteChannel(presenceChannel);
+                    this.store.bus.addChannel(presenceChannel);
+                    return () => this.store.bus.deleteChannel(presenceChannel);
                 }
             }
         );
@@ -104,7 +101,7 @@ export class ImStatusMixin extends Record {
     });
 
     _computeMonitorPresence() {
-        return this.store.env.services.bus_service.isActive && this.id > 0;
+        return this.store.bus.isActive() && this.id > 0;
     }
 
     forceImStatus(status) {

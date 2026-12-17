@@ -7,14 +7,27 @@ from odoo.fields import Domain
 class ResourceCalendarLeaves(models.Model):
     _inherit = 'resource.calendar.leaves'
 
+    @api.model
+    def _get_leave_intervals_domain(self):
+        """Not the time off of the attendances: it is the attended time itself. Whatever the
+        access rights on the time off (``not any!``): the users without them read the leaves
+        too, e.g. to plan shifts."""
+        return super()._get_leave_intervals_domain() + [Domain('holiday_id', 'not any!', [('attendance_id', '!=', False)])]
+
     def _get_time_rule_affected(self):
-        """Return [(employee, date_from_utc, date_to_utc)] for public-holiday leaves in self."""
+        """Return the employees affected by the public holidays of ``self``.
+
+        A public holiday (leave without resource) affects the employees of its schedule, or
+        else of its company.
+
+        :return: ``[(employee, date_from, date_to)]``, aware UTC datetimes
+        :rtype: list
+        """
         ph_leaves = self.filtered(lambda l: not l.resource_id and l.date_from and l.date_to)
         if not ph_leaves:
             return []
 
-        global_leaves = ph_leaves.filtered(lambda l: not l.calendar_id)
-        calendar_leaves = ph_leaves.filtered('calendar_id')
+        calendar_leaves, global_leaves = ph_leaves.partitioned('calendar_id')
 
         domains = []
         if global_leaves:
@@ -43,6 +56,8 @@ class ResourceCalendarLeaves(models.Model):
         return affected
 
     def _retrigger_time_rules(self):
+        """Re-run the time rules on the attendances of the employees affected by the public
+        holidays of ``self``; called on create, write (old and new values) and unlink."""
         affected = self._get_time_rule_affected()
         if affected:
             self.env['hr.attendance']._process_time_rules_for(affected)

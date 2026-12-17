@@ -105,7 +105,7 @@ class TestSearch(TestOrmPartnerCommon, TransactionCase):
         self.assertNotIn(credit_communal, cc_search, "Search for inactive record with x_active set to True has failed")
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestSubqueries(TransactionCase):
     """ Test the subqueries made by search() with relational fields. """
     maxDiff = None
@@ -151,13 +151,14 @@ class TestSubqueries(TransactionCase):
         with self.assertQueries(["""
             SELECT "test_orm_multi"."id"
             FROM "test_orm_multi"
-            WHERE ("test_orm_multi"."partner" IS NULL OR "test_orm_multi"."partner" NOT IN (
-                SELECT "test_orm_partner"."id"
+            WHERE NOT EXISTS (SELECT 1 FROM (SELECT "test_orm_partner"."id"
                 FROM "test_orm_partner"
                 WHERE ("test_orm_partner"."email" LIKE %s
                     AND "test_orm_partner"."name" LIKE %s
                 )
-            ))
+                ) AS "test_orm_multi__partner__exists"
+                WHERE "test_orm_multi__partner__exists"."id" = "test_orm_multi"."partner"
+            )
             ORDER BY "test_orm_multi"."id"
         """]):
             self.env['test_orm.multi'].search([
@@ -166,17 +167,52 @@ class TestSubqueries(TransactionCase):
                     ('partner.email', 'like', '@example.com'),
             ])
 
+    def test_not_any_many2one_self_reference(self):
+        """ `not any` on a many2one pointing to its own model uses a distinct
+        alias for the subquery, and still matches records without a parent. """
+        Partner = self.env['test_orm.partner']
+        parent_a, parent_b = Partner.create([{'name': 'parent a'}, {'name': 'parent b'}])
+        child_a, child_b = Partner.create([
+            {'name': 'child a', 'parent_id': parent_a.id},
+            {'name': 'child b', 'parent_id': parent_b.id},
+        ])
+        domain = [
+            ('id', 'in', (parent_a | parent_b | child_a | child_b).ids),
+            ('parent_id', 'not any', [('name', '=', 'parent a')]),
+        ]
+        # warmup
+        Partner.search(domain)
+
+        with self.assertQueries(["""
+            SELECT "test_orm_partner"."id"
+            FROM "test_orm_partner"
+            WHERE ("test_orm_partner"."active" IS TRUE
+                AND "test_orm_partner"."id" IN %s
+                AND NOT EXISTS (
+                    SELECT 1 FROM (
+                        SELECT "test_orm_partner"."id"
+                        FROM "test_orm_partner"
+                        WHERE "test_orm_partner"."name" IN %s
+                    ) AS "test_orm_partner__parent_id__exists"
+                    WHERE "test_orm_partner__parent_id__exists"."id" = "test_orm_partner"."parent_id"
+                ))
+            ORDER BY "test_orm_partner"."id"
+        """]):
+            found = Partner.search(domain)
+        self.assertEqual(found, parent_a | parent_b | child_b)
+
     def test_not_or_many2one_with_subfield(self):
         with self.assertQueries(["""
             SELECT "test_orm_multi"."id"
             FROM "test_orm_multi"
-            WHERE ("test_orm_multi"."partner" IS NULL OR "test_orm_multi"."partner" NOT IN (
-                SELECT "test_orm_partner"."id"
+            WHERE NOT EXISTS (SELECT 1 FROM (SELECT "test_orm_partner"."id"
                 FROM "test_orm_partner"
                 WHERE ("test_orm_partner"."email" LIKE %s
                     OR "test_orm_partner"."name" LIKE %s
                 )
-            ))
+                ) AS "test_orm_multi__partner__exists"
+                WHERE "test_orm_multi__partner__exists"."id" = "test_orm_multi"."partner"
+            )
             ORDER BY "test_orm_multi"."id"
         """]):
             self.env['test_orm.multi'].search([
@@ -210,11 +246,12 @@ class TestSubqueries(TransactionCase):
         with self.assertQueries(["""
             SELECT "test_orm_multi"."id"
             FROM "test_orm_multi"
-            WHERE ("test_orm_multi"."partner" IS NULL OR "test_orm_multi"."partner" NOT IN (
-                SELECT "test_orm_partner"."id"
+            WHERE NOT EXISTS (SELECT 1 FROM (SELECT "test_orm_partner"."id"
                 FROM "test_orm_partner"
                 WHERE ("test_orm_partner"."email" LIKE %s OR "test_orm_partner"."name" LIKE %s)
-            ))
+                ) AS "test_orm_multi__partner__exists"
+                WHERE "test_orm_multi__partner__exists"."id" = "test_orm_multi"."partner"
+            )
             ORDER BY "test_orm_multi"."id"
         """]):
             self.env['test_orm.multi'].search([
@@ -253,23 +290,15 @@ class TestSubqueries(TransactionCase):
             LEFT JOIN "test_orm_partner" AS "test_orm_multi__partner"
             ON ("test_orm_multi"."partner" = "test_orm_multi__partner"."id")
             WHERE (
-                ("test_orm_multi"."partner" IS NOT NULL
-                    AND "test_orm_multi__partner"."id" IS NOT NULL AND (
-                    "test_orm_multi__partner"."email" LIKE %s
-                    OR "test_orm_multi__partner"."name" LIKE %s
-                ))
-                AND ("test_orm_multi"."partner" IS NULL OR "test_orm_multi"."partner" NOT IN (
-                    SELECT "test_orm_partner"."id" FROM "test_orm_partner"
-                    WHERE "test_orm_partner"."website" LIKE %s
-                ))
+                "test_orm_multi"."partner" IS NOT NULL
+                AND "test_orm_multi__partner"."id" IS NOT NULL
                 AND (
-                    ("test_orm_multi"."partner" IS NOT NULL
-                        AND "test_orm_multi__partner"."id" IS NOT NULL
-                        AND "test_orm_multi__partner"."email" LIKE %s)
-                    OR ("test_orm_multi"."partner" IS NULL OR "test_orm_multi"."partner" NOT IN (
-                        SELECT "test_orm_partner"."id" FROM "test_orm_partner"
-                        WHERE "test_orm_partner"."email" LIKE %s
-                    ))
+                    ("test_orm_multi__partner"."website" NOT LIKE %s OR "test_orm_multi__partner"."website" IS NULL)
+                    AND ("test_orm_multi__partner"."email" LIKE %s OR "test_orm_multi__partner"."name" LIKE %s)
+                    AND (
+                        "test_orm_multi__partner"."email" LIKE %s
+                        OR ("test_orm_multi__partner"."email" NOT LIKE %s OR "test_orm_multi__partner"."email" IS NULL)
+                    )
                 )
             )
             ORDER BY "test_orm_multi"."id"
@@ -523,7 +552,7 @@ class TestSubqueries(TransactionCase):
             Head.search([('node_id', 'parent_of', nodes.ids)])
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestSearchRelated(TransactionCase):
     @classmethod
     def setUpClass(cls):
@@ -1197,13 +1226,12 @@ class TestSearchRelated(TransactionCase):
         with self.assertQueries(["""
             SELECT "test_orm_related"."id"
             FROM "test_orm_related"
-            WHERE (
-                "test_orm_related"."foo_id" IS NULL OR "test_orm_related"."foo_id" NOT IN (
-                    SELECT "test_orm_related_foo"."id"
+            WHERE NOT EXISTS (SELECT 1 FROM (SELECT "test_orm_related_foo"."id"
                     FROM "test_orm_related_foo"
                     WHERE "test_orm_related_foo"."name" IN %s
+                    ) AS "test_orm_related__foo_id__exists"
+                    WHERE "test_orm_related__foo_id__exists"."id" = "test_orm_related"."foo_id"
                 )
-            )
             ORDER BY "test_orm_related"."id"
         """]):
             model.search([('foo_name', '!=', 'a')])
@@ -1249,13 +1277,13 @@ class TestSearchRelated(TransactionCase):
         with self.assertQueries(["""
             SELECT "test_orm_related"."id"
             FROM "test_orm_related"
-            WHERE (
-                "test_orm_related"."foo_id" IS NULL OR
-                "test_orm_related"."foo_id" NOT IN (
+            WHERE NOT EXISTS (
+                SELECT 1 FROM (
                     SELECT "test_orm_related_foo"."id"
                     FROM "test_orm_related_foo"
                     WHERE "test_orm_related_foo"."name" IN %s
-                )
+                ) AS "test_orm_related__foo_id__exists"
+                WHERE "test_orm_related__foo_id__exists"."id" = "test_orm_related"."foo_id"
             )
             ORDER BY "test_orm_related"."id"
         """]):
@@ -1294,11 +1322,12 @@ class TestSearchRelated(TransactionCase):
         with self.assertQueries(["""
             SELECT "test_orm_related"."id"
             FROM "test_orm_related"
-            WHERE ("test_orm_related"."foo_id" IS NULL OR "test_orm_related"."foo_id" NOT IN (
-                SELECT "test_orm_related_foo"."id"
+            WHERE NOT EXISTS (SELECT 1 FROM (SELECT "test_orm_related_foo"."id"
                 FROM "test_orm_related_foo"
                 WHERE "test_orm_related_foo"."name" IN %s
-            ))
+                ) AS "test_orm_related__foo_id__exists"
+                WHERE "test_orm_related__foo_id__exists"."id" = "test_orm_related"."foo_id"
+            )
             ORDER BY "test_orm_related"."id"
         """]):
             model.search([('foo_name_sudo', '!=', 'a')])
@@ -1498,7 +1527,7 @@ class TestSearchRelated(TransactionCase):
             model.search([('foo_bar_name', '=', 'a')])
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestSearchAccessOperator(TransactionCase):
     @classmethod
     def setUpClass(cls):
@@ -1529,12 +1558,7 @@ class TestSearchAccessOperator(TransactionCase):
             FROM "test_orm_discussion"
             WHERE EXISTS(SELECT FROM (
                 SELECT "test_orm_message"."discussion" AS __inverse FROM "test_orm_message"
-                LEFT JOIN "test_orm_discussion" AS "test_orm_message__discussion"
-                ON ("test_orm_message"."discussion" = "test_orm_message__discussion"."id")
                 WHERE ("test_orm_message"."active" IS TRUE AND "test_orm_message"."discussion" IS NOT NULL AND "test_orm_message"."name" ILIKE %s)
-                AND ("test_orm_message"."discussion" IS NOT NULL
-                    AND "test_orm_message__discussion"."id" IS NOT NULL
-                    AND "test_orm_message__discussion"."id" < %s)
             ) AS __sub WHERE __inverse = "test_orm_discussion"."id")
             AND "test_orm_discussion"."id" < %s
             ORDER BY ...
@@ -1556,7 +1580,7 @@ class TestSearchAccessOperator(TransactionCase):
             messages.search([])
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestSearchAny(TransactionCase):
     @classmethod
     def setUpClass(cls):
@@ -1774,6 +1798,88 @@ class TestSearchAny(TransactionCase):
         """]):
             model.search(Domain('foo_ids', 'any', Domain('bar_id', 'any', Domain('name', '=', 'a'))))
 
+    def test_x2many_any_id_query(self):
+        model = self.env['test_orm.related'].with_user(self.env.ref('base.user_admin'))
+        foo_query = model.env['test_orm.related_foo']._search(Domain('name', '=', 'a'), bypass_access=True)
+
+        # warmup
+        model.search(Domain('foo_ids', 'any', Domain('id', 'any!', foo_query)))
+
+        # access rules on the comodel must be applied: comodel._search() is used
+        with self.assertQueries(["""
+            SELECT "test_orm_related"."id"
+            FROM "test_orm_related"
+            WHERE EXISTS (
+                SELECT 1
+                FROM "test_orm_related_test_orm_related_foo_rel" AS "test_orm_related__foo_ids"
+                WHERE "test_orm_related__foo_ids"."test_orm_related_id" = "test_orm_related"."id"
+                AND "test_orm_related__foo_ids"."test_orm_related_foo_id" IN (
+                    SELECT "test_orm_related_foo"."id"
+                    FROM "test_orm_related_foo"
+                    WHERE "test_orm_related_foo"."id" IN (
+                        SELECT "test_orm_related_foo"."id"
+                        FROM "test_orm_related_foo"
+                        WHERE "test_orm_related_foo"."name" IN %s
+                    ) AND "test_orm_related_foo"."id" < %s
+                )
+            ) AND "test_orm_related"."id" < %s
+            ORDER BY "test_orm_related"."id"
+        """]):
+            model.search(Domain('foo_ids', 'any', Domain('id', 'any!', foo_query)))
+
+        # no access rules, no active field, no override: the query is used as is
+        with self.assertQueries(["""
+            SELECT "test_orm_related"."id"
+            FROM "test_orm_related"
+            WHERE EXISTS (
+                SELECT 1
+                FROM "test_orm_related_test_orm_related_foo_rel" AS "test_orm_related__foo_ids"
+                WHERE "test_orm_related__foo_ids"."test_orm_related_id" = "test_orm_related"."id"
+                AND "test_orm_related__foo_ids"."test_orm_related_foo_id" IN (
+                    SELECT "test_orm_related_foo"."id"
+                    FROM "test_orm_related_foo"
+                    WHERE "test_orm_related_foo"."name" IN %s
+                )
+            ) AND "test_orm_related"."id" < %s
+            ORDER BY "test_orm_related"."id"
+        """]):
+            model.search(Domain('foo_ids', 'any!', Domain('id', 'any!', foo_query)))
+
+        # the comodel has an active field: comodel._search() must filter on it
+        model = self.env['test_orm.related_foo'].with_user(self.env.ref('base.user_admin'))
+        bar_query = model.env['test_orm.related_bar']._search(Domain('name', '=', 'a'), active_test=False, bypass_access=True)
+        model.search(Domain('bar_ids', 'any!', Domain('id', 'any!', bar_query)))
+        with self.assertQueries(["""
+            SELECT "test_orm_related_foo"."id"
+            FROM "test_orm_related_foo"
+            WHERE EXISTS (
+                SELECT 1
+                FROM "test_orm_related_bar_test_orm_related_foo_rel" AS "test_orm_related_foo__bar_ids"
+                WHERE "test_orm_related_foo__bar_ids"."test_orm_related_foo_id" = "test_orm_related_foo"."id"
+                AND "test_orm_related_foo__bar_ids"."test_orm_related_bar_id" IN (
+                    SELECT "test_orm_related_bar"."id"
+                    FROM "test_orm_related_bar"
+                    WHERE (
+                        "test_orm_related_bar"."active" IS TRUE
+                        AND "test_orm_related_bar"."id" IN (
+                            SELECT "test_orm_related_bar"."id"
+                            FROM "test_orm_related_bar"
+                            WHERE "test_orm_related_bar"."name" IN %s
+                        )
+                    )
+                )
+            ) AND "test_orm_related_foo"."id" < %s
+            ORDER BY "test_orm_related_foo"."id"
+        """]):
+            model.search(Domain('bar_ids', 'any!', Domain('id', 'any!', bar_query)))
+
+        # the comodel overrides _search(): comodel._search() must be called
+        model = self.env['test_orm.related'].with_user(self.env.ref('base.user_admin'))
+        Foo = model.env.registry['test_orm.related_foo']
+        with patch.object(Foo, '_search', autospec=True, side_effect=Foo._search) as search:
+            model.search(Domain('foo_ids', 'any!', Domain('id', 'any!', foo_query)))
+            search.assert_called_once()
+
 
 @tagged('at_install', '-post_install')
 class TestAnyDomainSearchContext(TransactionCase):
@@ -1789,7 +1895,23 @@ class TestAnyDomainSearchContext(TransactionCase):
     built from the model's ir.rule records.
     """
 
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+
+        cls.restricted_user = cls.env['res.users'].create({
+            'name': 'Restricted user',
+            'login': 'test_any_domain_search_context_user',
+            'group_ids': [Command.set([cls.env.ref('base.group_user').id])],
+        })
+
     def test_any_domain_search_context_narrows_scan(self):
+        with self.subTest("res_access_read referenced"):
+            self._test_any_domain_search_context_narrows_scan([('attachment_id.res_access_read', '=', True)])
+        with self.subTest("access operator"):
+            self._test_any_domain_search_context_narrows_scan([('attachment_id', 'access', 'read')])
+
+    def _test_any_domain_search_context_narrows_scan(self, input_domain):
         partner = self.env.ref('base.main_partner')
         target = self.env['ir.attachment'].create({
             'name': 'target', 'res_model': 'res.partner', 'res_id': partner.id, 'raw': b'x',
@@ -1803,15 +1925,9 @@ class TestAnyDomainSearchContext(TransactionCase):
         self.env['ir.access'].create({
             'name': 'test any domain search context',
             'model_id': model_id,
-            'domain': "[('attachment_id.res_access_read', '=', True)]",
+            'domain': str(input_domain),
             'group_id': self.env.ref('base.group_user').id,
             'operation': 'r',
-        })
-
-        restricted_user = self.env['res.users'].create({
-            'name': 'Restricted user',
-            'login': 'test_any_domain_search_context_user',
-            'group_ids': [Command.set([self.env.ref('base.group_user').id])],
         })
 
         Attachment = self.registry['ir.attachment']
@@ -1822,17 +1938,18 @@ class TestAnyDomainSearchContext(TransactionCase):
             self.assertFalse(domain.is_true(), "search_domain is not constrained enough")
             return original_res_access(s, operation, domain_operator)
 
-        self.enterContext(patch.object(Attachment, '_search_res_access', _search_res_access))
-        result = link.with_user(restricted_user).search(
-            [('attachment_id', 'in', [target.id])],
-        )
-        self.assertEqual(result, link)
+        with patch.object(Attachment, '_search_res_access', _search_res_access):
+            restricted_user = self.restricted_user
+            result = link.with_user(restricted_user).search(
+                [('attachment_id', 'in', [target.id])],
+            )
+            self.assertEqual(result, link)
 
-        link.invalidate_model()
-        link.with_user(restricted_user).attachment_id  # just read it
+            link.invalidate_model()
+            link.with_user(restricted_user).attachment_id  # just read it
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestFlushSearch(TransactionCase):
 
     @classmethod
@@ -1848,11 +1965,12 @@ class TestFlushSearch(TransactionCase):
         ])
 
     def test_flush_fields_in_domain(self):
-        with self.assertQueries(['''
+        id_type = self.env.registry.id_column_type[0]
+        with self.assertQueries([f'''
             UPDATE "test_orm_city"
             SET "name" = "__tmp"."name"::"varchar",
                 "write_date" = "__tmp"."write_date"::"timestamp",
-                "write_uid" = "__tmp"."write_uid"::"int4"
+                "write_uid" = "__tmp"."write_uid"::"{id_type}"
             FROM (VALUES %s) AS "__tmp"("id", "name", "write_date", "write_uid")
             WHERE "test_orm_city"."id" = "__tmp"."id"
         ''', '''
@@ -1865,11 +1983,12 @@ class TestFlushSearch(TransactionCase):
             self.model.search([('name', 'like', 'foo')], order='id')
 
     def test_flush_fields_in_subdomain(self):
-        with self.assertQueries(['''
+        id_type = self.env.registry.id_column_type[0]
+        with self.assertQueries([f'''
             UPDATE "test_orm_city"
-            SET "country_id" = "__tmp"."country_id"::"int4",
+            SET "country_id" = "__tmp"."country_id"::"{id_type}",
                 "write_date" = "__tmp"."write_date"::"timestamp",
-                "write_uid" = "__tmp"."write_uid"::"int4"
+                "write_uid" = "__tmp"."write_uid"::"{id_type}"
             FROM (VALUES %s) AS "__tmp"("id", "country_id", "write_date", "write_uid")
             WHERE "test_orm_city"."id" = "__tmp"."id"
         ''', '''
@@ -1885,11 +2004,11 @@ class TestFlushSearch(TransactionCase):
             self.brussels.country_id = self.france
             self.model.search([('country_id.name', 'like', 'foo')], order='id')
 
-        with self.assertQueries(['''
+        with self.assertQueries([f'''
             UPDATE "test_orm_country"
             SET "name" = "__tmp"."name"::"varchar",
                 "write_date" = "__tmp"."write_date"::"timestamp",
-                "write_uid" = "__tmp"."write_uid"::"int4"
+                "write_uid" = "__tmp"."write_uid"::"{id_type}"
             FROM (VALUES %s) AS "__tmp"("id", "name", "write_date", "write_uid")
             WHERE "test_orm_country"."id" = "__tmp"."id"
         ''', '''
@@ -1906,13 +2025,14 @@ class TestFlushSearch(TransactionCase):
             self.model.search([('country_id.name', 'like', 'foo')], order='id')
 
     def test_flush_bypass_access_field_in_domain(self):
+        id_type = self.env.registry.id_column_type[0]
         self.patch(self.env.registry['test_orm.city'].country_id, 'bypass_search_access', True)
 
-        with self.assertQueries(['''
+        with self.assertQueries([f'''
             UPDATE "test_orm_city"
-            SET "country_id" = "__tmp"."country_id"::"int4",
+            SET "country_id" = "__tmp"."country_id"::"{id_type}",
                 "write_date" = "__tmp"."write_date"::"timestamp",
-                "write_uid" = "__tmp"."write_uid"::"int4"
+                "write_uid" = "__tmp"."write_uid"::"{id_type}"
             FROM (VALUES %s) AS "__tmp"("id", "country_id", "write_date", "write_uid")
             WHERE "test_orm_city"."id" = "__tmp"."id"
         ''', '''
@@ -1929,14 +2049,15 @@ class TestFlushSearch(TransactionCase):
             self.model.search([('country_id.name', 'like', 'foo')], order='id')
 
     def test_flush_inherited_field_in_domain(self):
+        id_type = self.env.registry.id_column_type[0]
         payment = self.env['test_orm.payment'].create({})
         move = self.env['test_orm.move'].create({})
 
-        with self.assertQueries(['''
+        with self.assertQueries([f'''
             UPDATE "test_orm_payment"
-            SET "move_id" = "__tmp"."move_id"::"int4",
+            SET "move_id" = "__tmp"."move_id"::"{id_type}",
                 "write_date" = "__tmp"."write_date"::"timestamp",
-                "write_uid" = "__tmp"."write_uid"::"int4"
+                "write_uid" = "__tmp"."write_uid"::"{id_type}"
             FROM (VALUES %s) AS "__tmp"("id", "move_id", "write_date", "write_uid")
             WHERE "test_orm_payment"."id" = "__tmp"."id"
         ''', '''
@@ -1950,11 +2071,11 @@ class TestFlushSearch(TransactionCase):
             payment.move_id = move
             payment.search([('tag_repeat', '>', 0)], order='id')
 
-        with self.assertQueries(['''
+        with self.assertQueries([f'''
             UPDATE "test_orm_move"
             SET "tag_repeat" = "__tmp"."tag_repeat"::"int4",
                 "write_date" = "__tmp"."write_date"::"timestamp",
-                "write_uid" = "__tmp"."write_uid"::"int4"
+                "write_uid" = "__tmp"."write_uid"::"{id_type}"
             FROM (VALUES %s) AS "__tmp"("id", "tag_repeat", "write_date", "write_uid")
             WHERE "test_orm_move"."id" = "__tmp"."id"
         ''', '''
@@ -1969,6 +2090,7 @@ class TestFlushSearch(TransactionCase):
             payment.search([('tag_repeat', '>', 0)], order='id')
 
     def test_flush_fields_in_access_rules(self):
+        id_type = self.env.registry.id_column_type[0]
         model = self.model.with_user(self.env.ref('base.user_admin'))
         self.env['ir.access'].create({
             'name': 'city_rule',
@@ -1978,11 +2100,11 @@ class TestFlushSearch(TransactionCase):
         })
         model.search([])
 
-        with self.assertQueries(['''
+        with self.assertQueries([f'''
             UPDATE "test_orm_city"
             SET "name" = "__tmp"."name"::"varchar",
                 "write_date" = "__tmp"."write_date"::"timestamp",
-                "write_uid" = "__tmp"."write_uid"::"int4"
+                "write_uid" = "__tmp"."write_uid"::"{id_type}"
             FROM (VALUES %s) AS "__tmp"("id", "name", "write_date", "write_uid")
             WHERE "test_orm_city"."id" = "__tmp"."id"
         ''', '''
@@ -1995,11 +2117,12 @@ class TestFlushSearch(TransactionCase):
             model.search([('id', '=', self.paris.id)], order='id')
 
     def test_flush_fields_in_order(self):
-        with self.assertQueries(['''
+        id_type = self.env.registry.id_column_type[0]
+        with self.assertQueries([f'''
             UPDATE "test_orm_city"
             SET "name" = "__tmp"."name"::"varchar",
                 "write_date" = "__tmp"."write_date"::"timestamp",
-                "write_uid" = "__tmp"."write_uid"::"int4"
+                "write_uid" = "__tmp"."write_uid"::"{id_type}"
             FROM (VALUES %s) AS "__tmp"("id", "name", "write_date", "write_uid")
             WHERE "test_orm_city"."id" = "__tmp"."id"
         ''', '''
@@ -2012,11 +2135,11 @@ class TestFlushSearch(TransactionCase):
             self.model.search([('id', '=', self.paris.id)], order='name, id')
 
         # test indirect fields, when ordering by many2one field
-        with self.assertQueries(['''
+        with self.assertQueries([f'''
             UPDATE "test_orm_country"
             SET "name" = "__tmp"."name"::"varchar",
                 "write_date" = "__tmp"."write_date"::"timestamp",
-                "write_uid" = "__tmp"."write_uid"::"int4"
+                "write_uid" = "__tmp"."write_uid"::"{id_type}"
             FROM (VALUES %s) AS "__tmp"("id", "name", "write_date", "write_uid")
             WHERE "test_orm_country"."id" = "__tmp"."id"
         ''', '''
@@ -2032,11 +2155,11 @@ class TestFlushSearch(TransactionCase):
             self.belgium.name = "Belgique"
             self.model.search([('id', '=', self.paris.id)], order='country_id, id')
 
-        with self.assertQueries(['''
+        with self.assertQueries([f'''
             UPDATE "test_orm_city"
-            SET "country_id" = "__tmp"."country_id"::"int4",
+            SET "country_id" = "__tmp"."country_id"::"{id_type}",
                 "write_date" = "__tmp"."write_date"::"timestamp",
-                "write_uid" = "__tmp"."write_uid"::"int4"
+                "write_uid" = "__tmp"."write_uid"::"{id_type}"
             FROM (VALUES %s) AS "__tmp"("id", "country_id", "write_date", "write_uid")
             WHERE "test_orm_city"."id" = "__tmp"."id"
         ''', '''
@@ -2053,6 +2176,7 @@ class TestFlushSearch(TransactionCase):
             self.model.search([('id', '=', self.paris.id)], order='country_id, id')
 
     def test_do_not_flush_fields_to_fetch(self):
+        id_type = self.env.registry.id_column_type[0]
         with self.assertQueries(['''
             SELECT "test_orm_city"."id", "test_orm_city"."name"
             FROM "test_orm_city"
@@ -2063,11 +2187,11 @@ class TestFlushSearch(TransactionCase):
             self.model.search_fetch([('id', '=', self.brussels.id)], ['name'], order='id')
 
         # except when the field appears in another clause
-        with self.assertQueries(['''
+        with self.assertQueries([f'''
             UPDATE "test_orm_city"
             SET "name" = "__tmp"."name"::"varchar",
                 "write_date" = "__tmp"."write_date"::"timestamp",
-                "write_uid" = "__tmp"."write_uid"::"int4"
+                "write_uid" = "__tmp"."write_uid"::"{id_type}"
             FROM (VALUES %s) AS "__tmp"("id", "name", "write_date", "write_uid")
             WHERE "test_orm_city"."id" = "__tmp"."id"
         ''', '''
@@ -2079,11 +2203,11 @@ class TestFlushSearch(TransactionCase):
             self.brussels.name = "Brussel"
             self.model.search_fetch([('name', 'like', 'Brussel')], ['name'], order='id')
 
-        with self.assertQueries(['''
+        with self.assertQueries([f'''
             UPDATE "test_orm_city"
             SET "name" = "__tmp"."name"::"varchar",
                 "write_date" = "__tmp"."write_date"::"timestamp",
-                "write_uid" = "__tmp"."write_uid"::"int4"
+                "write_uid" = "__tmp"."write_uid"::"{id_type}"
             FROM (VALUES %s) AS "__tmp"("id", "name", "write_date", "write_uid")
             WHERE "test_orm_city"."id" = "__tmp"."id"
         ''', '''
@@ -2140,6 +2264,7 @@ class TestFlushSearch(TransactionCase):
         self.assertEqual(self.env['test_orm.custom.table_query_sql'].search([]).sum_quantity, 25)
 
 
+@tagged('at_install', '-post_install')
 class TestDatePartNumber(TransactionExpressionCase):
     @classmethod
     def setUpClass(cls):
@@ -2180,6 +2305,39 @@ class TestDatePartNumber(TransactionExpressionCase):
         Person = self.env["test_orm.person"].with_context(active_test=False)
         self.assertEqual(self._search(Person, [('birthday.month_number', '=', 2)]), self.person)
 
+    def test_quarter_number_filtered(self):
+        Model = self.env['test_orm.mixed'].with_context(tz='UTC')
+        records = Model.create([
+            {'date': f'2026-{month:02d}-15', 'moment': f'2026-{month:02d}-15 12:00:00'}
+            for month in range(1, 13)
+        ])
+        empty = Model.create({})
+        for field_name in ('date', 'moment'):
+            for quarter in range(1, 5):
+                with self.subTest(field=field_name, quarter=quarter):
+                    domain = [
+                        ('id', 'in', (records + empty).ids),
+                        (f'{field_name}.quarter_number', '=', quarter),
+                    ]
+                    self.assertEqual(self._search(Model, domain), records[(quarter - 1) * 3:quarter * 3])
+
+    def test_day_of_week_filtered(self):
+        Model = self.env['test_orm.mixed'].with_context(tz='UTC')
+        records = Model.create([
+            {'date': f'2026-07-{day}', 'moment': f'2026-07-{day} 12:00:00'}
+            for day in range(12, 19)
+        ])
+        empty = Model.create({})
+        for field_name in ('date', 'moment'):
+            for weekday in range(7):
+                with self.subTest(field=field_name, weekday=weekday):
+                    domain = [
+                        ('id', 'in', (records + empty).ids),
+                        (field_name, '!=', False),
+                        (f'{field_name}.day_of_week', '=', weekday),
+                    ]
+                    self.assertEqual(self._search(Model, domain), records[weekday])
+
     def test_many2one(self):
         result = self._search(self.env["test_orm.lesson"], [('teacher_id.birthday.month_number', '=', 2)])
         self.assertEqual(result, self.lesson)
@@ -2202,6 +2360,7 @@ class TestDatePartNumber(TransactionExpressionCase):
         self.assertEqual(result, account)
 
 
+@tagged('at_install', '-post_install')
 class TestBinarySearch(TransactionExpressionCase):
     def test_binary_search(self):
         binary_value = BinaryBytes(b'content', filename='test')
@@ -2239,7 +2398,7 @@ class TestBinarySearch(TransactionExpressionCase):
                     self._search(record, [(field_name, 'like', 't%')])
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestNonIntId(TransactionCase):
     def test_query_non_int(self):
         records = self.env['test_orm.view.str.id'].search([('name', '=', 'test')])
@@ -2328,7 +2487,7 @@ class TestMany2oneJoin(TransactionCase):
         self.assertTrue(self.registry['test_orm.search.top_rel'].mid_rel_req_id.required)
         self.assertFalse(self.registry['test_orm.search.mid_rel'].bot_rel_id.required)
 
-        # Since `top_rel.mid_rel_req_id` is required and `mid_rel.bot_rel_req_id` is optional,
+        # Since `top_rel.mid_rel_req_id` is required and `mid_rel.bot_rel_id` is optional,
         # it should use a JOIN and then a LEFT JOIN.
         with self.assertQueries(["""
                SELECT "test_orm_search_top_rel"."id"
@@ -2347,9 +2506,11 @@ class TestMany2oneJoin(TransactionCase):
         self.assertFalse(self.registry['test_orm.search.top_rel'].mid_rel_id.required)
         self.assertTrue(self.registry['test_orm.search.mid_rel'].bot_rel_req_id.required)
 
-        # Since `top_rel.mid_rel_id` is required and `mid_rel.bot_rel_req_id` is optional,
+        # Since `top_rel.mid_rel_id` is optional and `mid_rel.bot_rel_req_id` is required,
         # it should use LEFT JOIN twice as we can not optimize the second LEFT JOIN to JOIN.
         # See commit odoo/odoo#239467
+        # Instead, NULLs are rejected on the second joined table, so that PostgreSQL
+        # can reduce it to an INNER JOIN.
         with self.assertQueries(["""
                SELECT "test_orm_search_top_rel"."id"
                  FROM "test_orm_search_top_rel"
@@ -2359,7 +2520,8 @@ class TestMany2oneJoin(TransactionCase):
                    ON ("test_orm_search_top_rel__mid_rel_id"."bot_rel_req_id" = "test_orm_search_top_rel__mid_rel_id__bot_rel_req_id"."id")
                 WHERE ("test_orm_search_top_rel"."mid_rel_id" IS NOT NULL
                   AND "test_orm_search_top_rel__mid_rel_id"."id" IS NOT NULL
-                  AND "test_orm_search_top_rel__mid_rel_id__bot_rel_req_id"."name" ILIKE %s)
+                  AND ("test_orm_search_top_rel__mid_rel_id__bot_rel_req_id"."id" IS NOT NULL
+                      AND "test_orm_search_top_rel__mid_rel_id__bot_rel_req_id"."name" ILIKE %s))
              ORDER BY "test_orm_search_top_rel"."id"
         """]):
             self.env['test_orm.search.top_rel'].search([('mid_rel_id.bot_rel_req_id.name', 'ilike', 'test')])
@@ -2409,6 +2571,39 @@ class TestMany2oneJoin(TransactionCase):
         plan = self.env.cr.fetchone()[0][0]['Plan']
         left_joins = self._walk_plan(plan, lambda node: node.get('Join Type') == 'Left')
         self.assertFalse(any(left_joins))
+
+    def test_positive_filter_promotes_left_join_to_inner_join_on_required_field(self):
+        self.assertFalse(self.registry['test_orm.search.top_rel'].mid_rel_id.required)
+        self.assertTrue(self.registry['test_orm.search.mid_rel'].bot_rel_req_id.required)
+
+        # `mid_rel.bot_rel_req_id` is required, but it is joined from a LEFT
+        # JOINed table, so it stays a LEFT JOIN. The condition on its name
+        # accepts NULLs, so rejecting NULLs on its id is necessary for
+        # PostgreSQL to reduce it to an INNER JOIN.
+        query = self.env['test_orm.search.top_rel']._search(
+            [('mid_rel_id.bot_rel_req_id.name', 'not like', 'test')],
+        ).select()
+        explain = SQL('EXPLAIN (FORMAT JSON) %s', query)
+
+        with self.assertQueries(["""
+              EXPLAIN (FORMAT JSON)
+               SELECT "test_orm_search_top_rel"."id"
+                 FROM "test_orm_search_top_rel"
+            LEFT JOIN "test_orm_search_mid_rel" AS "test_orm_search_top_rel__mid_rel_id"
+                   ON ("test_orm_search_top_rel"."mid_rel_id" = "test_orm_search_top_rel__mid_rel_id"."id")
+            LEFT JOIN "test_orm_search_bot_rel" AS "test_orm_search_top_rel__mid_rel_id__bot_rel_req_id"
+                   ON ("test_orm_search_top_rel__mid_rel_id"."bot_rel_req_id" = "test_orm_search_top_rel__mid_rel_id__bot_rel_req_id"."id")
+                WHERE ("test_orm_search_top_rel"."mid_rel_id" IS NOT NULL
+                  AND "test_orm_search_top_rel__mid_rel_id"."id" IS NOT NULL
+                  AND ("test_orm_search_top_rel__mid_rel_id__bot_rel_req_id"."id" IS NOT NULL
+                      AND ("test_orm_search_top_rel__mid_rel_id__bot_rel_req_id"."name" NOT LIKE %s
+                       OR "test_orm_search_top_rel__mid_rel_id__bot_rel_req_id"."name" IS NULL)))
+        """]):
+            self.env.cr.execute(explain)
+
+        plan = self.env.cr.fetchone()[0][0]['Plan']
+        outer_joins = self._walk_plan(plan, lambda node: node.get('Join Type') in ('Left', 'Right'))
+        self.assertFalse(any(outer_joins))
 
     def test_null_accepting_filter_no_left_join_promotion(self):
         self.assertFalse(self.registry['test_orm.search.top_rel'].mid_rel_id.required)

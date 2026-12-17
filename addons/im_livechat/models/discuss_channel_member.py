@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta
 
 from odoo import api, models, fields
+from odoo.exceptions import UserError
 from odoo.fields import Domain
 from odoo.addons.mail.tools.discuss import Store
 
@@ -10,6 +11,7 @@ from odoo.addons.mail.tools.discuss import Store
 class DiscussChannelMember(models.Model):
     _inherit = 'discuss.channel.member'
 
+    channel_role = fields.Selection(compute="_compute_channel_role", store=True, readonly=False)
     livechat_member_history_ids = fields.One2many("im_livechat.channel.member.history", "member_id")
     livechat_member_type = fields.Selection(
         [("agent", "Agent"), ("visitor", "Visitor"), ("bot", "Chatbot")],
@@ -70,6 +72,19 @@ class DiscussChannelMember(models.Model):
                 ),
             )
         return members
+
+    def write(self, vals):
+        if "channel_role" in vals and self.channel_id.filtered(lambda c: c.channel_type == "livechat"):
+            raise UserError(self.env._("Live chat roles depend on the member type and cannot be modified."))
+        return super().write(vals)
+
+    @api.depends("channel_id.channel_type", "livechat_member_type", "partner_id.user_ids.active")
+    def _compute_channel_role(self):
+        for member in self:
+            if member.channel_id.channel_type != "livechat":
+                continue
+            is_owner = member.livechat_member_type == "agent" and member.partner_id.user_ids.filtered("active")
+            member.channel_role = "owner" if is_owner else False
 
     @api.depends("livechat_member_history_ids.livechat_member_type")
     def _compute_livechat_member_type(self):
@@ -159,7 +174,7 @@ class DiscussChannelMember(models.Model):
         sessions_to_be_unpinned = members.filtered(lambda m: m.message_unread_counter == 0)
         sessions_to_be_unpinned.channel_id.livechat_end_dt = fields.Datetime.now()
         for member, store in sessions_to_be_unpinned._get_member_store_list():
-            store.add(member.channel_id, {"close_chat_window": True})
+            store.add(member.channel_id, lambda res: res.attr("close_chat_window", True, version=False))
         sessions_to_be_unpinned.unpin_dt = fields.Datetime.now()
 
     def _store_member_fields(self, res: Store.FieldList):
@@ -167,6 +182,7 @@ class DiscussChannelMember(models.Model):
         res.attr(
             "livechat_member_type",
             predicate=lambda m: m.channel_id.channel_type == "livechat",
+            version=False,
         )
 
     def _store_partner_dynamic_fields(self, partner_res: Store.FieldList):
@@ -176,13 +192,17 @@ class DiscussChannelMember(models.Model):
         partner_res.clear()
         partner_res.attr("active")
         partner_res.one("country_id", ["code", "name"])
-        partner_res.attr("is_public")
+        partner_res.attr("is_public", version=False)
         partner_res.from_method("_store_avatar_fields")
         partner_res.from_method("_store_livechat_username_fields")
         partner_res.from_method("_store_mention_fields")
         if self.livechat_member_type == "visitor":
-            partner_res.attr("email")
-            partner_res.many("user_ids", ["offline_since"])
+            partner_res.attr("email_normalized")
+            partner_res.attr("email", predicate=lambda p: not p.email_normalized)
+            partner_res.many(
+                "user_ids",
+                lambda res: res.attr("offline_since", version=lambda u: u._get_im_status_version()),
+            )
         partner_res.from_method("_store_im_status_fields", internal=True)
 
     def _store_guest_dynamic_fields(self, guest_res: Store.FieldList):
@@ -191,7 +211,7 @@ class DiscussChannelMember(models.Model):
             return
         guest_res.clear()
         guest_res.one("country_id", ["code", "name"])
-        guest_res.attr("offline_since")
+        guest_res.attr("offline_since", version=lambda g: g._get_im_status_version())
         guest_res.from_method("_store_avatar_fields")
         guest_res.from_method("_store_im_status_fields", internal=True)
 

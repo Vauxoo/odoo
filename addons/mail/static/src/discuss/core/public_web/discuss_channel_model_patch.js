@@ -8,13 +8,12 @@ import { patch } from "@web/core/utils/patch";
 const discussChannelPatch = {
     setup() {
         super.setup(...arguments);
-        this.isLocallyPinned = false;
         this.onChange(
             () => [this.isLocallyPinned],
             function onChangeIsLocallyPinned() {
                 this.onPinStateUpdated();
             },
-            { immediate: true }
+            { immediate: true, initialRun: false }
         );
         this.lastSubChannelLoaded = fields.One("discuss.channel");
         this.loadSubChannelsDone = false;
@@ -26,7 +25,6 @@ const discussChannelPatch = {
                     tab.includesChannel(this)
                 );
             },
-            eager: true,
         });
         this.primaryMessagingMenuTab = this.computed(
             () =>
@@ -40,7 +38,6 @@ const discussChannelPatch = {
             compute() {
                 return this._computeMessagingMenuTabsWithCounter();
             },
-            eager: true,
         });
     },
     _computeMessagingMenuTabsWithCounter() {
@@ -61,7 +58,7 @@ const discussChannelPatch = {
         return Boolean(super._computeCanHide() || this?.isLocallyPinned);
     },
     delete() {
-        this.store.env.services.bus_service.deleteChannel(this.busChannel);
+        this.store.bus.deleteChannel(this.busChannel);
         super.delete(...arguments);
     },
     get allowCalls() {
@@ -73,12 +70,9 @@ const discussChannelPatch = {
     /** @param {string} description */
     async notifyDescriptionToServer(description) {
         this.description = description;
-        return this.store.env.services.orm.call(
-            "discuss.channel",
-            "channel_change_description",
-            [[this.id]],
-            { description }
-        );
+        return this.store.orm.call("discuss.channel", "channel_change_description", [[this.id]], {
+            description,
+        });
     },
     /**
      * @param {Object} [param0={}]
@@ -135,17 +129,24 @@ const discussChannelPatch = {
         }
     },
     shouldNotifyMessageToUser(message) {
-        return (
-            ((!this.self_member_id?.mute_until_dt ||
-                message.partner_ids?.includes(this.store.self)) &&
-                this.store.self_user?.im_status !== "busy" &&
-                (this.channel_type !== "channel" ||
-                    (this.channel_type === "channel" &&
-                        (this.channelNotifications === "all" ||
-                            (this.channelNotifications === "mentions" &&
-                                message.partner_ids?.includes(this.store.self)))))) ||
-            (this.store.self_guest && !this.store.self_user)
-        );
+        if (this.store.self_guest && !this.store.self_user) {
+            return true;
+        }
+        const shouldNotify = super.shouldNotifyMessageToUser(...arguments);
+        const isMentioned = message.partner_ids?.includes(this.store.self);
+        if (!shouldNotify && !isMentioned) {
+            return false;
+        }
+        if (this.store.self_user?.im_status === "busy") {
+            return false;
+        }
+        if (this.channel_type === "channel") {
+            return (
+                this.channelNotifications === "all" ||
+                (this.channelNotifications === "mentions" && isMentioned)
+            );
+        }
+        return true;
     },
     /**
      * Handle the notification of a new message based on the notification setting of the user.
@@ -187,23 +188,16 @@ const discussChannelPatch = {
             this.sub_channel_ids.forEach((c) => (c.isLocallyPinned = false));
         }
         if (!this.self_member_id?.is_pinned && !this.isLocallyPinned && this.discussAppAsThread) {
-            if (this.store.discuss.isActive) {
-                const newChannel = this.store.messagingMenu.channelTab.channels.find(
-                    (channel) => channel.self_member_id?.is_pinned
-                );
-                if (newChannel) {
-                    newChannel.setAsDiscussThread();
-                } else {
-                    this.store.discuss.thread = undefined;
-                }
-            } else {
-                this.store.discuss.thread = undefined;
+            this.store.discuss.thread = undefined;
+            const sidebarState = this.store.discuss.sidebarState;
+            if (this.store.discuss.isActive && sidebarState.activeTab) {
+                sidebarState.selectTab(sidebarState.activeTab);
             }
         }
     },
     /** @override */
     _openChannel() {
-        if (this.store.discuss.isActive && !this.store.env.services.ui.isSmall) {
+        if (this.store.discuss.isActive && !this.store.ui.isSmall()) {
             this.setAsDiscussThread();
             return true;
         }

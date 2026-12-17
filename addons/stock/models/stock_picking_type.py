@@ -16,9 +16,9 @@ PRODUCT_LABEL_BARCODE_FORMATS = [
 
 PRODUCT_LABEL_SHEET_FORMATS = [
     ('dymo', 'Dymo'),
-    ('2x7', '2 x 7'),
-    ('4x7', '4 x 7'),
-    ('4x12', '4 x 12'),
+    ('2x7', '2 x 7 per page'),
+    ('4x7', '4 x 7 per page'),
+    ('4x12', '4 x 12 per page'),
 ]
 
 PRODUCT_LABEL_ZPL_TEMPLATES = [
@@ -35,8 +35,8 @@ PRODUCT_LABEL_FORMAT_VARIANTS = [
 ]
 
 LOT_LABEL_FORMATS = [
-    ('4x12_lots', '4 x 12 - One per lot/SN'),
-    ('4x12_units', '4 x 12 - One per unit'),
+    ('4x12_lots', '4 x 12 per page - One per lot/SN'),
+    ('4x12_units', '4 x 12 per page - One per unit'),
     ('zpl_lots', 'ZPL Labels - One per lot/SN'),
     ('zpl_units', 'ZPL Labels - One per unit'),
 ]
@@ -67,7 +67,7 @@ class StockPickingType(models.Model):
         help="This is the default destination location when this operation is manually created. However, it is possible to change it afterwards or that the routes use another one by default.")
     allocated_location_id = fields.Many2one(
         'stock.location', 'Location for allocation', check_company=True,
-        domain="[('usage', '=', 'internal')]",
+        ui_domain="[('usage', '=', 'internal')]",
         help="Allow to define the location where allocated products should be sent."
     )
     code = fields.Selection([
@@ -224,13 +224,10 @@ class StockPickingType(models.Model):
     # Batch related fields
     # ==========================================================================
     count_picking_batch = fields.Integer(compute='_compute_picking_count')
-    auto_batch = fields.Boolean('Automatic Batches',
-        help="Automatically put pickings into batches as they are confirmed when possible.")
     batch_creation_type = fields.Selection([('manual', 'Manual Only'), ('auto', 'Automatic')],
         string='Batch Creation',
-        compute='_compute_batch_creation_type',
-        inverse='_inverse_batch_creation_type',
-        help=auto_batch._args__['help'])
+        default='manual',
+        help="If set to Automatic, put pickings into batches as they are confirmed when possible.")
     batch_group_by_partner = fields.Boolean('Contact', help="Automatically group batches by contacts.")
     batch_group_by_destination = fields.Boolean('Destination Country', help="Automatically group batches by destination country.")
     batch_group_by_src_loc = fields.Boolean('Group by Source Location',
@@ -248,7 +245,7 @@ class StockPickingType(models.Model):
     wave_location_ids = fields.Many2many('stock.location',
         string='Wave Locations',
         help="Locations to consider when grouping waves.",
-        domain="[('usage', '=', 'internal')]")
+        ui_domain="[('usage', '=', 'internal')]")
     wave_group_by_date = fields.Boolean('Group by Date',
         help="Split transfers by their date.")
     wave_date_granularity = fields.Selection([('day', 'Day'), ('week', 'Week')],
@@ -277,16 +274,19 @@ class StockPickingType(models.Model):
     def create(self, vals_list):
         for vals in vals_list:
             if not vals.get('sequence_id') and vals.get('sequence_code'):
+                sequence_code = vals.pop('sequence_code')
                 if vals.get('warehouse_id'):
                     wh = self.env['stock.warehouse'].browse(vals['warehouse_id'])
                     vals['sequence_id'] = self.env['ir.sequence'].sudo().create({
-                        'name': _('%(warehouse)s Sequence %(code)s', warehouse=wh.name, code=vals['sequence_code']),
+                        'name': _('%(warehouse)s Sequence %(code)s', warehouse=wh.name, code=sequence_code),
+                        'prefix': sequence_code,
                         'padding': 5,
                         'company_id': wh.company_id.id,
                     }).id
                 else:
                     vals['sequence_id'] = self.env['ir.sequence'].sudo().create({
-                        'name': _('Sequence %(code)s', code=vals['sequence_code']),
+                        'name': _('Sequence %(code)s', code=sequence_code),
+                        'prefix': sequence_code,
                         'padding': 5,
                         'company_id': vals.get('company_id') or self.env.company.id,
                     }).id
@@ -305,19 +305,21 @@ class StockPickingType(models.Model):
             for picking_type in self:
                 if picking_type.company_id.id != vals['company_id']:
                     raise UserError(_("Changing the company of this record is forbidden at this point, you should rather archive it and create a new one."))
+        sequence_vals = {}
         if 'sequence_code' in vals:
+            sequence_code = sequence_vals['prefix'] = vals.pop('sequence_code')
             for picking_type in self:
                 if vals.get('sequence_id') is False:  # revert the sequence_id
                     vals['sequence_id'] = picking_type.sequence_id.id
                 if picking_type.warehouse_id:
                     picking_type.sequence_id.sudo().write({
-                        'name': _('%(warehouse)s Sequence %(code)s', warehouse=picking_type.warehouse_id.name, code=vals['sequence_code']),
+                        'name': _('%(warehouse)s Sequence %(code)s', warehouse=picking_type.warehouse_id.name, code=sequence_code),
                         'padding': 5,
                         'company_id': picking_type.warehouse_id.company_id.id,
                     })
                 else:
                     picking_type.sequence_id.sudo().write({
-                        'name': _('Sequence %(code)s', code=vals['sequence_code']),
+                        'name': _('Sequence %(code)s', code=sequence_code),
                         'padding': 5,
                         'company_id': picking_type.env.company.id,
                     })
@@ -337,7 +339,10 @@ class StockPickingType(models.Model):
                     moves = self.env['stock.move'].search([('picking_type_id', 'in', picking_types.ids), ('state', 'not in', ('assigned', 'done', 'cancel'))])
                     moves.reservation_date = False
 
-        return super().write(vals)
+        res = super().write(vals)
+        if sequence_vals:
+            self.sequence_id.sudo().write(sequence_vals)
+        return res
 
     @api.model
     def _search_is_favorite(self, operator, value):
@@ -406,15 +411,6 @@ class StockPickingType(models.Model):
                 record.count_picking_batch = count.get(record.id, 0)
         else:
             self.count_picking_batch = 0
-
-    @api.depends('auto_batch')
-    def _compute_batch_creation_type(self):
-        for picking_type in self:
-            picking_type.batch_creation_type = 'auto' if picking_type.auto_batch else 'manual'
-
-    def _inverse_batch_creation_type(self):
-        for picking_type in self:
-            picking_type.auto_batch = picking_type.batch_creation_type == 'auto'
 
     @api.depends('warehouse_id')
     def _compute_display_name(self):
@@ -599,13 +595,6 @@ class StockPickingType(models.Model):
         context = {**action_context, **context}
         action['context'] = context
         action['domain'] = [('picking_type_id', '=', self.id)]
-
-        action['help'] = self.env['ir.ui.view']._render_template(
-            'stock.help_message_template', {
-                'picking_type_code': context.get('restricted_picking_type_code') or self.code,
-            }
-        )
-
         return action
 
     def get_action_picking_tree_late(self):
@@ -702,11 +691,11 @@ class StockPickingType(models.Model):
 
     def _is_auto_batch_grouped(self):
         self.ensure_one()
-        return self.auto_batch and any(self[key] for key in self._get_batch_group_by_keys())
+        return self.batch_creation_type == 'auto' and any(self[key] for key in self._get_batch_group_by_keys())
 
     def _is_auto_wave_grouped(self):
         self.ensure_one()
-        return self.auto_batch and any(self[key] for key in self._get_wave_group_by_keys())
+        return self.batch_creation_type == 'auto' and any(self[key] for key in self._get_wave_group_by_keys())
 
     @api.model
     def _get_batch_group_by_keys(self):

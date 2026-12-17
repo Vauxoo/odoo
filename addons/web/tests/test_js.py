@@ -3,14 +3,22 @@
 
 import logging
 import re
+import uuid
 from contextlib import suppress
 
 import odoo.tests
+from odoo.tests.result import Stat
 from odoo.tools.misc import file_open
-from werkzeug.urls import url_quote_plus
 
 RE_FORBIDDEN_STATEMENTS = re.compile(r'test.*\.(only|debug)\(')
 RE_ASSET_ADDON = re.compile(r'^/(\w+)/')
+RE_HOOT_ROOT_SUITE_ENDED = re.compile(r'\[HOOT\] "@(?P<module>\w+)" ended \(.*time: (?P<time>\d+) ms\)$')
+# test parameters are split before each filter (`@...`/`-@...`) and option (`key=value`), as
+# filters may contain commas
+RE_PARAM_SEPARATOR = re.compile(r',(?=-?@|\w+=)')
+RE_PARAM_OPTION = re.compile(r'(\w+)=(.*)')
+# options given as `key=value` test parameters, with the function parsing their value
+PARAM_OPTIONS = {'windows': int}
 
 
 def unit_test_error_checker(message):
@@ -20,10 +28,10 @@ def unit_test_error_checker(message):
 def _get_filters(test_params):
     filters = []
     for sign, param in test_params:
-        parts = re.split(r',(?=-?@)', param)
+        parts = RE_PARAM_SEPARATOR.split(param)
         for part in parts:
             part = part.strip()
-            if not part:
+            if not part or RE_PARAM_OPTION.fullmatch(part):
                 continue
             part_sign = sign
             if part.startswith('-'):
@@ -31,6 +39,28 @@ def _get_filters(test_params):
                 part_sign = '-' if sign == '+' else '+'
             filters.append((part_sign, part))
     return sorted(filters)
+
+
+def _get_options(test_params):
+    """ Returns the ``key=value`` options among the given test parameters, e.g.
+    ``windows=8`` in ``--test-tags /web:WebSuite[windows=8,@web]``. Later
+    options override earlier ones.
+
+    :raises ValueError: if an option is unknown, or given to an excluding tag
+    """
+    options = {}
+    for sign, param in test_params:
+        for part in RE_PARAM_SEPARATOR.split(param):
+            match = RE_PARAM_OPTION.fullmatch(part.strip())
+            if not match:
+                continue
+            key, value = match.groups()
+            if key not in PARAM_OPTIONS:
+                raise ValueError(f"Unknown test option {key!r} (known: {', '.join(PARAM_OPTIONS)})")
+            if sign == '-':
+                raise ValueError(f"Test option {key!r} cannot be given to an excluding tag")
+            options[key] = PARAM_OPTIONS[key](value)
+    return options
 
 
 class HootCommon(odoo.tests.HttpCase):
@@ -111,6 +141,9 @@ class HootCommon(odoo.tests.HttpCase):
                     result['params'] = test
         return result
 
+    def browser_js(self, *args, **kwargs):
+        super().browser_js(*args, error_checker=unit_test_error_checker, success_signal="[HOOT] Test suite succeeded", **kwargs)
+
 
 @odoo.tests.tagged('post_install', '-at_install')
 class HootSuite(HootCommon):
@@ -148,6 +181,20 @@ class HootSuite(HootCommon):
         self.assertEqual(self._get_hoot_param_filters(), ['69a6561d', '0df1dad5'])
         self._test_params = [('-', '-@web/core/autocomplete,-@web/core/autocomplete,with,commas')]
         self.assertEqual(self._get_hoot_param_filters(), ['69a6561d', '0df1dad5'])
+        self._test_params = [('+', 'windows=8,@web/core,windows=4,-@web/core/autocomplete')]
+        self.assertEqual(self._get_hoot_param_filters(), expected)
+
+    def test_get_options(self):
+        self.assertEqual(_get_options([]), {})
+        self.assertEqual(_get_options([('+', '@web/core,-@web/core/autocomplete')]), {})
+        self.assertEqual(_get_options([('+', '@web/core,windows=8')]), {'windows': 8})
+        self.assertEqual(
+            _get_options([('+', 'windows=8,@web/core'), ('+', 'windows=4')]), {'windows': 4},
+        )
+        with self.assertRaisesRegex(ValueError, "Unknown test option 'tabs'"):
+            _get_options([('+', 'tabs=8')])
+        with self.assertRaisesRegex(ValueError, "cannot be given to an excluding tag"):
+            _get_options([('-', 'windows=8')])
 
     def test_get_hoot_filters(self):
         addons_from_asset_bundle = self._get_addons_from_asset_bundle('web.assets_unit_tests')
@@ -185,11 +232,21 @@ class HootSuite(HootCommon):
     @odoo.tests.no_retry
     def test_hoot(self):
         # HOOT tests suite
-        self.browser_js('/web/static/lib/hoot/tests/index.html?headless&loglevel=2', "", "", login='admin', timeout=1800, success_signal="[HOOT] Test suite succeeded", error_checker=unit_test_error_checker)
+        self.browser_js('/web/static/lib/hoot/tests/index.html?headless&loglevel=2', "", "", login='admin', timeout=1800)
+
+
+class CrossModuleHoot(HootCommon, odoo.tests.CrossModule):
+    def browser_js(self, *args, **kwargs):
+        super().browser_js(*args, console_hook=self._record_hoot_stats, stat_name=None, **kwargs)
+
+    def _record_hoot_stats(self, message):
+        match = RE_HOOT_ROOT_SUITE_ENDED.search(message)
+        if match:
+            self._module_stats[match['module']] += Stat(time=int(match['time']) / 1000)
 
 
 @odoo.tests.tagged('hoot', 'post_install', '-at_install')
-class WebSuite(HootCommon, odoo.tests.CrossModule):
+class WebSuite(CrossModuleHoot):
     @odoo.tests.no_retry
     def test_unit_desktop(self, modules):
         # Unit tests suite (desktop)
@@ -198,11 +255,13 @@ class WebSuite(HootCommon, odoo.tests.CrossModule):
         if not filters:
             return
         timeout = 5400 if self.is_test_all else 1800
-        self.browser_js(f'/web/tests?&headless&loglevel=2&preset=desktop&timeout=15000{filters}', "", "", login='admin', timeout=timeout, success_signal="[HOOT] Test suite succeeded", error_checker=unit_test_error_checker)
+        windows = max(1, _get_options(self._test_params).get('windows', 1))
+        shard = f'&shard={uuid.uuid4().hex}' if windows > 1 else ''
+        self.browser_js(f'/web/tests?&headless&loglevel=2&preset=desktop&timeout=15000{shard}{filters}', "", "", login='admin', timeout=timeout, windows=windows)
 
 
 @odoo.tests.tagged('hoot', 'post_install', '-at_install')
-class MobileWebSuite(HootCommon, odoo.tests.CrossModule):
+class MobileWebSuite(CrossModuleHoot):
     browser_size = '375x667'
     touch_enabled = True
 
@@ -214,4 +273,6 @@ class MobileWebSuite(HootCommon, odoo.tests.CrossModule):
         if not filters:
             return
         timeout = 5400 if self.is_test_all else 1800
-        self.browser_js(f'/web/tests?&headless&loglevel=2&preset=mobile&tag=-headless&timeout=15000{filters}', "", "", login='admin', timeout=timeout, success_signal="[HOOT] Test suite succeeded", error_checker=unit_test_error_checker)
+        windows = max(1, _get_options(self._test_params).get('windows', 1))
+        shard = f'&shard={uuid.uuid4().hex}' if windows > 1 else ''
+        self.browser_js(f'/web/tests?&headless&loglevel=2&preset=mobile&tag=-headless&timeout=15000{shard}{filters}', "", "", login='admin', timeout=timeout, windows=windows)

@@ -2,8 +2,9 @@
 
 import { session } from "@web/session";
 import { cookie } from "@web/core/browser/cookie";
-import { deserializeDateTime } from "@web/core/l10n/dates";
+import { deserializeDateTime, deserializeDate } from "@web/core/l10n/dates";
 import { Time } from "@web/core/l10n/time";
+import { localeCompare } from "@web/core/l10n/utils";
 import { _t } from "@web/core/l10n/translation";
 
 const { DateTime } = luxon;
@@ -53,30 +54,20 @@ export function getMax(entries, { criterion = (x) => x, inverted = false } = {})
 export function getMin(entries, options) {
     return getMax(entries, { ...options, inverted: true });
 }
+
+export function compareProductsByFavoriteAndSequence(a, b) {
+    if (b.is_favorite !== a.is_favorite) {
+        return b.is_favorite - a.is_favorite;
+    }
+    if (a.pos_sequence !== b.pos_sequence) {
+        return a.pos_sequence - b.pos_sequence;
+    }
+    return localeCompare(a.name, b.name);
+}
+
 export function getOnNotified(bus, channel) {
     bus.addChannel(channel);
     return (notif, callback) => bus.subscribe(`${channel}-${notif}`, callback);
-}
-
-/**
- * Loading image is converted to a Promise to allow await when
- * loading an image. It resolves to the loaded image if successful,
- * else, resolves to false.
- *
- * [Source](https://stackoverflow.com/questions/45788934/how-to-turn-this-callback-into-a-promise-using-async-await)
- */
-export function loadImage(url, options = {}) {
-    return new Promise((resolve, reject) => {
-        const img = new Image();
-        img.addEventListener("load", () => resolve(img));
-        img.addEventListener("error", () => {
-            if (options.onError) {
-                options.onError();
-            }
-            reject(new Error(`Failed to load image at ${url}`));
-        });
-        img.src = url;
-    });
 }
 
 /**
@@ -140,6 +131,7 @@ export function isValidEmail(email) {
     return email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 }
 
+// TODO master: remove, moved to @point_of_sale/app/utils/init_lna
 // Checks whether an ip address is on the local network. So one of the ranges:
 // 10.0.0.0 - 10.255.255.255
 // 127.0.0.0 - 127.255.255.255
@@ -257,7 +249,7 @@ export function imageDataUri(base64Source) {
 }
 
 export function getDisplayDateInfo(sqlDate) {
-    const dateTime = deserializeDateTime(sqlDate);
+    const dateTime = deserializeDate(sqlDate);
     if (!dateTime.isValid) {
         return {
             dayLabel: "",

@@ -65,14 +65,13 @@ class ResPartner(models.Model):
     def _compute_l10n_ar_formatted_vat(self):
         """ This will add some dash to the CUIT number (VAT AR) in order to show in his natural format:
         {person_category}-{number}-{validation_number} """
-        recs_cuit = self.filtered(lambda p: p.l10n_ar_afip_code == AR_CUIT_AFIP_CODE and p.vat)
+        recs_cuit, remaining = self.partitioned(lambda p: p.l10n_ar_afip_code == AR_CUIT_AFIP_CODE and p.vat)
         for rec in recs_cuit:
             try:
                 rec.l10n_ar_formatted_vat = stdnum.ar.cuit.format(rec.vat)
             except Exception as error:
                 rec.l10n_ar_formatted_vat = rec.vat
                 _logger.runbot("Argentinean VAT was not formatted: %s", repr(error))
-        remaining = self - recs_cuit
         remaining.l10n_ar_formatted_vat = False
 
     @api.depends('vat', 'commercial_partner_id', 'country_id', 'l10n_ar_afip_code')
@@ -114,8 +113,34 @@ class ResPartner(models.Model):
         return {**super()._get_all_additional_identifiers_metadata(), **AR_ADDITIONAL_IDENTIFIERS_METADATA}
 
     @api.model
+    def _get_portal_additional_identifiers(self, country_sudo, **kwargs):
+        optional, mandatory = super()._get_portal_additional_identifiers(country_sudo, **kwargs)
+        if self.env.company.account_fiscal_country_id.code == 'AR':
+            optional.add('PASSPORT')
+            if country_sudo.code == 'AR':
+                optional.update({'AR_CUIL', 'AR_DNI'})
+        return optional, mandatory
+
+    @api.model
     def _commercial_fields(self):
         return super()._commercial_fields() + ['l10n_ar_afip_responsibility_type_id']
+
+    def write(self, vals):
+        if 'l10n_ar_afip_responsibility_type_id' in vals:
+            # sudo: user may not have access to every company
+            companies_sudo = self.filtered(
+                lambda p: p.l10n_ar_afip_responsibility_type_id.id != vals['l10n_ar_afip_responsibility_type_id']
+            ).sudo().ref_company_ids
+            if any(company_sudo._existing_accounting() for company_sudo in companies_sudo):
+                raise UserError(_('Could not change the ARCA Responsibility of this company because there are already accounting entries.'))
+
+        return super().write(vals)
+
+    def _create_parent_from_name(self, parent_name, additional_values=None):
+        parent_company = super()._create_parent_from_name(parent_name, additional_values=additional_values)
+        if parent_company and self.l10n_ar_afip_responsibility_type_id:
+            parent_company.l10n_ar_afip_responsibility_type_id = self.l10n_ar_afip_responsibility_type_id
+        return parent_company
 
     def ensure_vat(self):
         """ This method is a helper that returns the VAT number is this one is defined if not raise an UserError.

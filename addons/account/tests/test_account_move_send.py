@@ -1,23 +1,30 @@
 # Part of Odoo. See LICENSE file for full copyright and licensing details.
 import json
-
+from contextlib import contextmanager
 from datetime import date
 from unittest.mock import patch
 
 from odoo import Command
+from odoo.exceptions import UserError
+from odoo.tests import Form, tagged, users, warmup
+from odoo.tests.common import new_test_user
+from odoo.tests.test_cursor import TestCursor
+from odoo.tools import formataddr, mute_logger
+
 from odoo.addons.account.tests.common import AccountTestInvoicingCommon
 from odoo.addons.bus.models.bus import channel_with_db, json_dump
 from odoo.addons.mail.tests.common import MailCommon
-from odoo.exceptions import UserError
-from odoo.tests import users, warmup, tagged, Form
-from odoo.tests.common import new_test_user
-from odoo.tools import formataddr, mute_logger
 
 
 @tagged('post_install_l10n', 'post_install', '-at_install', 'mail_flow')
 class TestAccountComposerPerformance(AccountTestInvoicingCommon, MailCommon):
 
     _test_user_groups = None  # FIXME list needed groups
+
+    @classmethod
+    def _activate_multi_company(cls):
+        # Disable the MailCommon company creation that clashes with the accounting ones
+        return
 
     @classmethod
     def setUpClass(cls):
@@ -489,6 +496,39 @@ class TestAccountComposerPerformance(AccountTestInvoicingCommon, MailCommon):
             content='access_token=',
         )
 
+    def test_move_composer_attachments_order(self):
+        """ The sent email lists the invoice PDF first, then the other files in
+        the order of the wizard, as some recipients only read the first file. """
+        test_move = self.test_account_moves[2]
+        test_customer = self.test_customers[2]
+        composer = self.env['account.move.send.wizard'].with_context(active_model='account.move', active_ids=test_move.ids).create({
+            'sending_methods': ['email'],
+        })
+
+        # Create the manual attachments in the reverse order of the wizard, so
+        # that the expected order differs from the increasing ID order.
+        attachment_b = self.env['ir.attachment'].create({'name': "attachment_b.txt", 'raw': b'b'})
+        attachment_a = self.env['ir.attachment'].create({'name': "attachment_a.txt", 'raw': b'a'})
+        composer.mail_attachments_widget = composer.mail_attachments_widget + [
+            {
+                'id': attachment.id,
+                'name': attachment.name,
+                'mimetype': attachment.mimetype,
+                'placeholder': False,
+                'manual': True,
+            }
+            for attachment in attachment_a + attachment_b
+        ]
+
+        with self.mock_mail_gateway(mail_unlink_sent=False):
+            composer.action_send_and_print(allow_fallback_pdf=True)
+
+        sent_email = self._find_sent_email_wemail(test_customer.email_formatted)
+        self.assertEqual(
+            [name for name, _content, _mimetype in sent_email['attachments']],
+            [f'{test_move.name}.pdf', attachment_a.name, attachment_b.name],
+        )
+
     def test_invoice_email_subtitle_from_sale_order(self):
         """ Test email notification subtitle for Invoice created from Sale Order. """
         self.ensure_installed('sale')
@@ -588,7 +628,7 @@ class TestAccountMoveSend(TestAccountMoveSendCommon):
         self.assertFalse(invoice.sending_data)
 
         # The PDF has been successfully generated.
-        pdf_report = invoice.invoice_pdf_report_id
+        pdf_report = invoice.invoice_pdf_report_file
         self.assertTrue(pdf_report)
         invoice_attachments = self.env['ir.attachment'].search([
             ('res_model', '=', invoice._name),
@@ -605,7 +645,7 @@ class TestAccountMoveSend(TestAccountMoveSendCommon):
             mocked_method.assert_not_called()
         self.assertEqual(results['type'], 'ir.actions.act_url')
         self.assertFalse(invoice.sending_data)
-        self.assertRecordValues(invoice, [{'invoice_pdf_report_id': pdf_report.id}])
+        self.assertEqual(invoice.invoice_pdf_report_file.attachment_id, pdf_report.attachment_id)
         invoice_attachments = self.env['ir.attachment'].search([
             ('res_model', '=', invoice._name),
             ('res_id', '=', invoice.id),
@@ -616,7 +656,7 @@ class TestAccountMoveSend(TestAccountMoveSendCommon):
 
         # Only one PDF linked to the invoice.
         invoice_attachments = self.env['ir.attachment'].search([
-            ('name', '=', pdf_report.name),
+            ('name', '=', pdf_report.filename),
             ('res_model', '=', invoice._name),
             ('res_id', '=', invoice.id),
             ('res_field', '=', False),
@@ -658,15 +698,15 @@ class TestAccountMoveSend(TestAccountMoveSendCommon):
         self.assertEqual(results['params']['next']['type'], 'ir.actions.act_window_close')
 
         # Awaiting the CRON.
-        self.assertFalse(invoice1.invoice_pdf_report_id)
-        self.assertFalse(invoice2.invoice_pdf_report_id)
+        self.assertFalse(invoice1.invoice_pdf_report_file)
+        self.assertFalse(invoice2.invoice_pdf_report_file)
         self.assertTrue(invoice1.is_being_sent)
         self.assertTrue(invoice2.is_being_sent)
 
         # Run the CRON.
         with self.enter_registry_test_mode():
             self.env.ref('account.ir_cron_account_move_send').method_direct_trigger()
-        self.assertTrue(invoice1.invoice_pdf_report_id)
+        self.assertTrue(invoice1.invoice_pdf_report_file)
         invoice_attachments = self.env['ir.attachment'].search([
             ('res_model', '=', invoice1._name),
             ('res_id', '=', invoice1.id),
@@ -674,7 +714,7 @@ class TestAccountMoveSend(TestAccountMoveSendCommon):
         ])
         self.assertTrue(self._get_mail_message(invoice1))
         self.assertEqual(len(invoice_attachments), 1)
-        self.assertTrue(invoice2.invoice_pdf_report_id)
+        self.assertTrue(invoice2.invoice_pdf_report_file)
         invoice_attachments = self.env['ir.attachment'].search([
             ('res_model', '=', invoice2._name),
             ('res_id', '=', invoice2.id),
@@ -721,7 +761,7 @@ class TestAccountMoveSend(TestAccountMoveSendCommon):
             ('res_field', '=', 'invoice_pdf_report_file'),
         ])
         self.assertEqual(len(invoice_attachments), 1)
-        self.assertTrue(invoice1.invoice_pdf_report_id)
+        self.assertTrue(invoice1.invoice_pdf_report_file)
         invoice_attachments = self.env['ir.attachment'].search([
             ('res_model', '=', invoice3._name),
             ('res_id', '=', invoice3.id),
@@ -771,6 +811,14 @@ class TestAccountMoveSend(TestAccountMoveSendCommon):
                     {"id": invoice2.id, "name": invoice2.name, "partner_name": "partner_b"},
                 ],
             },
+            "email_missing": {
+                "count": 1,
+                "label": "without email address",
+                "moves": [
+                    {"id": invoice1.id, "name": invoice1.name, "partner_name": "partner_a"},
+                ],
+                "is_error": True,
+            },
         }
 
         self.assertEqual(wizard.summary_data, expected_batch_wizard_result)
@@ -779,10 +827,12 @@ class TestAccountMoveSend(TestAccountMoveSendCommon):
         wizard.action_send_and_print()
         with self.enter_registry_test_mode():
             self.env.ref('account.ir_cron_account_move_send').method_direct_trigger()
-        # invoices are generated, but only partner_b got an email, without raising any errors
-        self.assertTrue(invoice1.invoice_pdf_report_id)
+        # invoices are generated, but only partner_b got an email
+        self.assertTrue(invoice1.invoice_pdf_report_file)
         self.assertFalse(self._get_mail_message(invoice1, limit=None).partner_ids)
-        self.assertTrue(invoice2.invoice_pdf_report_id)
+        # invoice1 has no applicable sending method (missing email), so it is flagged as generated but not sent
+        self.assertIn('Invoice generated but not sent.', self._get_mail_message(invoice1).body)
+        self.assertTrue(invoice2.invoice_pdf_report_file)
         self.assertTrue(self._get_mail_message(invoice2, limit=None).partner_ids)
 
     def test_invoice_multi_cron_disabled_alert(self):
@@ -961,8 +1011,8 @@ class TestAccountMoveSend(TestAccountMoveSendCommon):
         message = self._get_mail_message(invoice)
         self.assertRecordValues(message.attachment_ids.sorted('name'), [
             {
-                'name': invoice.invoice_pdf_report_id.name,
-                'raw': invoice.invoice_pdf_report_id.raw,
+                'name': invoice.invoice_pdf_report_file.filename,
+                'raw': invoice.invoice_pdf_report_file,
             },
             {
                 'name': extra_attachment2.name,
@@ -976,7 +1026,7 @@ class TestAccountMoveSend(TestAccountMoveSendCommon):
 
         # Resend.
         wizard = self.create_send_and_print(invoice, no_invoice_reminder=True, sending_methods=['email'])
-        pdf_report_values['id'] = invoice.invoice_pdf_report_id.id
+        pdf_report_values['id'] = invoice.invoice_pdf_report_file.attachment_id
         self._assert_mail_attachments_widget(wizard, [
             pdf_report_values,
             extra_attachment_values,
@@ -994,8 +1044,8 @@ class TestAccountMoveSend(TestAccountMoveSendCommon):
         message = self._get_mail_message(invoice)
         self.assertRecordValues(message.attachment_ids.sorted('name'), [
             {
-                'name': invoice.invoice_pdf_report_id.name,
-                'raw': invoice.invoice_pdf_report_id.raw,
+                'name': invoice.invoice_pdf_report_file.filename,
+                'raw': invoice.invoice_pdf_report_file,
             },
             {
                 'name': extra_attachment2.name,
@@ -1004,9 +1054,9 @@ class TestAccountMoveSend(TestAccountMoveSendCommon):
         ])
 
         # Manually remove the attachment and check the mail's attachments are not removed.
-        invoice_pdf_report_name = invoice.invoice_pdf_report_id.name
-        invoice_pdf_report_raw = invoice.invoice_pdf_report_id.raw
-        invoice.invoice_pdf_report_id.unlink()
+        invoice_pdf_report_name = invoice.invoice_pdf_report_file.filename
+        invoice_pdf_report_raw = invoice.invoice_pdf_report_file.content
+        invoice.invoice_pdf_report_file = False
         self.assertRecordValues(message.attachment_ids.sorted('name'), [
             {
                 'name': invoice_pdf_report_name,
@@ -1041,7 +1091,7 @@ class TestAccountMoveSend(TestAccountMoveSendCommon):
                 pass
 
         # The PDF is not generated in case of error.
-        self.assertFalse(invoice.invoice_pdf_report_id)
+        self.assertFalse(invoice.invoice_pdf_report_file)
 
     def test_proforma_pdf(self):
         invoice = self.init_invoice("out_invoice", amounts=[1000], post=True)
@@ -1061,7 +1111,7 @@ class TestAccountMoveSend(TestAccountMoveSendCommon):
         self.assertFalse(invoice.sending_data)
 
         # The PDF is not generated but a proforma.
-        self.assertFalse(invoice.invoice_pdf_report_id)
+        self.assertFalse(invoice.invoice_pdf_report_file)
         self.assertEqual(invoice.message_main_attachment_id.name, 'INV_2019_00001_proforma.pdf')
 
     def test_error_but_continue(self):
@@ -1082,8 +1132,8 @@ class TestAccountMoveSend(TestAccountMoveSendCommon):
         self.assertEqual(results['type'], 'ir.actions.act_window_close')
         self.assertFalse(invoice.sending_data)
 
-        # The PDF is generated even in case of error, but invoice_pdf_report_id is not set
-        self.assertFalse(invoice.invoice_pdf_report_id)
+        # The PDF is generated even in case of error, but invoice_pdf_report_file is not set
+        self.assertFalse(invoice.invoice_pdf_report_file)
         self.assertEqual(invoice.message_main_attachment_id.name, 'INV_2019_00001_proforma.pdf')
 
     def test_with_empty_mail_template_single(self):
@@ -1113,8 +1163,8 @@ class TestAccountMoveSend(TestAccountMoveSendCommon):
         with self.enter_registry_test_mode():
             self.env.ref('account.ir_cron_account_move_send').method_direct_trigger()
         # generation defaulted on the generic mail_template and processed successfully
-        self.assertTrue(invoice_1.invoice_pdf_report_id)
-        self.assertTrue(invoice_2.invoice_pdf_report_id)
+        self.assertTrue(invoice_1.invoice_pdf_report_file)
+        self.assertTrue(invoice_2.invoice_pdf_report_file)
 
     def test_with_draft_invoices(self):
         """ Use Send & Print wizard on draft invoice(s) should raise an error. """
@@ -1142,7 +1192,7 @@ class TestAccountMoveSend(TestAccountMoveSendCommon):
             wizard.action_send_and_print(allow_fallback_pdf=True)
 
         # The PDF is generated and linked
-        self.assertTrue(invoice.invoice_pdf_report_id)
+        self.assertTrue(invoice.invoice_pdf_report_file)
         # Not a proforma
         self.assertFalse(self.env['ir.attachment'].sudo().search([
             ('name', '=', invoice._get_invoice_proforma_pdf_report_filename()),
@@ -1164,7 +1214,7 @@ class TestAccountMoveSend(TestAccountMoveSendCommon):
             wizard.action_send_and_print(allow_fallback_pdf=True)
 
         # The PDF is not generated but a proforma.
-        self.assertFalse(invoice.invoice_pdf_report_id)
+        self.assertFalse(invoice.invoice_pdf_report_file)
         self.assertTrue(self.env['ir.attachment'].sudo().search([
             ('name', '=', invoice._get_invoice_proforma_pdf_report_filename()),
         ]))
@@ -1183,11 +1233,11 @@ class TestAccountMoveSend(TestAccountMoveSendCommon):
 
         invoices = invoice_1_1 + invoice_1_2 + invoice_2_1 + invoice_2_2
         invoices = invoices.sudo()  # keep access after flush of the cron
-        self.assertFalse(invoices.invoice_pdf_report_id)
+        self.assertFalse(any(invoice.invoice_pdf_report_file for invoice in invoices))
         self.assertTrue(all(invoice.sending_data for invoice in invoices))
         with self.enter_registry_test_mode():
             self.env.ref('account.ir_cron_account_move_send').method_direct_trigger()
-        self.assertTrue(all(invoice.invoice_pdf_report_id for invoice in invoices))
+        self.assertTrue(all(invoice.invoice_pdf_report_file for invoice in invoices))
         self.assertTrue(all(not invoice.sending_data for invoice in invoices))
 
     def test_cron_notifications(self):
@@ -1257,22 +1307,23 @@ class TestAccountMoveSend(TestAccountMoveSendCommon):
         wizard.action_send_and_print()
         self.assertTrue(invoice.is_move_sent)
         # Revert move to draft
+        # get the attachment here, because button_draft detaches attachments
+        pdf_report = self.env['ir.attachment'].browse(invoice.invoice_pdf_report_file.attachment_id)
         invoice.button_draft()
         self.assertTrue(invoice.is_move_sent)
         # Unlink PDF
-        pdf_report = invoice.invoice_pdf_report_id
         self.assertTrue(pdf_report)
-        invoice.invoice_pdf_report_id.unlink()
+        pdf_report.unlink()
         self.assertTrue(invoice.is_move_sent)
 
     def test_no_sending_method_selected(self):
         invoice = self.init_invoice("out_invoice", amounts=[1000], post=True)
-        self.assertFalse(invoice.invoice_pdf_report_id)
+        self.assertFalse(invoice.invoice_pdf_report_file)
         wizard = self.create_send_and_print(invoice, sending_methods=[])
         self.assertFalse(wizard.sending_methods)
         wizard.action_send_and_print()
         self.assertTrue(invoice.is_move_sent)
-        self.assertTrue(invoice.invoice_pdf_report_id)
+        self.assertTrue(invoice.invoice_pdf_report_file)
 
     def test_get_sending_settings(self):
         invoice = self.init_invoice("out_invoice", amounts=[1000], post=True)
@@ -1389,12 +1440,10 @@ class TestAccountMoveSend(TestAccountMoveSendCommon):
 
         for call in patched_send_mail.call_args_list:
             attachments_data = call.kwargs.get('email_values', {}).get('attachment_ids', [])
-            self.assertTrue(invoice.invoice_pdf_report_id)
+            self.assertTrue(invoice.invoice_pdf_report_file)
             self.assertEqual(len(attachments_data), 1)
-            self.assertRecordValues(invoice.invoice_pdf_report_id, [{
-                'name': attachments_data[0][2]['name'],
-                'raw': attachments_data[0][2]['raw'],
-            }])
+            self.assertEqual(invoice.invoice_pdf_report_file.filename, attachments_data[0][2]['name'])
+            self.assertEqual(invoice.invoice_pdf_report_file.content, bytes(attachments_data[0][2]['raw']))
 
     def test_invoice_send_reply_to_persistence(self):
         """ Test that the reply_to set on the mail template is correctly
@@ -1415,3 +1464,104 @@ class TestAccountMoveSend(TestAccountMoveSendCommon):
 
         message = self._get_mail_message(invoice)
         self.assertEqual(message.reply_to, custom_reply_to)
+
+    @contextmanager
+    def _send_after_commit(self):
+        """ Allow the sending to be postponed after commit, and run the post-commit hooks when leaving.
+        Everything happens in registry test mode: the cursor opened by the hook is a TestCursor on top of
+        the test cursor, so its commit only releases a savepoint and nothing is ever committed for real.
+        """
+        with (
+            self.enter_registry_test_mode(),
+            patch.object(self.registry['account.move'], '_can_commit', return_value=True),
+        ):
+            yield
+            self.env.flush_all()  # as done by the commit
+            self.env.cr.postcommit.run()
+
+    def test_generate_and_send_invoices_post_commit(self):
+        """ The invoice must only be sent once the current transaction is committed,
+        in a new cursor, with all the records given as arguments bound to that cursor. """
+        invoice = self.init_invoice("out_invoice", amounts=[1000], post=True)
+        template = self.env.ref('account.email_template_edi_invoice').copy({'subject': "Sent after commit"}).sudo()
+
+        AccountMoveSend = self.registry['account.move.send']
+        generate_and_send_invoices = AccountMoveSend._generate_and_send_invoices
+        calls = []
+
+        def spy(self, moves, **kwargs):
+            calls.append((self, moves, kwargs))
+            return generate_and_send_invoices(self, moves, **kwargs)
+
+        with patch.object(AccountMoveSend, '_generate_and_send_invoices', spy), self._send_after_commit():
+            self.env['account.move.send']._generate_and_send_invoices_post_commit(
+                invoice,
+                sending_methods=['email'],
+                mail_template=template,
+            )
+            self.assertFalse(calls, "Nothing should be sent before the commit")
+            self.assertFalse(invoice.invoice_pdf_report_file)
+            self.assertFalse(invoice.is_move_sent)
+            self.assertTrue(invoice.sending_data, "The invoice must be flagged for the cron in the current transaction")
+
+        self.assertEqual(len(calls), 1)
+        send, moves, kwargs = calls[0]
+        self.assertEqual(moves, invoice)
+        self.assertEqual(kwargs['mail_template'], template)
+        new_cr = send.env.cr
+        self.assertIsInstance(new_cr, TestCursor)
+        self.assertNotEqual(self.env.cr, new_cr)
+        self.assertIs(moves.env.cr, new_cr)
+        self.assertIs(kwargs['mail_template'].env.cr, new_cr)
+        self.assertTrue(kwargs['mail_template'].env.su, "The sudo flag must be kept on the new cursor")
+
+        self.env.invalidate_all()
+        self.assertTrue(invoice.invoice_pdf_report_file)
+        self.assertTrue(invoice.message_ids.filtered(lambda m: m.subject == "Sent after commit"))
+        self.assertTrue(invoice.is_move_sent)
+        self.assertFalse(invoice.sending_data)
+
+    def test_generate_and_send_invoices_post_commit_error(self):
+        """ An error while sending after the commit must be logged and rolled back,
+        not raised: the transaction that triggered the sending is already committed.
+        The invoice is left to the sending cron. """
+        invoice = self.init_invoice("out_invoice", amounts=[1000], post=True)
+
+        def failing_hook(self, invoice, invoice_data):
+            invoice.ref = "Should be rolled back"
+            raise ValueError("Sending failed")
+
+        with (
+            self.assertLogs('odoo.addons.account.tools.after_commit', level='ERROR'),
+            patch.object(self.registry['account.move.send'], '_hook_invoice_document_before_pdf_report_render', failing_hook),
+            self._send_after_commit(),
+        ):
+            self.env['account.move.send']._generate_and_send_invoices_post_commit(invoice, sending_methods=['email'])
+
+        self.env.invalidate_all()
+        self.assertFalse(invoice.ref)
+        self.assertFalse(invoice.invoice_pdf_report_file)
+        self.assertFalse(invoice.is_move_sent)
+        self.assertTrue(invoice.sending_data)
+
+    def test_generate_and_send_invoices_post_commit_locked(self):
+        """ An invoice locked by another transaction is not sent after the commit,
+        but left to the sending cron. """
+        invoice = self.init_invoice("out_invoice", amounts=[1000], post=True)
+
+        with (
+            patch.object(self.registry['account.move'], 'try_lock_for_update', lambda self, **kwargs: self.browse()),
+            self._send_after_commit(),
+        ):
+            self.env['account.move.send']._generate_and_send_invoices_post_commit(invoice, sending_methods=['email'])
+
+        self.env.invalidate_all()
+        self.assertFalse(invoice.invoice_pdf_report_file)
+        self.assertFalse(invoice.is_move_sent)
+        self.assertTrue(invoice.sending_data)
+
+        with self.enter_registry_test_mode():
+            self.env.ref('account.ir_cron_account_move_send').method_direct_trigger()
+        self.assertTrue(invoice.invoice_pdf_report_file)
+        self.assertTrue(invoice.is_move_sent)
+        self.assertFalse(invoice.sending_data)

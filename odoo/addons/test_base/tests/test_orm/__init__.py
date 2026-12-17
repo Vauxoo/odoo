@@ -16,6 +16,7 @@ from . import (
     test_domain,
     test_domain_expression,
     test_fields,
+    test_id_column_type,
     test_index_method,
     test_indexed_translation,
     test_inherits,
@@ -43,5 +44,6 @@ from . import (
     test_timeit,
     test_transactions,
     # test_uninstall  # TODO: Cannot be handled by the runbot. Makes Odoo loop forever when done during an installation.
+    test_unlink,
     test_views,
 )

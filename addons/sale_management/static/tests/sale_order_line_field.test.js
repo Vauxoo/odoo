@@ -28,7 +28,6 @@ class SaleOrderLine extends saleManagementModels.SaleOrderLine {
     price_total = fields.Float({ default: 3.00 });
     price_subtotal = fields.Float({ default: 3.50 });
     product_uom_qty = fields.Float({ default: 1.00 });
-    section_qty = fields.Float({ default: 0.00 });
 
     _records = [
         { id: 1, name: "r1", sequence: 1 },
@@ -153,6 +152,13 @@ class SaleOrder extends saleManagementModels.SaleOrder {
                                 invisible="display_type not in ('line_section', 'line_subsection')"
                             />
                         </column>
+                        <column name="sol_uom">
+                            <field name="product_uom_id" invisible="display_type"/>
+                            <field
+                                name="section_uom_id"
+                                invisible="display_type not in ('line_section', 'line_subsection')"
+                            />
+                        </column>
                         <field name="price_unit"/>
                         <field name="price_total"/>
                         <field name="price_subtotal"/>
@@ -167,7 +173,12 @@ class SaleOrder extends saleManagementModels.SaleOrder {
     };
 }
 
-defineModels({ ...saleManagementModels, SaleOrderLine, SaleOrder, AccountFiscalPosition });
+defineModels({
+    ...saleManagementModels,
+    SaleOrderLine,
+    SaleOrder,
+    AccountFiscalPosition,
+});
 
 const EXPECTED_LINE_RECORDS = [
     "r1",
@@ -460,6 +471,7 @@ test("Selecting a section template should append its section and lines to the or
 
     await contains("button:contains(Add Section)").click();
     expect(".o_section_templates_dropdown").toBeVisible();
+    expect(".o_section_templates_dropdown .o-dropdown-item:contains(Search more...)").toHaveCount(0);
 
     await contains("span.o-dropdown-item:contains(Section Template 1)").click();
     expect(queryAllTexts(".o_data_row td[name=product_and_description]")).toEqual([
@@ -470,49 +482,23 @@ test("Selecting a section template should append its section and lines to the or
     ]);
 });
 
-test("Editing a subsection's quantity applies the ratio to its line and recomputes its price", async () => {
-    SaleOrderLine._records.find(record => record.name === "Sec3-sub2").section_qty = 2;
-    SaleOrderLine._records.find(record => record.name === "Sec3-sub2-r1").product_uom_qty = 3;
-
-    onRpc("batch_onchange_sol", ({ args }) => {
-        expect.step("batch_onchange_sol");
-        const [sectionLinesData] = args;
-
-        expect(Object.keys(sectionLinesData)).toEqual(["11"], {
-            message: "Only the subsection's own line should be part of the batch onchange call",
-        });
-        expect(sectionLinesData[11].changes.product_uom_qty).toEqual(6, {
-            message: "Sec3-sub2-r1's quantity should be doubled (ratio 4/2 applied to the subsection)",
-        });
-
-        return { 11: { price_subtotal: 42 } };
-    });
-
-    onRpc("web_save", ({ args }) => {
-        expect.step("web_save");
-        const commands = args[1].order_line;
-
-        expect(commands.find(c => c[1] === 10)[2]).toEqual({ section_qty: 4 }, {
-            message: "The subsection's own quantity change should be saved",
-        });
-        expect(commands.find(c => c[1] === 11)[2]).toEqual({ product_uom_qty: 6, price_subtotal: 42 }, {
-            message: "Its line's quantity and recomputed price should both be saved",
-        });
-    });
-
+test.tags("desktop");
+test("Search more section templates when there are more than 9 templates", async () => {
+    saleManagementModels.SaleOrderTemplate._records = [...Array(11).keys()].map((index) => ({
+        id: index + 1,
+        name: `Section Template ${index + 1}`,
+        template_type: "section",
+        user_has_access: true,
+    }));
     await mountView({
         type: "form",
         resModel: "sale.order",
         resId: 1,
     });
 
-    expect(queryAllTexts(".o_data_row td[name=product_and_description]")).toEqual(
-        EXPECTED_LINE_RECORDS
-    );
+    await contains("button:contains(Add Section)").click();
+    expect(".o_section_templates_dropdown .o-dropdown-item:not(.text-action)").toHaveCount(9);
 
-    await contains(".o_data_row:contains(Sec3-sub2):first [name=product_and_description]").click();
-    await contains(".o_selected_row [name=section_qty] input", { visible: false }).edit("4");
-    await clickSave();
-
-    expect.verifySteps(["batch_onchange_sol", "web_save"]);
+    await contains(".o_section_templates_dropdown .o-dropdown-item:contains(Search more...)").click();
+    expect(".o_dialog .o_data_row").toHaveCount(11);
 });

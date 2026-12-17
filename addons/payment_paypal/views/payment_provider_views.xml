@@ -117,6 +117,19 @@
                     />
                 </div>
             </group>
+            <group name="provider_options" position="inside">
+                <field
+                    name="paypal_is_3ds_required"
+                    invisible="code != 'paypal'"
+                    groups="base.group_no_one"
+                />
+            </group>
+            <xpath
+                expr="//field[@name='primary_payment_method_ids']/list/field[@name='active']"
+                position="attributes"
+            >
+                <attribute name="widget">paypal_apple_pay_toggle</attribute>
+            </xpath>
         </field>
     </record>
 

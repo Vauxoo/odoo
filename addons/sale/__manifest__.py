@@ -12,6 +12,7 @@ This module contains all the common features of Sales Management and eCommerce.
         "sales_team",
         "account_payment",  # -> account, payment, portal
         "utm",
+        "web_tutorial",
     ],
     "data": [
         "security/res_groups.xml",
@@ -48,14 +49,18 @@ This module contains all the common features of Sales Management and eCommerce.
         "views/utm_campaign_views.xml",
         "views/sale_menus.xml",  # Last because referencing actions defined in previous files,
         "security/ir.access.csv",
+        "data/sale_tutorial.xml",
     ],
-    "demo": ["data/product_demo.xml", "data/sale_demo.xml"],
+    "demo": [
+        "data/product_demo.xml",
+        "data/product_pricelist_demo.xml",
+        "data/sale_demo.xml",
+    ],
     "assets": {
         "web.assets_backend": [
             "sale/static/src/scss/sale_onboarding.css",
-            "sale/static/src/scss/services_and_material.scss",
+            "sale/static/src/scss/services_and_material.css",
             "sale/static/src/js/badge_extra_price/*",
-            "sale/static/src/js/sale_action_helper/*",
             "sale/static/src/js/combo_configurator_dialog/*",
             "sale/static/src/scss/sale_order_line_kanban.css",
             "sale/static/src/js/discount_menu_widget.js",
@@ -87,16 +92,16 @@ This module contains all the common features of Sales Management and eCommerce.
             "sale/static/src/js/sale_label_text/*",
             "sale/static/src/js/date_filter_button/**/*",
             "sale/static/src/js/dashboard/**/*",
-            ("remove", "sale/static/src/js/dashboard/**/*.dark.scss"),
+            ("remove", "sale/static/src/js/dashboard/**/*.dark.css"),
             "sale/static/src/views/**/*",
         ],
         "web.assets_web_dark": [
-            "sale/static/src/js/dashboard/**/*.dark.scss",
+            "sale/static/src/js/dashboard/**/*.dark.css",
             "sale/static/src/scss/services_and_material.dark.css",
         ],
         "web.assets_frontend": [
             "sale/static/src/interactions/**/*",
-            "sale/static/src/scss/sale_portal.scss",
+            "sale/static/src/scss/sale_portal.css",
         ],
         "web.assets_tests": [
             "sale/static/tests/tours/**/*",

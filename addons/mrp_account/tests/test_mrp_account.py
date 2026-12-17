@@ -1,6 +1,7 @@
 # Part of Odoo. See LICENSE file for full copyright and licensing details.
 
 from datetime import timedelta
+from freezegun import freeze_time
 
 from odoo.addons.mrp.tests.common import TestMrpCommon
 from odoo.addons.mrp_account.tests.common import TestBomPriceCommon, TestBomPriceOperationCommon
@@ -170,10 +171,80 @@ class TestMrpAccount(TestBomPriceCommon, TestMrpCommon):
         self.assertEqual(productB_debit_line.account_id, self.account_stock_valuation)
         self.assertEqual(productB_credit_line.account_id, self.account_production)
 
+    def test_cost_of_production_account_follows_inventory_valuation(self):
+        """ The company Cost of Production account is prefilled when switching to
+        perpetual valuation and emptied when switching back to periodic. """
+        company = self.company.sudo()  # setup master-data
+        default_account = self.env['account.chart.template'].with_company(company).ref('cost_of_production')
+        custom_account = self.env['account.account'].sudo().create({
+            'name': 'Custom Cost of Production',
+            'code': '100103',
+            'account_type': 'asset_current',
+        })
+
+        company.inventory_valuation = 'periodic'
+        self.assertFalse(company.account_cost_of_production_account_id)
+
+        company.inventory_valuation = 'real_time'
+        self.assertEqual(company.account_cost_of_production_account_id, default_account)
+
+        # A custom account is kept as long as the valuation doesn't change
+        company.account_cost_of_production_account_id = custom_account
+        company.inventory_valuation = 'real_time'
+        self.assertEqual(company.account_cost_of_production_account_id, custom_account)
+
+        company.inventory_valuation = 'periodic'
+        self.assertFalse(company.account_cost_of_production_account_id)
+
+        # Writing both at once respects the given account
+        company.write({'inventory_valuation': 'real_time', 'account_cost_of_production_account_id': custom_account.id})
+        self.assertEqual(company.account_cost_of_production_account_id, custom_account)
+
+    def test_cost_of_production_account_location_priority(self):
+        """ Production locations without a valuation account fall back on the
+        company Cost of Production account, the location account has priority. """
+        company_account = self.env['account.account'].sudo().create({
+            'name': 'Company Cost of Production',
+            'code': '100104',
+            'account_type': 'asset_current',
+        })
+        self.company.sudo().account_cost_of_production_account_id = company_account  # setup master-data
+        production_locations = self.env['stock.location'].sudo().search([
+            ('usage', '=', 'production'), ('company_id', '=', self.company.id),
+        ])
+
+        # Location account set: it takes priority over the company one
+        production = self._create_mo(self.bom_1, 1)
+        production.button_mark_done()
+        finished_aml = production.move_finished_ids.account_move_id.line_ids
+        self.assertIn(self.account_production, finished_aml.account_id)
+        self.assertNotIn(company_account, finished_aml.account_id)
+
+        # No location account: the company one is used
+        production_locations.valuation_account_id = False
+        production = self._create_mo(self.bom_1, 1)
+        production.button_mark_done()
+        finished_aml = production.move_finished_ids.account_move_id.line_ids
+        component_aml = production.move_raw_ids.account_move_id.line_ids
+        self.assertIn(company_account, finished_aml.account_id)
+        self.assertNotIn(self.account_production, finished_aml.account_id)
+        self.assertIn(company_account, component_aml.account_id)
+
+        # And the stock valuation report shows the Cost of Production section
+        report_data = self.env['account.stock.valuation.report']._get_report_data(date=fields.Datetime.now())
+        self.assertIn('cost_of_production', report_data)
+
     def test_mrp_user_without_account_permissions_can_create_bom(self):
         mrp_user = new_test_user(self.env['res.users'].sudo().env, 'temp_mrp_user', 'mrp.group_mrp_user')  # setup master-data: user creation
         mo_1 = self._create_mo(self.bom_1, 1)
-        mo_1.with_user(mrp_user).button_mark_done()
+        with freeze_time(fields.Datetime.now() - timedelta(days=2), auto_tick_seconds=1):
+            mo_1.with_user(mrp_user).button_mark_done()
+
+        # Value change on a locked entry by a non-accounting user creates a correction entry
+        self.env.company.sudo().fiscalyear_lock_date = fields.Date.today() - timedelta(days=1)  # setup master-data
+        mo_1.move_finished_ids.value += 10
+        mo_1.move_finished_ids.with_user(mrp_user)._update_accounting_entries()
+        self.assertEqual(sum(mo_1.move_finished_ids.sudo().invoice_line_ids.mapped('debit')), mo_1.move_finished_ids.value)
 
     def test_delivery_validate_after_product_converted_to_kit(self):
         """
@@ -213,6 +284,51 @@ class TestMrpAccount(TestBomPriceCommon, TestMrpCommon):
             {'debit':  0.0, 'credit':  50.0},
             {'debit':  50.0, 'credit':  0.0},
         ])
+
+    def test_bom_and_mo_overview_extra_cost_with_byproduct(self):
+        """ Test that BoM and MO overviews split the extra cost between the finished
+        product and by-products according to their configured cost shares.
+        """
+        self.bom_2.sudo().write({
+            'type': 'normal',
+            'extra_cost': 100,
+            'byproduct_ids': [Command.create({
+                'product_id': self.screw.id,
+                'cost_share': 20,
+            })],
+        })
+        # Total cost including extra cost is 5725, split 80/20 between the finished product and by-product.
+        bom_data = self.env['report.mrp.report_bom_structure']._get_report_data(self.bom_2.id)['lines']
+        self.assertEqual(bom_data['bom_cost'], 4580)
+        self.assertEqual(bom_data['byproducts'][0]['bom_cost'], 1145)
+
+        mo = self._create_mo(self.bom_2, 1)
+        mo.button_mark_done()
+        mo_data = self.env['report.mrp.report_mo_overview'].get_report_values(mo.id)['data']
+        self.assertEqual(mo_data['summary']['mo_cost'], 4580)
+        self.assertEqual(mo_data['extras']['total_mo_cost'], 5725)
+        self.assertEqual(mo_data['byproducts']['summary']['mo_cost'], 1145)
+
+    def test_compute_price_from_bom_extra_cost_per_unit(self):
+        """ The BoM extra cost is a cost per manufactured unit: computing the product
+        cost from a BoM producing several units must add it once per unit, like the
+        manufacturing order valuation does. """
+        product = self._create_product('Batch Product', 0, quantity=0, category=self.category_fifo_auto)
+        bom = self.Bom.sudo().create({
+            'product_id': product.id,
+            'product_tmpl_id': product.product_tmpl_id.id,
+            'product_qty': 10,
+            'type': 'normal',
+            'extra_cost': 5,
+            'bom_line_ids': [Command.create({'product_id': self.screw.id, 'product_qty': 10})],
+        })
+        # 10 screws at 10 for 10 units + 5 of extra cost per unit -> 15 per unit
+        product.sudo().button_bom_cost()
+        self.assertEqual(product.standard_price, 15)
+
+        mo = self._create_mo(bom, 10)
+        mo.button_mark_done()
+        self.assertEqual(mo.move_finished_ids.value, 150)
 
     def test_mo_overview_comp_different_uom(self):
         """ Test that the overview takes into account the uom of the component in the price computation
@@ -280,9 +396,9 @@ class TestMrpAccount(TestBomPriceCommon, TestMrpCommon):
     def test_merge_then_qty_change_avco_prices_finished_moves(self):
         """ Same scenario as mrp's test_merge_then_qty_change_no_double_production
         but with an AVCO product: an order left with two finished moves for its
-        product must be priced without raising Expected singleton in _cal_price."""
+        product must allocate its production cost across both moves."""
         mo, _bom, product, component_1, component_2 = self.generate_mo(qty_final=30, qty_base_1=1, qty_base_2=1)
-        # AVCO so that _cal_price prices the finished moves (and would ensure_one).
+        # AVCO so that the production cost values the finished moves.
         product.categ_id = self.category_avco  # setup master-data
         self.assertEqual(product.cost_method, 'average')
         # 1 x component_1 + 1 x component_2 = 17.50 per produced unit.
@@ -309,8 +425,28 @@ class TestMrpAccount(TestBomPriceCommon, TestMrpCommon):
         finished_moves = sibling_mo.move_finished_ids.filtered(lambda m: m.product_id == product)
         self.assertEqual(sibling_mo.state, 'done')
         self.assertEqual(sum(finished_moves.mapped('quantity')), 15.0)
-        # Both finished_moves moves must carry the same, correct unit cost.
-        self.assertEqual(finished_moves.mapped('price_unit'), [17.50, 17.50])
+        # Both finished moves must carry the same, correct unit valuation.
+        self.assertEqual([move._get_price_unit() for move in finished_moves], [17.50, 17.50])
+
+    def test_finished_product_cannot_be_own_byproduct(self):
+        """ A duplicate stock move for the MO's own finished product on `move_finished_ids`
+        must not crash the MO Overview report: it must still compute a unit cost.
+        """
+        mo = self._create_mo(self.bom_1, 1)
+        mo.button_mark_done()
+        mo.action_toggle_is_locked()
+        self.assertEqual(mo.state, 'done')
+        self.env['stock.move'].create({
+            'product_id': mo.product_id.id,
+            'uom_id': mo.product_id.uom_id.id,
+            'quantity': 1.0,
+            'location_id': mo.production_location_id.id,
+            'location_dest_id': mo.location_dest_id.id,
+            'production_id': mo.id,
+        })
+        self.assertEqual(len(mo.move_finished_ids.filtered(lambda m: m.product_id == mo.product_id)), 2)
+        overview = self.env['report.mrp.report_mo_overview'].get_report_values(mo.id)
+        self.assertEqual(overview['data']['summary']['unit_cost'], 718.75)
 
 
 class TestMrpAccountWorkorder(TestBomPriceOperationCommon):
@@ -440,7 +576,7 @@ class TestMrpAccountWorkorder(TestBomPriceOperationCommon):
         mo_form.qty_producing = mo.product_qty
         mo = mo_form.save()
         now = fields.Datetime.now()
-        workorder = mo.workorder_ids[0]
+        workorder = mo.workorder_ids.filtered('move_raw_ids')[0]
         self.env['mrp.workcenter.productivity'].create({
             'workcenter_id': self.workcenter.id,
             'workorder_id': workorder.id,
@@ -545,6 +681,84 @@ class TestMrpAccountWorkorder(TestBomPriceOperationCommon):
             {'account_id': self.account_stock_valuation.id, 'debit': 0.0, 'credit': 0.0},
             {'account_id': self.env.company.account_production_wip_overhead_account_id.id, 'debit': 0.0, 'credit': 0.0},
             {'account_id': self.env.company.account_production_wip_account_id.id, 'debit': 0.0, 'credit': 0.0},
+        ])
+
+    def test_wip_accounting_of_extra_cost(self):
+        """ Test that posting a WIP accounting entry with extra costs works as expected.
+        """
+        self.bom_1.sudo().write({'extra_cost': 10})
+        mo = self._create_mo(self.bom_1, 1)
+        mo.qty_producing = mo.product_qty
+        wizard = Form(self.env['mrp.account.wip.accounting'].with_context({'active_ids': [mo.id]}))
+        wizard.save().confirm()
+        wip_entries = self.env['account.move'].search([('ref', 'ilike', 'WIP - ' + mo.name)], limit=2)
+        self.assertEqual(len(wip_entries), 2, "Should be 2 journal entries: 1 for the WIP accounting + 1 for its reversal")
+        self.assertEqual(wip_entries[0].wip_production_count, 1, "WIP MO should be linked to entry")
+        self.assertEqual(len(wip_entries.line_ids), 6, "Should be 3 lines per journal entry: 1 for 'Component Value', 1 for '(WO) overhead', 1 for WIP")
+        self.assertRecordValues(wip_entries.line_ids, [
+            {'account_id': self.account_stock_valuation.id, 'debit': 0.0, 'credit': 0.0},
+            {'account_id': self.env.company.account_production_wip_overhead_account_id.id, 'debit': 10.0, 'credit': 0.0},
+            {'account_id': self.env.company.account_production_wip_account_id.id, 'debit': 0.0, 'credit': 10.0},
+            {'account_id': self.account_stock_valuation.id, 'debit': 0.0, 'credit': 0.0},
+            {'account_id': self.env.company.account_production_wip_overhead_account_id.id, 'debit': 0.0, 'credit': 10.0},
+            {'account_id': self.env.company.account_production_wip_account_id.id, 'debit': 10.0, 'credit': 0.0},
+        ])
+
+    def test_wip_component_different_valuation_accounts(self):
+        """ Check that the WIP account move lines target the valuation account of the components"""
+        account_comp_valuation = self.env['account.account'].create({
+            'name': 'Component Stock Valuation',
+            'code': '100112',
+            'account_type': 'asset_current',
+        })
+        category_specific = self.category_standard_auto.copy({
+            'name': 'Standard Auto - specific valuation account',
+            'property_stock_valuation_account_id': account_comp_valuation.id,
+        })
+        finished = self._create_product('Finished', 0, quantity=0, category=self.category_standard_auto)
+        comp_1 = self._create_product('Comp 1', 10, category=category_specific)
+        comp_2 = self._create_product('Comp 2', 20, category=self.category_standard_auto)
+        bom = self.env['mrp.bom'].sudo().create({
+            'product_id': finished.id,
+            'product_tmpl_id': finished.product_tmpl_id.id,
+            'product_qty': 1,
+            'bom_line_ids': [
+                Command.create({'product_id': comp_1.id, 'product_qty': 1}),
+                Command.create({'product_id': comp_2.id, 'product_qty': 1}),
+            ],
+        })
+        # create MO, produce partially and confirm WIP wizard
+        mo = self._create_mo(bom, 10)
+        mo = self._produce(mo, quantity=4)
+        mo.move_raw_ids.picked = True
+
+        wizard = Form(self.env['mrp.account.wip.accounting'].with_context({'active_ids': [mo.id]}))
+        wizard.save().confirm()
+        wip_entry = self.env['account.move'].search([
+            ('ref', 'ilike', 'WIP - ' + mo.name),
+            ('reversed_entry_id', '=', False),
+        ])
+        # we check the WIP entry
+        self.assertEqual(len(wip_entry), 1)
+        self.assertEqual(len(wip_entry.line_ids), 4, "2 'Component Value' lines (1 per valuation account) + overhead + WIP")
+        self.assertRecordValues(wip_entry.line_ids.sorted('balance'), [
+            {'account_id': self.account_stock_valuation.id, 'debit': 0.0, 'credit': 80.0},
+            {'account_id': account_comp_valuation.id, 'debit': 0.0, 'credit': 40.0},
+            {'account_id': self.env.company.account_production_wip_overhead_account_id.id, 'debit': 0.0, 'credit': 0.0},
+            {'account_id': self.env.company.account_production_wip_account_id.id, 'debit': 120.0, 'credit': 0.0},
+        ])
+        # we also check the reverse WIP entry
+        reverse_wip_entry = self.env['account.move'].search([
+            ('ref', 'ilike', 'WIP - ' + mo.name),
+            ('reversed_entry_id', '=', wip_entry.id),
+        ])
+        self.assertEqual(len(reverse_wip_entry), 1)
+        self.assertEqual(len(reverse_wip_entry.line_ids), 4, "2 'Component Value' lines (1 per valuation account) + overhead + WIP")
+        self.assertRecordValues(reverse_wip_entry.line_ids.sorted('balance'), [
+            {'account_id': self.env.company.account_production_wip_account_id.id, 'debit': 0.0, 'credit': 120.0},
+            {'account_id': self.env.company.account_production_wip_overhead_account_id.id, 'debit': 0.0, 'credit': 0.0},
+            {'account_id': account_comp_valuation.id, 'debit': 40.0, 'credit': 0.0},
+            {'account_id': self.account_stock_valuation.id, 'debit': 80.0, 'credit': 0.0},
         ])
 
     def test_labor_cost_balancing(self):
@@ -694,5 +908,6 @@ class TestMrpAccountWorkorder(TestBomPriceOperationCommon):
         mo_1 = self._create_mo(self.bom_1, 1)
 
         mo_1.workorder_ids[0].workcenter_id.analytic_distribution = {str(wc_analytic_account.id): 100.0}
-        mo_1.with_user(mrp_user).button_mark_done()
+        with freeze_time(fields.Datetime.now(), auto_tick_seconds=1):
+            mo_1.with_user(mrp_user).button_mark_done()
         self.assertEqual(mo_1.state, 'done')

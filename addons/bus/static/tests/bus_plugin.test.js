@@ -213,6 +213,20 @@ test("pass last notification id on initialization", async () => {
     await expect.waitForSteps([`BUS:INITIALIZE_CONNECTION - 1`]);
 });
 
+test("force update channels from a given notification id", async () => {
+    onWebsocketEvent("subscribe", ({ last }) => expect.step(`subscribe - last ${last}`));
+    await makeTestApp({ forceNew: true });
+    const env = getMockEnv();
+    startBusService();
+    await expect.waitForSteps(["subscribe - last 0"]);
+    MockServer.env["bus.bus"]._sendone("broadcast", "notifType", "alpha");
+    MockServer.env["bus.bus"]._sendone("broadcast", "notifType", "beta");
+    await waitNotifications([env, "notifType", "alpha"], [env, "notifType", "beta"]);
+    getService(BusPlugin).forceUpdateChannels({ fromId: 1 });
+    getService(BusPlugin).forceUpdateChannels({ fromId: 2 });
+    await expect.waitForSteps(["subscribe - last 1"]);
+});
+
 test("websocket disconnects when user logs out", async () => {
     addBusServiceListeners(
         ["BUS:CONNECT", () => expect.step("BUS:CONNECT")],
@@ -276,6 +290,24 @@ test("disconnect on offline, re-connect on online", async () => {
     await expect.waitForSteps(["BUS:DISCONNECT"]);
     manuallyDispatchProgrammaticEvent(window, "online");
     await expect.waitForSteps(["online"]);
+    await runAllTimers();
+    await expect.waitForSteps(["BUS:CONNECT"]);
+});
+
+test("listener added with once is called on the first connection only", async () => {
+    addBusServiceListeners(
+        ["BUS:CONNECT", () => expect.step("BUS:CONNECT")],
+        ["BUS:DISCONNECT", () => expect.step("BUS:DISCONNECT")]
+    );
+    await makeTestApp();
+    getService(BusPlugin).addEventListener("BUS:CONNECT", () => expect.step("once"), {
+        once: true,
+    });
+    startBusService();
+    await expect.waitForSteps(["BUS:CONNECT", "once"]);
+    manuallyDispatchProgrammaticEvent(window, "offline");
+    await expect.waitForSteps(["BUS:DISCONNECT"]);
+    manuallyDispatchProgrammaticEvent(window, "online");
     await runAllTimers();
     await expect.waitForSteps(["BUS:CONNECT"]);
 });

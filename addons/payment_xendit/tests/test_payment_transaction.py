@@ -81,7 +81,9 @@ class TestPaymentTransaction(PaymentHttpCommon, XenditCommon):
         self.reference = "tx1"
         tx = self._create_transaction(flow="redirect")
         return_url = self._build_url(XenditController._return_url)
-        access_token = self._generate_test_access_token(tx.reference, tx.amount)
+        access_token = self._generate_test_access_token(
+            tx.id, tx.amount, scope="payment_xendit-return"
+        )
         success_url_params = url_encode({
             "tx_ref": tx.reference,
             "access_token": access_token,
@@ -123,7 +125,7 @@ class TestPaymentTransaction(PaymentHttpCommon, XenditCommon):
                 "cancel_return_url": return_url,
                 "allowed_payment_channels": [self.payment_method_code.upper()],
                 "currency": tx.currency_id.name,
-                "country": tx.partner_id.country_id.code,
+                "country": "ID",
             },
         )
 
@@ -321,7 +323,7 @@ class TestPaymentTransaction(PaymentHttpCommon, XenditCommon):
             {
                 "reference_id": tx.reference,
                 "type": "PAY",
-                "country": tx.partner_id.country_id.code,
+                "country": "ID",
                 "currency": "IDR",
                 "request_amount": 1000,
                 "capture_method": "AUTOMATIC",
@@ -353,7 +355,7 @@ class TestPaymentTransaction(PaymentHttpCommon, XenditCommon):
             tx._xendit_create_token_charge("pt-token123", "card")
         channel_properties = mock_req.call_args.kwargs["json"]["channel_properties"]
         self.assertEqual(channel_properties["failure_return_url"], return_url)
-        token = self._generate_test_access_token(tx.reference, tx.amount)
+        token = self._generate_test_access_token(tx.id, tx.amount, scope="payment_xendit-return")
         self.assertEqual(
             channel_properties["success_return_url"],
             f"{return_url}?{url_encode({'tx_ref': tx.reference, 'access_token': token, 'success': 'true'})}",

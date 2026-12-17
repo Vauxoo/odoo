@@ -73,7 +73,7 @@ export class GeneratePrinterData {
                     category_name: productCat.name,
                     total_quantity: productCat.qty,
                     products: productsList,
-                    total: this.formatCurrency(productCat.total),
+                    total: this.formatCurrency(productCat.total_paid),
                 });
             }
 
@@ -168,6 +168,7 @@ export class GeneratePrinterData {
             subtotal_amount: this.formatCurrency(data.taxDetails.base_amount_currency),
             taxes: data.taxDetails.subtotals[0]?.tax_groups?.map((tax) => ({
                 name: tax.group_name,
+                label: tax.group_label,
                 amount: this.formatCurrency(tax.tax_amount),
                 amount_base: this.formatCurrency(tax.base_amount_currency),
             })),
@@ -182,14 +183,18 @@ export class GeneratePrinterData {
     }
 
     generateLineData() {
-        return this.order.lines.map((line) => {
+        return this.order.getOrderlines().map((line) => {
             const productData = { ...line.product_id.raw };
             productData.display_name = line.getFullProductName();
             return {
                 ...line.raw,
                 product_data: productData,
                 product_uom_name: line.product_id.uom_id?.name || "",
-                unit_price: line.currencyDisplayPriceUnit,
+                tax_group_labels: line.taxGroupLabels,
+                unit_price:
+                    line.combo_line_ids.length && line.qty
+                        ? formatCurrency(line.displayPrice / Math.abs(line.qty), line.currency.id)
+                        : line.currencyDisplayPriceUnit,
                 product_unit_price: line.product_id.displayPriceUnit,
                 price_subtotal_incl: line.currencyDisplayPrice,
                 is_service_fee_line: line.isServiceFeeLine(),
@@ -200,11 +205,13 @@ export class GeneratePrinterData {
     }
 
     generatePaymentData() {
-        return this.order.payment_ids.map((line) => ({
-            ...line.raw,
-            payment_method_data: { name: line.payment_method_id?.name || "" },
-            amount: this.formatCurrency(line.amount, line.currency),
-        }));
+        return this.order.payment_ids
+            .filter((line) => !line.is_change)
+            .map((line) => ({
+                ...line.raw,
+                payment_method_data: { name: line.payment_method_id?.name || "" },
+                amount: this.formatCurrency(line.amount_currency || line.amount, line.currency),
+            }));
     }
 
     generateReceiptData() {
@@ -237,8 +244,30 @@ export class GeneratePrinterData {
             };
         }
 
+        const order = this.order.raw;
+        let amount_return_currency = false;
+        if (this.order.amount_return && this.order.payment_ids[0]?.isDifferentCurrency) {
+            amount_return_currency = this.formatCurrency(
+                this.order.amount_return * this.order.orderCurrency.rate,
+                this.order.orderCurrency
+            );
+        }
+        const change = Math.abs(this.order.change);
+        let change_amount = change ? this.formatCurrency(change) : false;
+        if (change && this.order.payment_ids[0]?.isDifferentCurrency) {
+            change_amount = this.formatCurrency(
+                change * this.order.orderCurrency.rate,
+                this.order.orderCurrency
+            );
+        }
         return {
-            order: this.order.raw,
+            order: {
+                ...order,
+                amount_return: this.order.amount_return
+                    ? this.formatCurrency(this.order.amount_return)
+                    : false,
+                amount_return_currency: amount_return_currency,
+            },
             config: this.config.raw,
             company: this.company.raw,
             partner: this.order.partner_id ? this.order.partner_id.raw : false,
@@ -269,6 +298,7 @@ export class GeneratePrinterData {
                 formated_date_order: this.order.formatDateOrTime("date_order", "datetime"),
                 service_fee: serviceFee,
                 total_item_count: this.order.totalItemQuantity,
+                change_amount: change_amount,
             },
         };
     }
@@ -279,14 +309,42 @@ export class GeneratePrinterData {
     preparePreparationGroupedData(changes) {
         const dataChanges = changes.data || [];
         if (dataChanges && dataChanges.some((c) => c.group)) {
+            const comboParents = {};
+            const childParentUuids = new Set();
+            for (const change of dataChanges) {
+                if (change.combo_line_ids?.length) {
+                    comboParents[change.uuid] = change;
+                }
+                if (change.combo_parent_uuid) {
+                    childParentUuids.add(change.combo_parent_uuid);
+                }
+            }
+
             const groupedData = dataChanges.reduce((acc, c) => {
-                const { name = "", index = -1 } = c.group || {};
+                if (c.combo_line_ids?.length && childParentUuids.has(c.uuid)) {
+                    return acc;
+                }
+                const { name = "", index = Infinity } = c.group || {};
                 if (!acc[name]) {
                     acc[name] = { name, index, data: [] };
                 }
                 acc[name].data.push(c);
                 return acc;
             }, {});
+
+            for (const group of Object.values(groupedData)) {
+                const seenParents = new Set();
+                for (let i = 0; i < group.data.length; i++) {
+                    const line = group.data[i];
+                    const parentUuid = line.combo_parent_uuid;
+                    if (parentUuid && !seenParents.has(parentUuid) && comboParents[parentUuid]) {
+                        seenParents.add(parentUuid);
+                        group.data.splice(i, 0, { ...comboParents[parentUuid] });
+                        i++;
+                    }
+                }
+            }
+
             changes.groupedData = Object.values(groupedData).sort((a, b) => a.index - b.index);
         }
         return changes;
@@ -361,23 +419,9 @@ export class GeneratePrinterData {
         const order = this.order;
         const override = opts.orderChange;
         let orderChange = override || order.getChanges({ cancelled: opts.cancelled });
-        let reprint = false;
-
+        const reprint = opts.explicitReprint;
         if (!opts.prepOrderLines) {
-            if (
-                !orderChange.addedQuantity.length &&
-                !orderChange.removedQuantity.length &&
-                !orderChange.noteUpdate.length &&
-                !orderChange.internal_note &&
-                !orderChange.general_customer_note &&
-                order.lastPrints.length
-            ) {
-                orderChange = [order.lastPrints.at(-1)];
-                reprint = true;
-            } else {
-                order.pushLastPrints(orderChange);
-                orderChange = [orderChange];
-            }
+            orderChange = [orderChange];
         }
 
         if (reprint && opts.orderDone) {
@@ -410,6 +454,7 @@ export class GeneratePrinterData {
                         preset_time: order.presetDateTime || false,
                         // This is only used to generate a barcode on the preparation ticket.
                         prepTicketBarcode: opts.prepBarcode || false,
+                        customer: order.preset_id ? this.getPresetCustomerInfo() : false,
                     },
                     conditions: {
                         module_pos_restaurant: this.order.config_id.module_pos_restaurant,
@@ -420,5 +465,20 @@ export class GeneratePrinterData {
         }
 
         return receipts;
+    }
+    getPresetCustomerInfo() {
+        const order = this.order;
+        const partner = order.partner_id;
+        const address = partner
+            ? [partner.street, partner.street2, partner.city, partner.zip]
+                  .filter(Boolean)
+                  .join(", ") || false
+            : false;
+        const info = {
+            email: order.email || false,
+            phone: order.mobile || false,
+            address: address,
+        };
+        return Object.values(info).some(Boolean) ? info : false;
     }
 }

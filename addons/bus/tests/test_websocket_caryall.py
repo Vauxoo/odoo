@@ -2,28 +2,26 @@
 
 import gc
 import json
+import time
 from collections import defaultdict
 from queue import Full
-from threading import Event
+from threading import BoundedSemaphore, Lock
 from unittest.mock import MagicMock, patch
 from weakref import WeakSet
 
 from psycopg2.pool import PoolError
 
-try:
-    import websocket as ws
-except ImportError:
-    ws = None
-
 from odoo.api import Environment
 from odoo.tests import mute_logger, new_test_user
 
 from odoo.addons.bus import websocket as websocket_module
-from odoo.addons.bus.bus_dispatcher import BusDispatcher, ChannelTopic, dispatch
+from odoo.addons.bus.bus_dispatcher import BusDispatcher, dispatch
 from odoo.addons.bus.models.ir_websocket import IrWebsocket
 from odoo.addons.bus.tests.common import WebsocketCase
 from odoo.addons.bus.websocket import (
     CloseCode,
+    Opcode,
+    PING_PONG_MESSAGE,
     PollablePriorityQueue,
     Websocket,
     WebsocketConnectionHandler,
@@ -158,23 +156,17 @@ class TestWebsocketCaryall(WebsocketCase):
             autospec=True,
         ) as mock:
             websocket = self.websocket_connect()
-            dispatch_done = Event()
-            orig = ChannelTopic.dispatch_notifications
-
-            def patched(self_topic, *args):
-                orig(self_topic, *args)
-                dispatch_done.set()
-
-            with patch.object(ChannelTopic, "dispatch_notifications", patched):
-                websocket.send(
-                    json.dumps(
-                        {
-                            "event_name": "subscribe",
-                            "data": {"channels": [], "check_outdated": False, "last": None},
-                        },
-                    ),
-                )
-                self.wait_for_event(dispatch_done)
+            websocket.send(
+                json.dumps(
+                    {
+                        "event_name": "subscribe",
+                        "data": {"channels": [], "check_outdated": False, "last": None},
+                    },
+                ),
+            )
+            message = json.loads(websocket.recv())[0]
+            self.assertEqual(message["type"], "bus/last_id_reset")
+            self.wait_for_messages_processed(websocket)
             self.assertEqual(mock.call_args[0][2], self.env["bus.bus"]._bus_last_id())
 
     def test_subscribe_lower_last_notification_id(self):
@@ -243,6 +235,49 @@ class TestWebsocketCaryall(WebsocketCase):
                 self.wait_remaining_websocket_connections()
         self.assertTrue(mock.called)
 
+    def test_queue_close_without_mutex(self):
+        # gevent's queue, which replaces `queue.PriorityQueue` once patched, has no mutex.
+        queue = PollablePriorityQueue()
+        del queue.mutex
+        queue.close()
+        self.assertEqual(queue._putsocket.fileno(), -1)
+        self.assertEqual(queue._getsocket.fileno(), -1)
+
+    def test_on_websocket_closed_concurrency_is_bounded(self):
+        running = 0
+        peak = 0
+        lock = Lock()
+
+        def slow_on_closed(*args, **kwargs):
+            nonlocal running, peak
+            with lock:
+                running += 1
+                peak = max(peak, running)
+            time.sleep(0.2)
+            with lock:
+                running -= 1
+
+        new_env_mock = MagicMock()
+        new_env_mock.return_value.__getitem__.return_value._on_websocket_closed = slow_on_closed
+        with (
+            patch('odoo.addons.bus.websocket._close_semaphore', BoundedSemaphore(2)),
+            patch('odoo.addons.bus.websocket.acquire_cursor', MagicMock()),
+            patch('odoo.addons.bus.websocket.new_env', new_env_mock),
+        ):
+            websockets = [self.websocket_connect() for _ in range(6)]
+            for ws in websockets:
+                ws.close(CloseCode.CLEAN)
+            self.wait_remaining_websocket_connections()
+        self.assertGreater(peak, 1, "closes should overlap")
+        self.assertLessEqual(peak, 2)
+
+    def test_connection_check_is_answered(self):
+        websocket = self.websocket_connect()
+        websocket.send_binary(PING_PONG_MESSAGE)
+        opcode, frame = websocket.recv_data_frame()
+        self.assertEqual(opcode, Opcode.BINARY)
+        self.assertEqual(frame.data, PING_PONG_MESSAGE)
+
     def test_disconnect_when_version_outdated(self):
         # Outdated version, connection should be closed immediately
         with patch.object(WebsocketConnectionHandler, "_VERSION", "17.0-1"), patch.object(
@@ -292,7 +327,8 @@ class TestWebsocketCaryall(WebsocketCase):
                 "payload": self.env["bus.bus"]._bus_last_id(),
             },
         )
-        self.subscribe(websocket, ['channel_A'], last_id, check_outdated=False)
+        # Already subscribed to the channel: no dispatch to wait for.
+        self.subscribe(websocket, ['channel_A'], last_id, check_outdated=False, wait_for_dispatch=False)
         message = json.loads(websocket.recv())[0]
         self.assertEqual(
             message,
@@ -302,8 +338,8 @@ class TestWebsocketCaryall(WebsocketCase):
                 "payload": self.env["bus.bus"]._bus_last_id(),
             },
         )
-        with self.assertRaises(ws._exceptions.WebSocketTimeoutException):
-            websocket.recv()
+        # No other message before the answer to the connection check.
+        self.wait_for_messages_processed(websocket)
 
     @patch('odoo.addons.bus.tools.misc.db_connect')
     def test_propagates_caller_pool_error(self, mock_db_connect):

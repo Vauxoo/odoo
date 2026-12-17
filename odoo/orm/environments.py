@@ -16,8 +16,9 @@ from weakref import ref as weakref
 from zoneinfo import ZoneInfo
 
 from odoo.exceptions import AccessError, UserError
-from odoo.sql_db import BaseCursor
+from odoo.sql_db import Cursor
 from odoo.tools import clean_context, frozendict, reset_cached_properties, OrderedSet, SQL
+from odoo.tools.func import deprecated
 from odoo.tools.lru import LRU
 from odoo.tools.translate import get_translation, get_translated_module, LazyGettext
 from odoo.tools.misc import StackMap, SENTINEL
@@ -52,14 +53,14 @@ class Environment(Mapping[str, "BaseModel"]):
     structure to manage recomputations.
     """
 
-    cr: BaseCursor
+    cr: Cursor
     uid: int
     context: frozendict
     su: bool
     transaction: Transaction
 
-    def __new__(cls, cr: BaseCursor, uid: int, context: dict, su: bool = False):
-        assert isinstance(cr, BaseCursor)
+    def __new__(cls, cr: Cursor, uid: int, context: dict, su: bool = False):
+        assert isinstance(cr, Cursor)
         if uid == SUPERUSER_ID:
             su = True
 
@@ -68,8 +69,10 @@ class Environment(Mapping[str, "BaseModel"]):
         if transaction is None:
             if cr._closing:
                 _logger.error("The cursor is being closed, but starts a new transaction", stack_info=True)
-            transaction = cr.transaction = Transaction(Registry(cr.dbname))
+            transaction = Transaction(Registry(cr.dbname))
             transaction._check_signaling(cr)
+            # assign the transaction only when it is correctly initialized
+            cr.transaction = transaction
 
         else:
             # if env already exists, return it
@@ -122,7 +125,7 @@ class Environment(Mapping[str, "BaseModel"]):
 
     def __call__(
         self,
-        cr: BaseCursor | None = None,
+        cr: Cursor | None = None,
         user: IdType | BaseModel | None = None,
         context: dict | None = None,
         su: bool | None = None,
@@ -130,7 +133,6 @@ class Environment(Mapping[str, "BaseModel"]):
         """ Return an environment based on ``self`` with modified parameters.
 
         :param cr: optional database cursor to change the current cursor
-        :type cursor: :class:`~odoo.sql_db.Cursor`
         :param user: optional user/user id to change the current user
         :type user: int or :class:`res.users record<~odoo.addons.base.models.res_users.ResUsers>`
         :param dict context: optional context dictionary to change the current context
@@ -156,31 +158,30 @@ class Environment(Mapping[str, "BaseModel"]):
         """ Return the record corresponding to the given ``xml_id``.
 
         :param str xml_id: record xml_id, under the format ``<module.id>``
-        :param bool raise_if_not_found: whether the method should raise if record is not found
-        :returns: Found record or None
-        :raise ValueError: if record wasn't found and ``raise_if_not_found`` is True
+        :param bool raise_if_not_found: whether the method should raise if xml_id is not found
+        :returns: record or None
+        :raise ValueError: if xml_id wasn't found and ``raise_if_not_found`` is True
         """
         res_model, res_id = self['ir.model.data']._xmlid_to_res_model_res_id(
             xml_id, raise_if_not_found=raise_if_not_found
         )
 
-        if res_model and res_id:
-            record = self[res_model].browse(res_id)
-            if record.exists():
-                return record
-            if raise_if_not_found:
-                raise ValueError('No record found for unique ID %s. It may have been deleted.' % (xml_id))
+        if res_id and res_model in self:
+            return self[res_model].browse(res_id)
         return None
 
+    @deprecated("Since 21.0, use env.su")
     def is_superuser(self) -> bool:
         """ Return whether the environment is in superuser mode. """
         return self.su
 
+    @deprecated("Since 21.0, use env.su or env.user._is_admin()")
     def is_admin(self) -> bool:
         """ Return whether the current user has group "Access Rights", or is in
             superuser mode. """
         return self.su or self.user._is_admin()
 
+    @deprecated("Since 21.0, use env.su or env.user._is_system()")
     def is_system(self) -> bool:
         """ Return whether the current user has group "Settings", or is in
             superuser mode. """
@@ -195,11 +196,6 @@ class Environment(Mapping[str, "BaseModel"]):
     def _protected(self):
         """Return the protected map of the transaction."""
         return self.transaction.protected
-
-    @functools.cached_property
-    def cache(self):
-        """Return the cache object of the transaction."""
-        return self.transaction.cache
 
     @property
     def _access_context(self) -> tuple:
@@ -238,7 +234,7 @@ class Environment(Mapping[str, "BaseModel"]):
 
         :raise AccessError: invalid or unauthorized `allowed_company_ids` context key content.
         :return: current company (default=`self.user.company_id`), with the current environment
-        :rtype: :class:`res.company record<~odoo.addons.base.models.res_company.Company>`
+        :rtype: :class:`res.company record<~odoo.addons.base.models.res_company.ResCompany>`
 
         .. warning::
 
@@ -268,7 +264,7 @@ class Environment(Mapping[str, "BaseModel"]):
 
         :raise AccessError: invalid or unauthorized `allowed_company_ids` context key content.
         :return: current companies (default=`self.user.company_ids`), with the current environment
-        :rtype: :class:`res.company recordset<~odoo.addons.base.models.res_company.Company>`
+        :rtype: :class:`res.company recordset<~odoo.addons.base.models.res_company.ResCompany>`
 
         .. warning::
 
@@ -341,17 +337,17 @@ class Environment(Mapping[str, "BaseModel"]):
     def _(self, source: str | LazyGettext, *args, **kwargs) -> str:
         """Translate the term using current environment's language.
 
-        Usage:
+        Usage::
 
-        ```
-        self.env._("hello world")  # dynamically get module name
-        self.env._("hello %s", "test")
-        self.env._(LAZY_TRANSLATION)
-        ```
+            self.env._("hello world")  # dynamically get module name
+            self.env._("hello %s", "test")
+            self.env._(LAZY_TRANSLATION)
 
         :param source: String to translate or lazy translation
-        :param ...: args or kwargs for templating
-        :return: The transalted string
+        :param args: positional arguments for ``%`` formatting
+        :param kwargs: keyword arguments for ``%(name)s`` formatting
+            (use either ``args`` or ``kwargs``, not both)
+        :return: The translated string
         """
         lang = self.lang or 'en_US'
         if isinstance(source, str):
@@ -566,7 +562,7 @@ class Environment(Mapping[str, "BaseModel"]):
 
 
 class Transaction:
-    """ A object holding ORM data structures for a transaction.
+    """ An object holding ORM data structures for a transaction.
 
     Signaling summary:
 
@@ -729,7 +725,7 @@ class Transaction:
                 Environment(env.cr, public_user.id, {}).flush_all()
                 break
 
-    def _check_signaling(self, cr: BaseCursor) -> None:
+    def _check_signaling(self, cr: Cursor) -> None:
         """ Check the sequences in the database an invalidate accordingly.
 
         When the registry changed, create a new registry and rebind to it.
@@ -825,7 +821,7 @@ class Transaction:
 
         if _logger_signaling.isEnabledFor(logging.DEBUG):
             # log information about invalidation_cause
-            # could be interresting to log in info but this will need to minimize invalidation first,
+            # could be interesting to log in info but this will need to minimize invalidation first,
             # mainly in some setupclass and crons
             frame = inspect.currentframe().f_back
             code = frame.f_code
@@ -940,6 +936,8 @@ class Transaction:
         for name, (seq, _registry_data) in self._registry_caches__.items():
             layer = self.ormcaches__[name]
             if layer.parent is not None:
+                if layer.parent.get('invalidated_in_setup'):
+                    push_caches[name] = (seq, LRU(_REGISTRY_CACHES[name]))
                 continue  # not invalidated
             if name in _CACHES_BY_KEY:
                 names.add(name)
@@ -972,12 +970,18 @@ class Transaction:
             # avoid potential memory leaks that may not be handled correctly by
             # the transaction.
             self._registry_invalidated = 0
+            if registry._lock is lock:
+                self.reset()
+                if cr._closing:
+                    # We are closing, reset() did not check signaling, force it so
+                    # that the next transaction is ready.
+                    self._registry_caches__.clear()
+                    self._check_signaling(cr)
+        if registry._lock is not lock:
+            # reset() acquires Registry._lock, so it must not run while holding
+            # registry_cache_lock: the registry branch above acquires them in the
+            # opposite order, which would deadlock.
             self.reset()
-            if registry._lock is lock and cr._closing:
-                # We are closing, reset() did not check signaling, force it so
-                # that the next transaction is ready.
-                self._registry_caches__.clear()
-                self._check_signaling(cr)
         self._wrote__ = False
 
     @contextmanager
@@ -1104,16 +1108,16 @@ class CacheLayer(MutableMapping):
 
     @property
     def snapshot(self):
-        """ Compatibilty with the API of LRU for testing. See clear()."""
+        """ Compatibility with the API of LRU for testing. See clear()."""
         return dict(self)
 
     @property
     def count(self):
-        """ Compatibilty with the API of LRU for testing. See clear()."""
+        """ Compatibility with the API of LRU for testing. See clear()."""
         return 999999
 
     def clear(self):
-        """ Compatibilty with the API of LRU for testing.
+        """ Compatibility with the API of LRU for testing.
 
         This is need for tests which put a CacheLayer on the registry.
         See `odoo.tests.common.flushing_cursor()`.

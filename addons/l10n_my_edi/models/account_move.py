@@ -42,6 +42,11 @@ class AccountMove(models.Model):
         tracking=True,
         export_string_translation=False,
     )
+    l10n_my_edi_validation_time = fields.Datetime(
+        string='MyInvois Validation Date',
+        compute='_compute_l10n_my_edi_validation_time',
+        store=True,
+    )
     # Fields required to be set on the document in some cases.
     l10n_my_edi_exemption_reason = fields.Char(
         string="Tax Exemption Reason",
@@ -71,6 +76,11 @@ class AccountMove(models.Model):
                 )[:1]
 
             move.l10n_my_edi_state = myinvois_document.myinvois_state
+
+    @api.depends('l10n_my_edi_document_ids.myinvois_state', 'l10n_my_edi_document_ids.myinvois_validation_time')
+    def _compute_l10n_my_edi_validation_time(self):
+        for move in self:
+            move.l10n_my_edi_validation_time = move._get_active_myinvois_document().myinvois_validation_time
 
     @api.depends('l10n_my_edi_state')
     def _compute_need_cancel_request(self):
@@ -190,7 +200,7 @@ class AccountMove(models.Model):
         """
         invoice_needing_new_document = self.env['account.move']
         myinvois_documents = self.env['myinvois.document']
-        for move in self.filtered(lambda m: m.state == 'posted'):
+        for move in self.filtered(lambda m: m.state == 'posted' and m.is_invoice()):
             # It already has a document active on the platform, we don't want to send it again. Invalid/cancelled
             # documents are terminal and don't block resending, they're not active on the platform anymore.
             if move.l10n_my_edi_state not in (False, 'invalid', 'cancelled'):
@@ -250,7 +260,7 @@ class AccountMove(models.Model):
         for move in self:
             try:
                 move._check_fiscal_lock_dates()
-                move.line_ids._check_tax_lock_date()
+                move.line_ids._check_tax_lock_dates(date=True, taxable_date=True)
                 move.button_cancel()
             except UserError as e:
                 move.with_context(no_new_invoice=True).message_post(
@@ -274,3 +284,10 @@ class AccountMove(models.Model):
     def _get_active_myinvois_document(self, including_in_progress=False):
         """ Shortcut to get the active document of all invoice in self. """
         return self.env['myinvois.document'].union(invoice.l10n_my_edi_document_ids._get_active_myinvois_document(including_in_progress) for invoice in self)
+
+    def _get_invoice_files(self):
+        invoice_files = super()._get_invoice_files()
+        # Sharing the XML file may be a requirement, as it doesn't hurt we will do so.
+        if myinvois_file := self._get_active_myinvois_document().myinvois_file:
+            invoice_files.append({'file': myinvois_file, 'send': True, 'chatter': True})
+        return invoice_files

@@ -255,6 +255,34 @@ class SaleOrderLine(models.Model):
             lines._action_launch_stock_rule(previous_product_uom_qty=previous_product_uom_qty)
         return res
 
+    @api.depends('move_ids', 'move_ids.value', 'move_ids.picking_id.state')
+    def _compute_purchase_price(self):
+        line_ids_to_pass = set()
+        for line in self:
+            line = line.with_company(line.company_id)
+            product = line.product_id
+            if not line.has_valued_move_ids():
+                line_ids_to_pass.add(line.id)
+            elif line.product_id and line.product_id.categ_id and line.product_id.categ_id.property_cost_method != 'standard':
+                # don't overwrite any existing value unless non-standard cost method
+                qty_from_delivery = line.qty_delivered
+                price_unit_from_delivery = line.move_ids.filtered(lambda m: m.state == 'done')._get_price_unit_delivery(product=product) if qty_from_delivery > 0 else 0
+                price_unit_from_delivery = line.product_id.uom_id._compute_price(price_unit_from_delivery, product.uom_id)
+                if qty_from_delivery <= 0:
+                    purch_price = product.standard_price
+                else:
+                    qty_from_std_price = max(line.product_uom_qty - qty_from_delivery, 0)
+                    purch_price = (qty_from_delivery * price_unit_from_delivery + qty_from_std_price * product.standard_price) / (qty_from_delivery + qty_from_std_price)
+                purch_price_uom = line.product_id.uom_id._compute_price(purch_price, line.product_uom_id)
+                line.purchase_price = line._convert_to_sol_currency(
+                    purch_price_uom,
+                    product.cost_currency_id,
+                )
+            elif not line.product_uom_qty and line.qty_delivered:
+                # if line added from delivery and standard price, pass to super
+                line_ids_to_pass.add(line.id)
+        return super(SaleOrderLine, self.browse(line_ids_to_pass))._compute_purchase_price()
+
     @api.depends('move_ids')
     def _compute_product_updatable(self):
         super()._compute_product_updatable()
@@ -277,6 +305,8 @@ class SaleOrderLine(models.Model):
         self.ensure_one()
         # Use the delivery date if there is else use date_order and lead time
         date_deadline = self.order_id.commitment_date or self._expected_date()
+        if not self.order_id.commitment_date and self.order_id.picking_policy == 'one':
+            date_deadline = self.order_id.expected_date
         date_planned = date_deadline - timedelta(days=self.order_id.company_id.security_lead)
         values.update({
             'origin': self.order_id.name,
@@ -332,7 +362,8 @@ class SaleOrderLine(models.Model):
             triggering_rule_ids = []
             seen_wh_ids = set()
             for move in sorted_moves:
-                if move.warehouse_id.id not in seen_wh_ids and move.rule_id:
+                # A move without warehouse (created by a rule without warehouse) does not start a new chain
+                if move.warehouse_id.id not in seen_wh_ids and move.rule_id and (move.warehouse_id or not triggering_rule_ids):
                     triggering_rule_ids.append(move.rule_id.id)
                     seen_wh_ids.add(move.warehouse_id.id)
         moves = moves.filtered(lambda m: m.state != 'cancel')
@@ -341,7 +372,8 @@ class SaleOrderLine(models.Model):
             moves = moves.filtered(lambda r: fields.Date.context_today(r, r.date) <= accrual_date)
 
         for move in moves:
-            if not move._is_dropshipped_returned() and (
+            # Interco transit to interco transit is both a dropship and a dropship return
+            if (not move._is_dropshipped_returned() or (move._is_dropshipped() and not move._is_return())) and (
                 (strict and move.location_dest_id._is_outgoing()) or (
                 not strict and move.rule_id.id in triggering_rule_ids and
                 (move.forecasted_location_id or move.location_dest_id)._is_outgoing()

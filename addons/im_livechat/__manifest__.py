@@ -74,9 +74,24 @@ Help your customers with this chat, and analyse their feedback.
     'application': True,
     'assets': {
         'web.assets_frontend': [
+            'im_livechat/static/src/embed/common/misc.js',
+            'im_livechat/static/src/embed/frontend_loader.js',
+        ],
+        'im_livechat.assets_embed_frontend': [
+            ('include', 'web._assets_helpers'),
+            ('include', 'web._assets_frontend_helpers'),
+            'web/static/src/scss/pre_variables.scss',
+            'web/static/lib/bootstrap/scss/_variables.scss',
+            'web/static/lib/bootstrap/scss/_maps.scss',
+            'web/static/src/webclient/icons.scss',
             'web/static/src/views/fields/file_handler.*',
             'web/static/src/views/fields/formatters.js',
             ('include', 'im_livechat.assets_embed_core'),
+            # Already in web.assets_frontend.
+            ('remove', 'im_livechat/static/src/embed/common/misc.js'),
+            ('remove', 'mail/static/src/html_editor/common/state_file_model_patch.js'),
+            ('remove', 'mail/static/src/utils/common/format.js'),
+            ('remove', 'mail/static/src/utils/common/html.js'),
             'im_livechat/static/src/embed/frontend/**/*',
         ],
         'web.assets_backend': [
@@ -84,19 +99,17 @@ Help your customers with this chat, and analyse their feedback.
             'im_livechat/static/src/js/im_livechat_chatbot_steps_one2many.js',
             'im_livechat/static/src/views/**/*',
             ('remove', 'im_livechat/static/src/views/lazy/**/*'),
-            'im_livechat/static/src/scss/im_livechat_history.scss',
+            'im_livechat/static/src/scss/im_livechat_history.css',
             'im_livechat/static/src/scss/im_livechat_form.css',
             'im_livechat/static/src/core/common/**/*',
             'im_livechat/static/src/core/public_web/**/*',
             'im_livechat/static/src/core/web/**/*',
-            ('remove', 'im_livechat/static/src/**/*.dark.scss'),
             ('remove', 'im_livechat/static/src/**/*.dark.css'),
         ],
         'web.assets_backend_lazy': [
             "im_livechat/static/src/views/lazy/**/*",
         ],
         "web.assets_web_dark": [
-            'im_livechat/static/src/**/*.dark.scss',
             'im_livechat/static/src/**/*.dark.css',
         ],
         'web.assets_unit_tests': [
@@ -139,7 +152,7 @@ Help your customers with this chat, and analyse their feedback.
         ],
         "portal.assets_chatter_helpers": [
             "im_livechat/static/src/core/common/**/*",
-            ("remove", "im_livechat/static/src/core/common/**/*.scss"),
+            ("remove", "im_livechat/static/src/core/common/**/*.css"),
         ],
     },
     'author': 'Odoo S.A.',

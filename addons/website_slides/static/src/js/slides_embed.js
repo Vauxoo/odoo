@@ -25,7 +25,7 @@ export class SlidesEmbed extends Interaction {
             },
         },
         _window: {
-            "t-on-resize": this.debounced(this.refreshCurrentPage, 500),
+            "t-on-resize.passive": this.debounced(this.refreshCurrentPage, 500),
         },
         _document: {
             "t-on-fullscreenchange": this.onFullScreenChange,
@@ -128,7 +128,7 @@ export class SlidesEmbed extends Interaction {
     }
 
     async willStart() {
-        this.pdf = await globalThis.pdfjsLib.getDocument(this.slideUrl).promise;
+        this.pdf = await globalThis.pdfjsLib.getDocument({ url: this.slideUrl }).promise;
         if (!this.pdf) {
             return;
         }

@@ -18,7 +18,7 @@ from odoo.addons.microsoft_account.models.microsoft_service import TIMEOUT
 
 _logger = logging.getLogger(__name__)
 
-MAX_RECURRENT_EVENT = 720
+MAX_RECURRENT_EVENT = 730
 
 # API requests are sent to Microsoft Calendar after the current transaction ends.
 # This ensures changes are sent to Microsoft only if they really happened in the Odoo database.
@@ -38,13 +38,15 @@ def after_commit(func):
         @self.env.cr.postcommit.add
         def called_after():
             db_registry = Registry(dbname)
-            with db_registry.cursor() as cr:
-                env = api.Environment(cr, uid, context)
-                try:
-                    func(self.with_env(env), *args, **kwargs)
-                except Exception as e:
-                    _logger.warning("Could not sync record now: %s" % self)
-                    _logger.exception(e)
+            try:
+                with db_registry.cursor() as cr:
+                    env = api.Environment(cr, uid, context)
+                    try:
+                        func(self.with_env(env), *args, **kwargs)
+                    except Exception:
+                        _logger.exception("Could not sync record now: %s", self)
+            except Exception:
+                _logger.exception("Could not commit sync of record: %s", self)
 
     return wrapped
 
@@ -124,19 +126,19 @@ class MicrosoftCalendarSync(models.AbstractModel):
         """
         return self.filtered(lambda e: e.ms_universal_event_id)
 
-    def unlink(self):
-        synced = self._get_synced_events()
+    @api.ondelete(at_uninstall=False)
+    def _unlink_synced_events(self):
         if self.env.user._get_microsoft_sync_status() != "sync_paused":
-            for ev in synced:
+            synced = self._get_synced_events()
+            for ev in synced.filtered('microsoft_id'):
                 ev._microsoft_delete(ev._get_organizer(), ev.microsoft_id)
-        return super().unlink()
 
     def _write_from_microsoft(self, microsoft_event, vals):
         self.with_context(dont_notify=True).write(vals)
 
     @api.model
     def _create_from_microsoft(self, microsoft_event, vals_list):
-        return self.with_context(dont_notify=True, skip_contact_description=True).create(vals_list)
+        return self.with_context(dont_notify=True, skip_contact_description=True, microsoft_calendar_from_sync=True).create(vals_list)
 
     def _sync_odoo2microsoft(self):
         if not self:
@@ -151,7 +153,7 @@ class MicrosoftCalendarSync(models.AbstractModel):
         updated_records = records_to_sync._get_synced_events()
         new_records = records_to_sync - updated_records
 
-        for record in cancelled_records._get_synced_events():
+        for record in cancelled_records._get_synced_events().filtered('microsoft_id'):
             record._microsoft_delete(record._get_organizer(), record.microsoft_id)
         for record in new_records:
             values = record._microsoft_values(self._get_microsoft_synced_fields())
@@ -163,7 +165,16 @@ class MicrosoftCalendarSync(models.AbstractModel):
             else:
                 for value in values:
                     record._microsoft_insert(value)
-        for record in updated_records.filtered('need_sync_m'):
+        updated_records = updated_records.filtered('need_sync_m')
+        missing_id_records = updated_records.filtered(lambda record: not record.microsoft_id)
+        if missing_id_records:
+            _logger.warning(
+                "Skipping Outlook synchronization for Odoo records %s: events have ms_universal_event_id "
+                "but are missing microsoft_id. This is an undefined state that should be resolved manually "
+                "or by resetting synchronization.",
+                missing_id_records.ids,
+            )
+        for record in updated_records - missing_id_records:
             values = record._microsoft_values(self._get_microsoft_synced_fields())
             if not values:
                 continue
@@ -219,9 +230,11 @@ class MicrosoftCalendarSync(models.AbstractModel):
         # the seriesMaster then keeps the iCalUId of the former single event. Those
         # single events are now represented by the recurrences, so remove them to
         # avoid leaving duplicates next to the recurrences' first occurrences.
-        if new_recurrence:
+        # UIDs may be missing for birthday events; empty UIDs would match unrelated, unsynchronized events.
+        recurrence_uids = [uid for uid in new_recurrence.mapped('ms_universal_event_id') if uid]
+        if recurrence_uids:
             duplicate_singles = self.env['calendar.event'].search([
-                ('ms_universal_event_id', 'in', new_recurrence.mapped('ms_universal_event_id')),
+                ('ms_universal_event_id', 'in', recurrence_uids),
                 ('recurrence_id', '=', False),
             ])
             duplicate_singles.microsoft_id = False
@@ -321,9 +334,10 @@ class MicrosoftCalendarSync(models.AbstractModel):
         synced_events |= updated_events
 
         # remove cancelled events and recurrences
+        # Deleted events may be returned without an iCalUId.
         cancelled_recurrences = self.env['calendar.recurrence'].search([
             '|',
-            ('ms_universal_event_id', 'in', cancelled.uids),
+            ('ms_universal_event_id', 'in', [uid for uid in cancelled.uids if uid]),
             ('microsoft_id', 'in', cancelled.ids),
         ])
         cancelled_events = self.browse([
@@ -458,6 +472,9 @@ class MicrosoftCalendarSync(models.AbstractModel):
                 # saves the event's id of the last user who synced the event (who might be or not the current user).
                 status, event = microsoft_service._get_single_event(self.ms_universal_event_id, token=token)
                 if status and event and event.get('value') and len(event.get('value')) == 1:
+                    # Outlook refuses any answer to a meeting cancelled by its organizer.
+                    if event.get('value')[0].get('isCancelled'):
+                        return
                     # Send the attendee answer with its own ms_organizer_event_id.
                     res = microsoft_service.answer(
                         event.get('value')[0].get('id'),

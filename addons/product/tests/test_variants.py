@@ -535,6 +535,17 @@ class TestVariants(ProductVariantsCommon):
         product = product_form.save()
         self.assertEqual(uom_unit, product.uom_id)
 
+    def test_open_product_form_with_default_uom_id_is_false_and_ir_default(self):
+        """ Test default UoM is used when a ir.default record defines a specific value,
+        and when default_uom_id is false. """
+        self.env['ir.default'].sudo().set("product.template", "uom_id", self.uom_dozen.id)
+        product_form = Form(self.env['product.product'].with_context(
+            default_uom_id=False,
+        ))
+        product_form.name = 'Test Product'
+        product = product_form.save()
+        self.assertEqual(self.uom_dozen.id, product.uom_id.id)
+
     def test_single_variant_template_computed_values_after_creation(self):
         """Check that variant-related fields on templates are correctly set."""
         product_template = self.env['product.template'].create({
@@ -1404,6 +1415,31 @@ class TestVariantsArchive(ProductVariantsCommon):
         archived_variants = self._get_archived_variants()
         self._assert_2color_x_0size(archived_variants)
         self.assertEqual(archived_variants, variants_2x0)
+
+    def test_create_archived_attribute_value(self):
+        """Values archived because their variants could not be deleted
+        should be reused when created again"""
+        def unlink_error(self):
+            raise Exception('simulate an issue during unlink')
+        self.patch(self.env.registry['product.product'], 'unlink', unlink_error)
+
+        ptavs = self.ptav_size_s + self.ptav_size_m
+        self._remove_ptal_size()
+        self.assertEqual(ptavs.mapped('ptav_active'), [False, False])
+
+        self.env['product.template.attribute.line'].with_context(update_product_template_attribute_values=False).create({
+            'product_tmpl_id': self.template.id,
+            'attribute_id': self.size_attribute.id,
+            'value_ids': [Command.set((self.size_attribute_s + self.size_attribute_m).ids)],
+        })
+        recreated = self.env['product.template.attribute.value'].create([{
+            'attribute_line_id': self.ptal_size.id,
+            'product_attribute_value_id': pav.id,
+            'price_extra': 7.5,
+        } for pav in self.size_attribute_s + self.size_attribute_m])
+        self.assertEqual(recreated, ptavs)
+        self.assertEqual(recreated.mapped('ptav_active'), [True, True])
+        self.assertEqual(recreated.mapped('price_extra'), [7.5, 7.5])
 
     def test_name_search_dynamic_attributes(self):
         # To be able to test dynamic variant "variants" feature must be set up

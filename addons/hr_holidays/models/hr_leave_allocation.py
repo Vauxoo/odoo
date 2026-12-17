@@ -2,30 +2,33 @@
 
 # Copyright (c) 2005-2006 Axelor SARL. (http://www.axelor.com)
 from calendar import monthrange
+from collections import defaultdict
 from datetime import datetime, date, time, timedelta
 from dateutil.relativedelta import relativedelta
 from zoneinfo import ZoneInfo
+from datetime import UTC
 
 from odoo import api, fields, models, _
 from odoo.tools import format_date
 from odoo.fields import Domain
 from odoo.addons.hr_holidays.models.hr_leave import get_employee_from_context
 from odoo.exceptions import UserError, ValidationError
-from odoo.tools.float_utils import float_round
+from odoo.tools.float_utils import float_round, float_compare
+from odoo.addons.hr_holidays.tools.leave_consumption_utils import LEAVE_CONSUMPTION_PRECISION
 
 
 class HrLeaveAllocation(models.Model):
-    """ Allocation Requests Access specifications: similar to leave requests
+    """Allocation of time off: credits an employee with days or hours of a time type.
 
-        Some of the methods of this class are tagged with 'Possibly accrual inconsistent' or 'Accrual inconsistent'.
-        This means:
-        - They mustn't read allocation fields that are not listed in `_get_accrual_to_update_fields`, but should
-          instead use the values of the parameter `allocation_data`
-        - They mustn't write any field of the allocation, but should update the `allocation_data` parameter
+    A regular allocation grants ``number_of_days`` (``number_of_hours`` for types allocated in
+    hours); an accrual allocation (``accrual_plan_id`` set) earns it over time, see
+    :meth:`_update_accrual`.
 
-        Some of these methods have `allocation_data={}`. In the case `allocation_data` is set to `{}`, those
-        methods can directly use/modify any of the allocation field. In this case, those method will be tagged
-        'Possibly accrual inconsistent', and not 'Accrual inconsistent'.
+    Some accrual methods are tagged *Accrual inconsistent*: they must not read the
+    allocation fields loaded by :meth:`_get_allocations_data` nor write any field, but
+    read and update their ``allocation_data`` dict instead, so that the accrual can be
+    simulated (e.g. a future balance) without writing anything. Methods tagged *Possibly
+    accrual inconsistent* take ``allocation_data={}`` and read the fields when it is empty.
     """
     _name = 'hr.leave.allocation'
     _description = "Time Off Allocation"
@@ -43,18 +46,22 @@ class HrLeaveAllocation(models.Model):
     @api.model
     def default_get(self, fields):
         defaults = super().default_get(fields)
+        if self.env.context.get('default_work_entry_type_id') or 'work_entry_type_id' not in fields:
+            return defaults
         employee = defaults.get('employee_id')
         country = self.env['hr.employee'].browse(employee).company_id.country_id or self.env.company.country_id
         domain = [
                 ('country_id', '=', country.id),
-                ('has_valid_allocation', '=', True),
                 ('requires_allocation', '=', True)
             ]
-        if not self.env.user.has_group('hr_holidays.group_hr_holidays_user'):
-            domain = Domain.AND(
-                [domain, [('employee_requests', '=', True)]]
-            )
-        work_entry_type = self.env['hr.work.entry.type'].search(domain, limit=1)
+        WorkEntryType = self.env['hr.work.entry.type']
+        if self.env.context.get('is_employee_allocation') or not self.env.user.has_group('hr_holidays.group_hr_holidays_user'):
+            # requested by the employee: a time type allowing it, preferably one already allocated
+            domain = Domain.AND([domain, [('employee_requests', '=', True), ('time_off_selectable', '=', True)]])
+            work_entry_type = WorkEntryType.search(Domain.AND([domain, [('has_valid_allocation', '=', True)]]), limit=1) \
+                or WorkEntryType.search(domain, limit=1)
+        else:
+            work_entry_type = WorkEntryType.search(Domain.AND([domain, [('has_valid_allocation', '=', True)]]), limit=1)
         if work_entry_type:
             defaults['work_entry_type_id'] = work_entry_type.id
         return defaults
@@ -72,7 +79,9 @@ class HrLeaveAllocation(models.Model):
         domain = [('company_id', 'in', self.env.companies.ids)]
         if not self.env.user.has_group('hr_holidays.group_hr_holidays_user'):
             domain += [
-                ('leave_manager_id', '=', self.env.user.id)
+                '|',
+                    ('leave_manager_id', '=', self.env.user.id),
+                    ('user_id', '=', self.env.user.id),
             ]
         return domain
 
@@ -98,12 +107,12 @@ class HrLeaveAllocation(models.Model):
     date_to = fields.Date('End Date', copy=False, tracking=True)
     work_entry_type_id = fields.Many2one(
         "hr.work.entry.type", compute='_compute_work_entry_type_id', store=True, string="Time Type", required=True, index=True, readonly=False,
-        domain=_domain_work_entry_type_id)
+        ui_domain=_domain_work_entry_type_id)
     allowed_work_entry_type_ids = fields.Many2many(
         'hr.work.entry.type', compute='_compute_allowed_work_entry_type_ids')
     employee_id = fields.Many2one(
         'hr.employee', string='Employee', default=lambda self: self.env.user.employee_id,
-        index=True, ondelete="restrict", required=True, tracking=True, domain=_domain_employee_id)
+        index=True, ondelete="restrict", required=True, tracking=True, ui_domain=_domain_employee_id)
     employee_company_id = fields.Many2one(related='employee_id.company_id', readonly=True, store=True)
     active_employee = fields.Boolean('Active Employee', related='employee_id.active', readonly=True)
     manager_id = fields.Many2one('hr.employee', compute='_compute_manager_id', store=True, string='Manager')
@@ -132,6 +141,7 @@ class HrLeaveAllocation(models.Model):
     can_approve = fields.Boolean('Can Approve', compute='_compute_can_approve')
     can_validate = fields.Boolean('Can Validate', compute='_compute_can_validate')
     can_refuse = fields.Boolean('Can Refuse', compute='_compute_can_refuse')
+    can_submit = fields.Boolean('Can Submit', compute='_compute_can_submit')
     type_request_unit = fields.Selection([
         ('hour', 'Hours'),
         ('half_day', 'Half-Day'),
@@ -139,6 +149,7 @@ class HrLeaveAllocation(models.Model):
     ], compute="_compute_type_request_unit")
     department_id = fields.Many2one('hr.department', compute='_compute_department_id', store=True, string='Department', readonly=False)
     is_officer = fields.Boolean(compute='_compute_is_officer')
+    is_manager = fields.Boolean(compute='_compute_is_manager')
     # max_leaves, leaves_taken and virtual_remaining_leaves are for display purpose only
     # Do not use them for computation, use the result of _process_accrual_plans instead !
     max_leaves = fields.Float(compute='_compute_leaves')
@@ -179,8 +190,26 @@ class HrLeaveAllocation(models.Model):
     def _compute_is_officer(self):
         self.is_officer = self.env.user.has_group("hr_holidays.group_hr_holidays_user")
 
+    @api.depends_context('uid')
+    @api.depends('employee_id.leave_manager_id', 'employee_id.user_id')
+    def _compute_is_manager(self):
+        is_officer = self.env.user.has_group("hr_holidays.group_hr_holidays_user")
+        for allocation in self:
+            # the time off approver of the employee, not for his own allocations
+            allocation.is_manager = is_officer or (
+                allocation.employee_id.leave_manager_id == self.env.user
+                and allocation.employee_id.user_id != self.env.user
+            )
+
     def _get_employee_hours_per_day(self, allocation_data={}):
-        """ Possibly accrual inconsistent (see the comment under the class declaration) """
+        """Return the hours per day of the employee, to convert days into hours.
+
+        Possibly accrual inconsistent. The schedule is the one at the accrual's ``nextcall``
+        (accrual allocations) or at ``date_from``; 24 for fully flexible employees.
+
+        :param dict allocation_data: accrual data, see :meth:`_process_accrual_plans`
+        :rtype: float
+        """
         self.ensure_one()
         date_from = allocation_data.get('nextcall', self.nextcall) or self.date_from \
             if self.accrual_plan_id else self.date_from
@@ -242,20 +271,32 @@ class HrLeaveAllocation(models.Model):
                 )
             allocation.name_validity = name_validity
 
-    @api.depends('employee_id', 'work_entry_type_id', 'nextcall')
+    @api.depends(
+        'employee_id', 'work_entry_type_id', 'nextcall',
+        'employee_id.leave_ids.state',
+        'employee_id.leave_ids.work_entry_type_id',
+        'employee_id.leave_ids.date_from',
+        'employee_id.leave_ids.date_to',
+        'employee_id.leave_ids.number_of_days',
+        'employee_id.leave_ids.number_of_hours',
+    )
     def _compute_leaves(self):
         date_from = fields.Date.context_today(self)
         employee_days_per_allocation = self.employee_id._get_consumed_leaves(self.work_entry_type_id, date_from)[0]
         self._set_leaves_from_consumption_data(employee_days_per_allocation)
 
     def _set_leaves_from_consumption_data(self, employee_days_per_allocation):
-        """Assign max_leaves/leaves_taken/virtual_remaining_leaves from an already-fetched
-        _get_consumed_leaves() result, so extensions can reuse the same fetch (see
-        l10n_be_hr_payroll)."""
+        """Set ``max_leaves``, ``leaves_taken`` and ``virtual_remaining_leaves``.
+
+        Lets extensions reuse an already fetched result (e.g. ``l10n_be_hr_payroll``).
+
+        :param dict employee_days_per_allocation: first element of the result of
+            :meth:`~odoo.addons.hr_holidays.models.hr_employee.HrEmployee._get_consumed_leaves`
+        """
         for allocation in self:
             origin = allocation._origin
             virtual_leave = employee_days_per_allocation[origin.employee_id][origin.work_entry_type_id][origin]
-            primary_unit = 'hours' if origin.work_entry_type_id.unit_of_measure == 'hour' else 'days'
+            primary_unit = 'hour' if origin.work_entry_type_id.unit_of_measure == 'hour' else 'day'
             allocation.max_leaves = virtual_leave[f'{primary_unit}_max_leaves']
             allocation.leaves_taken = virtual_leave[f'{primary_unit}_leaves_taken']
             allocation.virtual_remaining_leaves = virtual_leave[f'{primary_unit}_virtual_remaining_leaves']
@@ -270,7 +311,7 @@ class HrLeaveAllocation(models.Model):
         for allocation in self:
             if not allocation.employee_id:
                 continue
-            allocation.number_of_hours = (allocation.number_of_days * allocation._get_employee_hours_per_day())
+            allocation.number_of_hours = allocation.number_of_days * allocation._get_employee_hours_per_day()
 
     @api.depends('number_of_hours', 'number_of_days_display')
     def _compute_duration_display(self):
@@ -281,20 +322,30 @@ class HrLeaveAllocation(models.Model):
                 else float_round(allocation.number_of_days_display, precision_digits=2)),
                 _('hours') if allocation.type_request_unit == 'hour' else _('days'))
 
+    @api.depends_context('uid')
     @api.depends('state', 'employee_id')
     def _compute_can_approve(self):
         for allocation in self:
             allocation.can_approve = allocation._check_approval_update('validate1', raise_if_not_possible=False)
 
+    @api.depends_context('uid')
     @api.depends('state', 'employee_id')
     def _compute_can_validate(self):
         for allocation in self:
             allocation.can_validate = allocation._check_approval_update('validate', raise_if_not_possible=False)
 
+    @api.depends_context('uid')
     @api.depends('state', 'employee_id')
     def _compute_can_refuse(self):
         for allocation in self:
             allocation.can_refuse = allocation._check_approval_update('refuse', raise_if_not_possible=False)
+
+    @api.depends_context('uid')
+    @api.depends('state', 'employee_id')
+    def _compute_can_submit(self):
+        for allocation in self:
+            allocation.can_submit = allocation.state == 'refuse' \
+                and allocation._check_approval_update('confirm', raise_if_not_possible=False)
 
     @api.depends('employee_id')
     def _compute_department_id(self):
@@ -308,14 +359,18 @@ class HrLeaveAllocation(models.Model):
 
     @api.depends('employee_company_id')
     def _compute_allowed_work_entry_type_ids(self):
+        countries = self.mapped('employee_company_id.country_id')
+        work_entry_types_by_country = dict(self.env['hr.work.entry.type']._read_group(
+            domain=Domain.AND([
+                self._domain_work_entry_type_id(),
+                [('country_id', 'in', countries.ids + [False])],
+            ]),
+            groupby=['country_id'],
+            aggregates=['id:recordset'],
+        ))
         for allocation in self:
-            country = allocation.employee_company_id.country_id or self.env.company.country_id
-            if not country or not self.env['hr.work.entry.type'].search_count([('country_id', '=', country.id)], limit=1):
-                domain = [('country_id', '=', False)]
-            else:
-                domain = [('country_id', '=', country.id)]
-            domain = Domain.AND([allocation._domain_work_entry_type_id(), domain])
-            allocation.allowed_work_entry_type_ids = self.env['hr.work.entry.type'].search(domain)
+            country = allocation.employee_company_id.country_id
+            allocation.allowed_work_entry_type_ids = work_entry_types_by_country.get(country, self.env['hr.work.entry.type'])
 
     @api.depends('accrual_plan_id')
     def _compute_work_entry_type_id(self):
@@ -342,10 +397,18 @@ class HrLeaveAllocation(models.Model):
     @api.onchange('employee_id')
     def _inverse_number_of_hours(self):
         for allocation in self.filtered('employee_id'):
-            allocation.number_of_days = allocation.number_of_hours / allocation._get_employee_hours_per_day()
+            hours_per_day = allocation._get_employee_hours_per_day()
+            allocation.number_of_days = allocation.number_of_hours / hours_per_day if hours_per_day else 0
 
     @api.constrains('number_of_days', 'work_entry_type_id', 'employee_id')
     def _check_negative_allocation(self):
+        """Allow negative allocations only for types allowing a negative balance, within their cap.
+
+        The negative allocations of the employee and type overlapping the validity period may
+        not exceed ``max_allowed_negative`` in total.
+        """
+        if self.env.context.get('time_rule_deduction'):
+            return
         for allocation in self.filtered(lambda allocation: allocation.number_of_days < 0):
             if not allocation.work_entry_type_id.allows_negative:
                 raise ValidationError(self.env._("Negative allocations are not allowed for this time type."))
@@ -379,6 +442,13 @@ class HrLeaveAllocation(models.Model):
                 ))
 
     def _get_request_unit(self):
+        """Return the unit the allocation is computed in (``type_request_unit``).
+
+        The ``added_value_type`` of the accrual plan, else the ``unit_of_measure`` of the type.
+
+        :return: ``'day'`` or ``'hour'``
+        :rtype: str
+        """
         self.ensure_one()
         if self.accrual_plan_id:
             return self.accrual_plan_id.sudo().added_value_type
@@ -395,7 +465,12 @@ class HrLeaveAllocation(models.Model):
             allocation.hide_accrual_plan_id = allocation.work_entry_type_id and not self.env['hr.leave.accrual.plan'].sudo().search_count([('work_entry_type_id', '=', allocation.work_entry_type_id.id)])
 
     def _get_next_carryover_date(self, date_from, date_from_included=True):
-        """ Returns the next carry-over date, `date_from` included or not """
+        """Return the next carry-over date of the accrual plan from ``date_from``.
+
+        :param datetime.date date_from: reference date
+        :param bool date_from_included: return ``date_from`` if it is a carry-over date
+        :rtype: datetime.date
+        """
         self.ensure_one()
         carryover_time = self.accrual_plan_id.carryover_date
         accrual_plan = self.accrual_plan_id
@@ -403,7 +478,7 @@ class HrLeaveAllocation(models.Model):
         if carryover_time == 'year_start':
             carryover_date = date(date_from.year, 1, 1)
         elif carryover_time == 'allocation':
-            carryover_date = date(date_from.year, self.date_from.month, self.date_from.day)
+            carryover_date = self.date_from + relativedelta(year=date_from.year)
         else:
             month = int(accrual_plan.carryover_month)
             # 2020/2/31 will be changed to 2020/2/29
@@ -415,27 +490,64 @@ class HrLeaveAllocation(models.Model):
         return carryover_date
 
     def _convert_to_type_request_unit(self, duration, duration_unit, allocation_data={}):
-        """ Possibly accrual inconsistent (see the comment under the class declaration) """
+        """Convert a duration into the allocation's unit (``type_request_unit``).
+
+        Possibly accrual inconsistent, see :meth:`_convert_duration`.
+
+        :param float duration: duration to convert
+        :param str duration_unit: ``'day'``, ``'half_day'`` or ``'hour'``
+        :rtype: float
+        """
         self.ensure_one()
         return self._convert_duration(duration, duration_unit, self.type_request_unit, allocation_data)
 
     def _convert_from_type_request_unit(self, duration, duration_unit, allocation_data={}):
-        """ Possibly accrual inconsistent (see the comment under the class declaration) """
+        """Convert a duration expressed in the allocation's unit into ``duration_unit``.
+
+        Possibly accrual inconsistent, see :meth:`_convert_duration`.
+
+        :param float duration: duration in ``type_request_unit``
+        :param str duration_unit: ``'day'``, ``'half_day'`` or ``'hour'``
+        :rtype: float
+        """
         self.ensure_one()
         return self._convert_duration(duration, self.type_request_unit, duration_unit, allocation_data)
 
     def _convert_duration(self, duration, src_unit, dst_unit, allocation_data={}):
-        """ Possibly accrual inconsistent (see the comment under the class declaration) """
+        """Convert a duration between days and hours with the employee's hours per day.
+
+        Possibly accrual inconsistent, see :meth:`_get_employee_hours_per_day`.
+
+        :param float duration: duration to convert
+        :param str src_unit: ``'day'``, ``'half_day'`` or ``'hour'``
+        :param str dst_unit: ``'day'``, ``'half_day'`` or ``'hour'``
+        :param dict allocation_data: accrual data, see :meth:`_process_accrual_plans`
+        :rtype: float
+        """
         self.ensure_one()
         assert all(unit in ('hour', 'half_day', 'day') for unit in (src_unit, dst_unit))
         if dst_unit == 'hour' and src_unit in ('day', 'half_day'):
             return duration * self._get_employee_hours_per_day(allocation_data)
         if dst_unit in ('day', 'half_day') and src_unit == 'hour':
-            return duration / self._get_employee_hours_per_day(allocation_data)
+            hours_per_day = self._get_employee_hours_per_day(allocation_data)
+            return duration / hours_per_day if hours_per_day else 0
         return duration
 
     def _add_days_to_allocation(self, allocation_data, current_level, period_start, period_end, start_date, end_date):
-        """ Accrual inconsistent (see the comment under the class declaration) """
+        """Add the gain of an accrual period to ``allocation_data``.
+
+        Accrual inconsistent. The gain (:meth:`_get_period_added_duration`) is capped by the
+        yearly cap of the level and by its balance cap (``maximum_leave``, on the balance
+        ``allocated_duration - leaves_taken``). Updates ``allocated_duration``,
+        ``yearly_accrued_duration`` and ``last_accrual``.
+
+        :param dict allocation_data: accrual data, see :meth:`_process_accrual_plans`
+        :param current_level: ``hr.leave.accrual.level`` accruing
+        :param datetime.date period_start: start of the full accrual period
+        :param datetime.date period_end: end of the full accrual period
+        :param datetime.date start_date: start of the accrued part of the period
+        :param datetime.date end_date: end of the accrued part of the period
+        """
         self.ensure_one()
         added_duration = self._get_period_added_duration(
             allocation_data, current_level, period_start, start_date, period_end, end_date)
@@ -454,12 +566,15 @@ class HrLeaveAllocation(models.Model):
         allocation_data['last_accrual'] = allocation_data['nextcall']
 
     def _get_current_accrual_plan_levels(self, target_date) -> dict[str, tuple] | None:
-        """ Returns a dict of tuples (lvl, idx) containing the level(s) we are currently in depending on `target_date` parameter.
-            It can return up to 2 entries (when target_date is a level transition), "current_level" and "previous_level" (optional).
-            Return example:  {
-                "previous_level": (lvl3, lvl3_idx),         -> "previous_level" is an optional entry
-                "current_level": (lvl4, lvl4_idx),
-            }
+        """Return the level(s) of the accrual plan in effect on ``target_date``.
+
+        On a level transition, both levels are returned. ``None`` before the first level starts,
+        after ``date_to``, or without levels.
+
+        :param datetime.date target_date: reference date
+        :return: ``{'current_level': (level, index)}``, plus ``'previous_level': (level, index)``
+            on a transition
+        :rtype: dict[str, tuple] | None
         """
         self.ensure_one()
         if not self.accrual_plan_id or not self.accrual_plan_id.level_ids or (self.date_to and target_date > self.date_to):
@@ -486,21 +601,25 @@ class HrLeaveAllocation(models.Model):
         return {"current_level": (sorted_levels[current_lvl_idx], current_lvl_idx)}
 
     def _get_current_accrual_plan_level_idx(self, date):
-        """ Returns (current_level, index). If `date` is a levels transition, the returned `current_level` is the
-            one that starts later of the two levels """
+        """Return the level in effect on ``date``; on a transition, the level that starts.
+
+        :return: ``(level, index)``, ``(None, None)`` when no level applies
+        :rtype: tuple
+        """
         self.ensure_one()
         current_levels = self._get_current_accrual_plan_level_idx_for_accrual(date)
         return current_levels['current_level'] if current_levels else (None, None)
 
     def _get_current_accrual_plan_level_idx_for_accrual(self, target_date):
-        """ Unlike `_get_current_accrual_plan_level_idx`, takes the levels transition into account.
-            For example, if `date` is a level transition and `accrued_gain_time` is "end", then we want to
-            get the "previous" plan level as we need to compute `number_of_days`, `expiring_days`, ... depending on the
-            "previous" level policy.
+        """Return the level in effect and the level accruing on ``target_date``.
 
-            Returns a `dict` with the following entries:
-            - "current_level": (current_level, current_level_idx)     -> Current level
-            - "accrual_level": (accrual_level, accrual_level_idx)     -> Current level considering levels transition
+        They differ on a level transition when the plan accrues at the end of the period
+        (``accrued_gain_time = 'end'``): the period that ends is accrued with the policy of the
+        previous level.
+
+        :return: ``{'current_level': (level, index), 'accrual_level': (level, index)}``, or
+            ``None`` when no level applies
+        :rtype: dict or None
         """
         self.ensure_one()
         plan_levels = self._get_current_accrual_plan_levels(target_date)
@@ -511,7 +630,20 @@ class HrLeaveAllocation(models.Model):
         return {'current_level': plan_levels['current_level'], 'accrual_level': accrual_level}
 
     def _get_accrual_plan_level_work_entry_prorata(self, level, start_period, start_date, end_period, end_date):
-        """ Possibly accrual inconsistent (see the comment under the class declaration) """
+        """Return the factor applied to the ``added_value`` of the level for a period.
+
+        Possibly accrual inconsistent. ``1`` unless the plan is based on worked time or the
+        frequency is hourly. For hourly frequencies, the number of hours of the period: worked
+        hours plus absences eligible for accrual (plus the other absences when the plan is not
+        based on worked time). Otherwise the ratio of those hours to all the planned hours.
+
+        :param level: ``hr.leave.accrual.level``
+        :param datetime.date start_period: start of the full period
+        :param datetime.date start_date: start of the accrued part
+        :param datetime.date end_period: end of the full period
+        :param datetime.date end_date: end of the accrued part
+        :rtype: float
+        """
         self.ensure_one()
         if level.frequency not in level._get_hourly_frequencies() and not level.accrual_plan_id.is_based_on_worked_time:
             return 1
@@ -543,7 +675,14 @@ class HrLeaveAllocation(models.Model):
         return worked_hours / (left + period_worked_hours) if (left + period_worked_hours) else 0
 
     def _get_period_added_duration(self, allocation_data, level, period_start, start_date, period_end, end_date):
-        """ Accrual inconsistent (see the comment under the class declaration) """
+        """Return the duration earned over an accrual period, in ``type_request_unit``.
+
+        Accrual inconsistent. ``added_value`` times the prorata of
+        :meth:`_get_accrual_plan_level_work_entry_prorata`; a partial period (e.g. the first one)
+        is prorated on its number of days, unless the plan is based on worked time.
+
+        :rtype: float
+        """
         self.ensure_one()
         work_entry_prorata = self._get_accrual_plan_level_work_entry_prorata(level, period_start, start_date, period_end, end_date)
         added_value = work_entry_prorata * level.added_value
@@ -557,12 +696,27 @@ class HrLeaveAllocation(models.Model):
 
     @api.model
     def _get_days_after_expiration(self, allocation_data):
-        """ Accrual inconsistent (see the comment under the class declaration) """
+        """Return ``allocated_duration`` once the carried over time not taken has expired.
+
+        Accrual inconsistent.
+
+        :param dict allocation_data: accrual data, see :meth:`_process_accrual_plans`
+        :rtype: float
+        """
         expiring_days = allocation_data['previous_carryover_allocated_duration'] - allocation_data['leaves_taken']
         return max(allocation_data['allocated_duration'] - expiring_days, allocation_data['leaves_taken'])
 
     def _process_carryover_date(self, allocation_data, current_level, carryover_date):
-        """ Accrual inconsistent (see the comment under the class declaration) """
+        """Apply the carry-over policy of the level on its carry-over date.
+
+        Accrual inconsistent. Unused time is lost (``action_with_unused_accruals = 'lost'``),
+        kept, or kept up to ``max_carriedover_duration``; with ``accrual_validity``, the time
+        carried over expires after the validity period (``carried_over_days_expiration_date``).
+
+        :param dict allocation_data: accrual data, see :meth:`_process_accrual_plans`
+        :param current_level: ``hr.leave.accrual.level`` in effect
+        :param datetime.date carryover_date: the carry-over date
+        """
         self.ensure_one()
         if current_level.action_with_unused_accruals == 'lost' or not self.accrual_plan_id.can_be_carryover:
             allocation_data['allocated_duration'] = allocation_data['leaves_taken']
@@ -580,34 +734,45 @@ class HrLeaveAllocation(models.Model):
         allocation_data['previous_carryover_allocated_duration'] = allocation_data['allocated_duration']
 
     def _process_accrual_start(self, allocation_data, current_level, next_accrual):
-        """ Add duration to this allocation if `allocation_data['nextcall']` is an accrual date
-            Called only on accrual allocations with `accrued_gain_time=start`
-            Accrual inconsistent (see the comment under the class declaration)
+        """Accrue the period starting on ``allocation_data['nextcall']``, if it is an accrual date.
+
+        Accrual inconsistent. For plans accruing at the start of the period
+        (``accrued_gain_time = 'start'``).
+
+        :param dict allocation_data: accrual data, see :meth:`_process_accrual_plans`
+        :param current_level: ``hr.leave.accrual.level`` accruing
+        :param datetime.date next_accrual: next accrual date
         """
         self.ensure_one()
-        period_start = current_level._get_previous_date(allocation_data['nextcall'])
+        period_start = current_level._get_previous_date(allocation_data['nextcall'], self.date_from)
         current_lvl_start_date = current_level._get_start_date(self.date_from)
         if allocation_data['nextcall'] == period_start or allocation_data['nextcall'] == current_lvl_start_date:
             accrual_start_date = allocation_data['nextcall']
             accrual_end_date = next_accrual
-            period_end = current_level._get_next_date(allocation_data['nextcall'])
+            period_end = current_level._get_next_date(allocation_data['nextcall'], self.date_from)
             if current_level.frequency not in current_level._get_hourly_frequencies() + ['daily']:
                 accrual_end_date -= relativedelta(days=1)
                 period_end -= relativedelta(days=1)
             self._add_days_to_allocation(allocation_data, current_level, period_start, period_end, accrual_start_date, accrual_end_date)
 
     def _process_accrual_end(self, allocation_data, current_level, current_level_idx, first_level_start_date):
-        """ Add duration to this allocation if `allocation_data['nextcall']` is an accrual date
-            Called only on accrual allocations with `accrued_gain_time=end`
-            Accrual inconsistent (see the comment under the class declaration)
+        """Accrue the period ending on ``allocation_data['nextcall']``, if it is an accrual date.
+
+        Accrual inconsistent. For plans accruing at the end of the period
+        (``accrued_gain_time = 'end'``).
+
+        :param dict allocation_data: accrual data, see :meth:`_process_accrual_plans`
+        :param current_level: ``hr.leave.accrual.level`` accruing
+        :param int current_level_idx: index of the level
+        :param datetime.date first_level_start_date: start of the first level
         """
         self.ensure_one()
-        next_date = current_level._get_next_date(allocation_data['lastcall'])
+        next_date = current_level._get_next_date(allocation_data['lastcall'], self.date_from)
         current_level_last_date = self._get_next_lvl_start(current_level_idx)
         if allocation_data['nextcall'] == next_date or allocation_data['nextcall'] == current_level_last_date:
             accrual_start_date = allocation_data['last_accrual'] or first_level_start_date
             accrual_end_date = allocation_data['nextcall']
-            period_start = current_level._get_previous_date(allocation_data['lastcall'])
+            period_start = current_level._get_previous_date(allocation_data['lastcall'], self.date_from)
             period_end = next_date
             if current_level.frequency not in current_level._get_hourly_frequencies() + ['daily']:
                 accrual_end_date -= relativedelta(days=1)
@@ -615,14 +780,24 @@ class HrLeaveAllocation(models.Model):
             self._add_days_to_allocation(allocation_data, current_level, period_start, period_end, accrual_start_date, accrual_end_date)
 
     def _has_expiring_days(self, allocation_data):
-        """ Accrual inconsistent (see the comment under the class declaration) """
+        """Tell whether carried over time is still to expire after ``nextcall``.
+
+        Accrual inconsistent.
+
+        :rtype: bool
+        """
         self.ensure_one()
         expiration_date = allocation_data['carried_over_days_expiration_date']
         return allocation_data['nextcall'] and expiration_date and allocation_data['nextcall'] <= expiration_date
 
     def _init_accrual_calls(self, allocation_data):
-        """ Initialize `last_accrual`, `lastcall` and `nextcall`
-            Accrual inconsistent (see the comment under the class declaration)
+        """Initialize ``last_accrual``, ``lastcall`` and ``nextcall`` for a first accrual run.
+
+        Accrual inconsistent. ``lastcall`` is the start of the first level; ``nextcall`` is the
+        same date when accruing at the start of the period, else the first accrual, carry-over
+        or level transition date.
+
+        :param dict allocation_data: accrual data, updated in place
         """
         self.ensure_one()
         first_level = self.accrual_plan_id.level_ids[0]
@@ -630,7 +805,7 @@ class HrLeaveAllocation(models.Model):
         if self.accrual_plan_id.accrued_gain_time == 'start':
             nextcall = lastcall
         else:
-            nextcall = first_level._get_next_date(lastcall)
+            nextcall = first_level._get_next_date(lastcall, self.date_from)
             if self.accrual_plan_id.can_be_carryover:
                 carryover_date = self._get_next_carryover_date(lastcall)
                 nextcall = min(carryover_date, nextcall)
@@ -642,11 +817,14 @@ class HrLeaveAllocation(models.Model):
         allocation_data['nextcall'] = nextcall
 
     def _get_lvls_boundaries(self) -> list[date] | None:
-        """ Returns a list containing intervals boundaries of each level.
-            The start of the level x is the end date of the previous level.
+        """Return the start date of each level of the accrual plan for this allocation.
 
-            For instance, if there are 2 levels, this function will return a list of 2 dates:
-            the start of the first level and the start of the second level
+        A level starts ``start_count`` ``start_type`` after ``date_from``; with the transition
+        mode ``'end_of_accrual'``, the levels after the first one start on their first accrual
+        date on or after that date.
+
+        :return: one date per level, in order
+        :rtype: list[datetime.date] | None
         """
         self.ensure_one()
         if self.accrual_plan_id.transition_mode == 'immediately':
@@ -655,144 +833,273 @@ class HrLeaveAllocation(models.Model):
         boundaries = [self.accrual_plan_id.level_ids[0]._get_start_date(self.date_from)]
         for level in self.accrual_plan_id.level_ids[1:]:
             expected_lvl_start = level._get_start_date(self.date_from)
-            lvl_start = level._get_next_date(expected_lvl_start + relativedelta(days=-1))
+            lvl_start = level._get_next_date(expected_lvl_start + relativedelta(days=-1), self.date_from)
             boundaries.append(lvl_start)
         return boundaries
 
+    def _get_overlapping_work_duration(self, leave):
+        """ Returns the work duration sum of the period that is the intersection of the given leave and the allocation
+        :return: {'day': duration, 'hour': duration} | None
+        """
+        self.ensure_one()
+        if self.date_from > leave.request_date_to or (self.date_to and self.date_to < leave.request_date_from):
+            return None
+        interval_start = max(leave.request_date_from, self.date_from)
+        interval_end = min(leave.request_date_to, self.date_to) if self.date_to else leave.request_date_to
+        if leave.request_date_from == interval_start and leave.request_date_to == interval_end:
+            return {'day': leave.number_of_days, 'hour': leave.number_of_hours}
+
+        start = datetime.combine(interval_start, time.min, tzinfo=UTC)
+        end = datetime.combine(interval_end + relativedelta(days=1), time.min, tzinfo=UTC)
+        duration_info = self.employee_id._get_calendar_attendances(start, end)
+        return {'day': duration_info['days'], 'hour': duration_info['hours']}
+
     def _get_next_lvl_start(self, level_idx):
+        """Return the start date of the level following ``level_idx``, ``None`` for the last one.
+
+        :rtype: datetime.date or None
+        """
         self.ensure_one()
         lvls_boundaries = self._get_lvls_boundaries()
         if level_idx == len(lvls_boundaries) - 1:
             return None
         return lvls_boundaries[level_idx + 1]
 
-    def _process_accrual_plans(self, date_to=None, precomputed_allocations={}):
-        """ This method is part of the cron's process.
-            The goal of this method is to retroactively apply accrual plan levels and progress from nextcall to `date_to` or `today`.
+    def _get_allocations_data(self):
         """
-        def _get_leaves_taken(allocation, allocation_data):
-            if len(precomputed_allocations):
-                allocations = dict(precomputed_allocations)
-                allocations[allocation] = allocation_data
-            else:
-                allocations = {allocation: allocation_data}
-            # By setting `precomputed_allocations`, avoid infinite loop (otherwise _get_consumed_leaves -> _get_additionnal_future_leaves_on -> _process_accrual_plans -> ...)
-            employee_days_per_allocation = allocation.employee_id._get_consumed_leaves(
-                allocation.work_entry_type_id, allocation_data['nextcall'], ignore_future=True,
-                precomputed_allocations=allocations)[0]
-            primary_unit = 'hours' if allocation.work_entry_type_id.unit_of_measure == 'hour' else 'days'
-            leaves_taken = employee_days_per_allocation[allocation.employee_id][allocation.work_entry_type_id][allocation][f'{primary_unit}_leaves_taken']
-            return allocation._convert_to_type_request_unit(
-                leaves_taken, allocation.work_entry_type_id.unit_of_measure or 'day', allocation_data)
+        :return: Returns a dict with one entry per allocation in ``self``.
+                Each entry containing a dict containing at least:
+                - leaves_taken
+                - allocated_duration
+                Both using the unit of ``allocation.type_request_unit``
 
-        accrual_allocations = self.filtered('accrual_plan_id')
-        precomputed_alloc_recordset = accrual_allocations.filtered(lambda alloc: alloc in precomputed_allocations)
-        allocations_data = (accrual_allocations - precomputed_alloc_recordset)._get_accrual_allocation_data()
-        allocations_data.update({allocation: dict(precomputed_allocations[allocation]) for allocation in precomputed_allocations})
-        accrual_plan_with_levels = accrual_allocations.filtered('accrual_plan_id.level_ids')
-        for allocation in accrual_plan_with_levels:
-            allocation_data = allocations_data[allocation]
-            level_ids = allocation.accrual_plan_id.level_ids
+                This dict contains more field for accrual allocations.
+        """
+        allocation_data = {}
+        for allocation in self:
+            allocation_data[allocation] = {
+                'allocated_duration': allocation._convert_to_type_request_unit(allocation.number_of_days, 'day'),
+                # -------- Fields that won't be written on the allocation (see _update_accrual)
+                'leaves_taken': 0,
+            }
+            if allocation.accrual_plan_id:
+                allocation_data[allocation].update({
+                    'last_accrual': allocation.last_accrual,
+                    'lastcall': allocation.lastcall,
+                    'nextcall': allocation.nextcall,
+                    'yearly_accrued_duration': allocation._convert_to_type_request_unit(allocation.yearly_accrued_days, 'day'),
+                    'carried_over_days_expiration_date': allocation.carried_over_days_expiration_date,
+                    'previous_carryover_allocated_duration':
+                        allocation._convert_to_type_request_unit(allocation.previous_carryover_number_of_days, 'day'),
+                })
+        return allocation_data
+
+    def _get_init_accrual_allocations_data(self):
+        return {
+            allocation: {
+                'last_accrual': False,
+                'lastcall': False,
+                'nextcall': False,
+                'allocated_duration': 0,
+                'yearly_accrued_duration': 0,
+                'carried_over_days_expiration_date': False,
+                'previous_carryover_allocated_duration': 0,
+                'leaves_taken': 0,
+            } for allocation in self
+        }
+
+    def _update_accrual(self, date_to=None):
+        """Run the accrual plans of the allocations up to ``date_to`` and write the result.
+
+        Writes ``number_of_days`` (the credit of the allocation) and the accrual fields
+        (``last_accrual``, ``lastcall``, ``nextcall``, ``yearly_accrued_days``,
+        ``previous_carryover_number_of_days``, ``carried_over_days_expiration_date``) computed
+        by :meth:`_process_accrual_plans`. Called daily by the cron on
+        :meth:`_get_to_update_accrual_allocations`.
+
+        :param datetime.date date_to: last day to process, today by default
+        """
+        allocations_data = self._process_accrual_plans(date_to)
+
+        to_update_fields = ('last_accrual', 'lastcall', 'nextcall', 'carried_over_days_expiration_date')
+        for allocation in self:
+            values = allocations_data[allocation]
+            update_vals = {field: values[field] for field in to_update_fields}
+            update_vals.update({
+                'yearly_accrued_days':
+                    allocation._convert_from_type_request_unit(values['yearly_accrued_duration'], 'day', values),
+                'previous_carryover_number_of_days':
+                    allocation._convert_from_type_request_unit(values['previous_carryover_allocated_duration'], 'day', values),
+            })
+            update_vals['number_of_days'] = allocation._convert_from_type_request_unit(values['allocated_duration'], 'day', values)
+            allocation.update(update_vals)
+
+    def _process_accrual_plans(self, date_to=None, rewind=False):
+        """ Compute the accrual of the allocations in ``self`` until ``date_to`` included, without writing
+            (see :meth:`_update_accrual`).
+
+            :param bool rewind: whether to recompute allocations data from start, or from their actual values
+            :return: ``{allocation: allocation_data}`` (see :meth:`_get_allocations_data`), including
+                the other validated allocations of the same employees and work entry types
+            :rtype: dict
+        """
+        date_to = date_to or date.today()
+
+        work_entry_type_by_employee = defaultdict(lambda: self.env['hr.work.entry.type'])
+        for allocation in self:
+            work_entry_type_by_employee[allocation.employee_id] |= allocation.work_entry_type_id
+        work_entry_type_by_emp_domain = Domain.OR([
+            Domain('employee_id', 'in', employee.ids)
+            & Domain('work_entry_type_id', 'in', work_entry_types.ids)
+            for employee, work_entry_types in work_entry_type_by_employee.items()])
+        related_allocations = self.env['hr.leave.allocation'].with_context(active_test=False).search([
+            work_entry_type_by_emp_domain
+            & Domain('state', '=', 'validate')
+            & Domain('id', 'not in', self.ids),
+        ])
+        employee_and_type_and_leaves = self.env['hr.leave']._read_group((
+                work_entry_type_by_emp_domain
+                & Domain('state', '=', 'validate')
+                & Domain('date_from', '<=', date_to)
+            ),
+            groupby=['employee_id', 'work_entry_type_id'],
+            aggregates=['id:recordset'],
+        )
+        allocations = (self | related_allocations)
+        if rewind:
+            accrual_allocations = allocations.filtered('accrual_plan_id')
+            allocations_data = (allocations - accrual_allocations)._get_allocations_data()
+            allocations_data.update(accrual_allocations._get_init_accrual_allocations_data())
+        else:
+            allocations_data = allocations._get_allocations_data()
+
+        allocations_dict = defaultdict(lambda: defaultdict(lambda: self.env['hr.leave.allocation']))
+        for allocation in allocations:
+            allocations_dict[allocation.employee_id.id][allocation.work_entry_type_id.id] |= allocation
+
+        for employee, work_entry_type, leaves in employee_and_type_and_leaves:
+            allocations_data = allocations_dict[employee.id][work_entry_type.id]._dispatch_leaves_process_accruals(
+                allocations_data, leaves)['data']
+
+        return self._process_accrual_plans_iteration(allocations_data, date_to)
+
+    def _dispatch_leaves_process_accruals(self, allocations_data, leaves):
+        """ Dispatch the given leaves, and update the accrual allocations before each given leave.
+
+            :return: A dict with:
+
+                - data: allocations_data with 'leaves_taken' values updated (depending on how the leaves are dispatched).
+                  The data of the allocations without accrual levels are updated in place, the others are copied
+                - excess_leaves_duration: excess leave duration (float) expressed in ``work_entry_type.unit_of_measure``
+
+            :rtype: dict
+        """
+        assert len(self.work_entry_type_id) == 1
+        priority_sorted_allocations = self._sort_by_priority()
+        excess_leaves_duration = 0
+        remaining_unit = 'hour' if self.work_entry_type_id.unit_of_measure == 'hour' else 'day'
+        amount_field = 'number_of_hours' if remaining_unit == 'hour' else 'number_of_days'
+        for leave in leaves.sorted('request_date_from'):
+            allocations_data = self._process_accrual_plans_iteration(allocations_data, leave.request_date_from)
+            remaining_duration = leave[amount_field]
+            for allocation in priority_sorted_allocations:
+                allocation_data = allocations_data[allocation]
+                if float_compare(remaining_duration, 0, LEAVE_CONSUMPTION_PRECISION) <= 0:
+                    break
+                overlapping_duration = allocation._get_overlapping_work_duration(leave)
+                if overlapping_duration is None:
+                    continue
+                allocation_remaining = allocation_data['allocated_duration'] - allocation_data['leaves_taken']
+                allocation_remaining = allocation._convert_from_type_request_unit(
+                    allocation_remaining, remaining_unit, allocations_data[allocation])
+                consumed_duration = min(overlapping_duration[remaining_unit], allocation_remaining, remaining_duration)
+                if float_compare(consumed_duration, 0, LEAVE_CONSUMPTION_PRECISION) <= 0:
+                    continue
+                remaining_duration -= consumed_duration
+                allocation_consumed = allocation._convert_to_type_request_unit(
+                    consumed_duration, remaining_unit, allocations_data[allocation])
+                allocation_data['leaves_taken'] += allocation_consumed
+            if float_compare(remaining_duration, 0, LEAVE_CONSUMPTION_PRECISION) == 1:
+                excess_leaves_duration += remaining_duration
+        return {'data': allocations_data, 'excess_leaves_duration': excess_leaves_duration}
+
+    def _sort_by_priority(self):
+        """ Defines the order in which allocation will be used to take the leaves in priority """
+        allocations_with_date_to, accrual_allocations, other_allocations = self.partitioned('date_to', 'accrual_plan_id')
+        return allocations_with_date_to.sorted(key='date_to') + accrual_allocations + other_allocations
+
+    def _process_accrual_plans_iteration(self, allocations_data, date_to):
+        """ This method is part of the cron's process.
+            The goal of this method is to retroactively apply accrual plan levels and to
+            progress from the ``nextcall`` of each allocations to ``date_to`` or ``today``.
+        """
+        allocations_data = dict(allocations_data)
+        for su_allocation in self.sudo():
+            if not su_allocation.accrual_plan_id or not su_allocation.accrual_plan_id.level_ids:
+                continue
+            allocation_data = allocations_data[su_allocation] = dict(allocations_data[su_allocation])
+            level_ids = su_allocation.accrual_plan_id.level_ids
             first_level = level_ids[0]
-            first_level_start_date = first_level._get_start_date(allocation.date_from)
-            date_to = date_to or date.today()
+            first_level_start_date = first_level._get_start_date(su_allocation.date_from)
             if date_to < first_level_start_date:
-                allocation_data['leaves_taken'] = 0
                 continue
 
             if not allocation_data['nextcall']:
                 # First time the plan is run for this allocation
-                allocation._init_accrual_calls(allocation_data)
+                su_allocation._init_accrual_calls(allocation_data)
 
-            while allocation_data['nextcall'] <= date_to:
-                allocation_data['leaves_taken'] = _get_leaves_taken(allocation, allocation_data)
-                plan_levels = allocation._get_current_accrual_plan_level_idx_for_accrual(allocation_data['nextcall'])
+            while allocation_data['nextcall'] <= date_to and (
+                    not su_allocation.date_to or allocation_data['nextcall'] <= su_allocation.date_to):
+                plan_levels = su_allocation._get_current_accrual_plan_level_idx_for_accrual(allocation_data['nextcall'])
                 (current_level, current_level_idx), (accrual_level, accrual_level_idx) = plan_levels["current_level"], plan_levels["accrual_level"]
-                nextcall = current_level._get_next_date(allocation_data['nextcall'])
+                nextcall = current_level._get_next_date(allocation_data['nextcall'], su_allocation.date_from)
 
                 # There are 3 more accrual "events" (added to the start-end of each period of each level):
                 # Level transition, carryover date and carriedover expiring days date
                 # 1. Take level transition into account
-                current_level_last_date = allocation._get_next_lvl_start(current_level_idx)
+                current_level_last_date = su_allocation._get_next_lvl_start(current_level_idx)
                 if current_level_last_date and allocation_data['nextcall'] < current_level_last_date:
                     nextcall = min(nextcall, current_level_last_date)
 
                 next_accrual = nextcall
-                carryover_date = allocation._get_next_carryover_date(allocation_data['nextcall'])
+                carryover_date = su_allocation._get_next_carryover_date(allocation_data['nextcall'])
                 # 2. Take carryover date into account
-                if allocation_data['nextcall'] == carryover_date and allocation_data['nextcall'] != allocation.date_from \
+                if allocation_data['nextcall'] == carryover_date and allocation_data['nextcall'] != su_allocation.date_from \
                         and allocation_data['nextcall'] != first_level_start_date:
-                    allocation._process_carryover_date(allocation_data, current_level, carryover_date)
+                    su_allocation._process_carryover_date(allocation_data, current_level, carryover_date)
                 elif allocation_data['nextcall'] != carryover_date:
                     nextcall = min(nextcall, carryover_date)
 
-                if allocation._has_expiring_days(allocation_data) and allocation_data['carried_over_days_expiration_date'] > allocation_data['nextcall']:
+                if su_allocation._has_expiring_days(allocation_data) and allocation_data['carried_over_days_expiration_date'] > allocation_data['nextcall']:
                     nextcall = min(allocation_data['carried_over_days_expiration_date'], nextcall)
 
-                if current_level.accrual_validity or allocation._has_expiring_days(allocation_data):
+                if current_level.accrual_validity or su_allocation._has_expiring_days(allocation_data):
                     # 3. Take expiring days into account
                     if allocation_data['nextcall'] == allocation_data['carried_over_days_expiration_date']:
-                        allocation_data['allocated_duration'] = allocation._get_days_after_expiration(allocation_data)
+                        allocation_data['allocated_duration'] = su_allocation._get_days_after_expiration(allocation_data)
 
-                if allocation.accrual_plan_id.accrued_gain_time == 'start':
+                if su_allocation.accrual_plan_id.accrued_gain_time == 'start':
                     if allocation_data['nextcall'] == carryover_date:
                         allocation_data['yearly_accrued_duration'] = 0
-                    allocation._process_accrual_start(allocation_data, accrual_level, next_accrual)
+                    su_allocation._process_accrual_start(allocation_data, accrual_level, next_accrual)
                 else:
-                    allocation._process_accrual_end(
+                    su_allocation._process_accrual_end(
                         allocation_data, accrual_level, accrual_level_idx, first_level_start_date)
                     if allocation_data['nextcall'] == carryover_date:
                         allocation_data['yearly_accrued_duration'] = 0
 
                 allocation_data['lastcall'] = allocation_data['nextcall']
                 allocation_data['nextcall'] = nextcall
-
-            if allocation_data['leaves_taken'] is None:
-                allocation_data['leaves_taken'] = _get_leaves_taken(allocation, allocation_data)
-
-        for allocation in (accrual_allocations - accrual_plan_with_levels):
-            allocations_data[allocation]['leaves_taken'] = _get_leaves_taken(allocation, allocations_data[allocation])
-
         return allocations_data
-
-    def _get_accrual_allocation_data(self):
-        allocation_data = {}
-        for allocation in self:
-            allocation_data[allocation] = {
-                'last_accrual': allocation.last_accrual,
-                'lastcall': allocation.lastcall,
-                'nextcall': allocation.nextcall,
-                'allocated_duration': allocation._convert_to_type_request_unit(allocation.number_of_days, 'day'),
-                'yearly_accrued_duration': allocation._convert_to_type_request_unit(allocation.yearly_accrued_days, 'day'),
-                'carried_over_days_expiration_date': allocation.carried_over_days_expiration_date,
-                'previous_carryover_allocated_duration':
-                    allocation._convert_to_type_request_unit(allocation.previous_carryover_number_of_days, 'day'),
-                # -------- Fields that won't be written on the allocation (see _update_accrual)
-                'leaves_taken': None,
-            }
-        return allocation_data
-
-    def _update_accrual(self, date_to=None):
-        """ Run by a cron in order to update the `number_of_days` (which represents the "credit" this allocation is granting)
-            depending on the linked accrual plan configuration
-            Update the accrual allocations until `date_to`
-        """
-        allocations_data = self._process_accrual_plans(date_to)
-        to_update_fields = ('last_accrual', 'lastcall', 'nextcall', 'carried_over_days_expiration_date')
-        for allocation in self:
-            values = allocations_data[allocation]
-            to_update_values = {field: values[field] for field in to_update_fields}
-            to_update_values.update({
-                'yearly_accrued_days':
-                    allocation._convert_from_type_request_unit(values['yearly_accrued_duration'], 'day', values),
-                'previous_carryover_number_of_days':
-                    allocation._convert_from_type_request_unit(values['previous_carryover_allocated_duration'], 'day', values),
-            })
-            to_update_values['number_of_days'] = allocation._convert_from_type_request_unit(values['allocated_duration'], 'day', values)
-            allocation.write(to_update_values)
 
     @api.model
     def _get_to_update_accrual_allocations(self):
+        """Return the allocations the accrual cron must update.
+
+        Validated accrual allocations valid today, whose ``nextcall`` is not set or is due.
+
+        :rtype: hr.leave.allocation
+        """
         today = fields.Date.context_today(self)
         return self.search([
             ('state', '=', 'validate'),
@@ -802,40 +1109,14 @@ class HrLeaveAllocation(models.Model):
             '|', ('nextcall', '=', False), ('nextcall', '<=', today),
         ])
 
-    def _get_additionnal_future_leaves_on(self, accrual_date, allocations_data={}):
-        """ Possibly accrual inconsistent (see the comment under the class declaration)
-            :param allocations_data: dict containing the allocation mapped to their data. If `allocations_data` is a dict,
-            then this function will return the additionnal leaves compared to the leaves in the `allocations_data` (instead of
-            comparing it to `self.number_of_days` or `self.number_of_hours`)
-            :returns: added allocated duration expressed in the unit of the work entry type `unit_of_measure` of the allocation
-        """
-        self.ensure_one()
-        if not accrual_date or accrual_date <= date.today():
-            return 0
-
-        if self in allocations_data:
-            allocation_data = allocations_data[self]
-            nextcall = allocation_data['nextcall']
-        else:
-            allocation_data = {}
-            nextcall = self.nextcall
-        if not (self.accrual_plan_id
-                and self.state == 'validate'
-                and (not self.date_to or self.date_to > accrual_date)
-                and (not nextcall or nextcall <= accrual_date)):
-            return 0
-
-        future_alloc_data = self.sudo()._process_accrual_plans(accrual_date, precomputed_allocations=allocations_data)[self]
-        if 'allocated_duration' in allocation_data:
-            current_allocated_duration = self._convert_from_type_request_unit(
-                allocation_data['allocated_duration'], self.work_entry_type_id.unit_of_measure, allocation_data)
-        else:
-            current_allocated_duration = self._convert_duration(self.number_of_days, 'day', self.work_entry_type_id.unit_of_measure)
-        future_allocated_duration = self._convert_from_type_request_unit(
-            future_alloc_data['allocated_duration'], self.work_entry_type_id.unit_of_measure, allocation_data)
-        return float_round(future_allocated_duration - current_allocated_duration, precision_digits=2)
-
     def _get_next_states_by_state(self):
+        """Return the states the current user can move the allocation to, from each state.
+
+        Same rules as for time off; types without validation can always be approved.
+
+        :return: ``{state: set(next_states)}``
+        :rtype: dict
+        """
         self.ensure_one()
         state_result = {
             'confirm': set(),
@@ -869,6 +1150,8 @@ class HrLeaveAllocation(models.Model):
 
         if validation_type == 'no_validation':
             state_result['confirm'].add('validate')
+        if self.employee_id.user_id == self.env.user:
+            state_result['refuse'].add('confirm')
         return state_result
 
     ####################################################
@@ -901,7 +1184,13 @@ class HrLeaveAllocation(models.Model):
 
     @api.model_create_multi
     def create(self, vals_list):
-        """ Override to avoid automatic logging of creation """
+        """Create allocations in ``'confirm'`` and start their approval.
+
+        Types without validation, and allocations created by time off officers (unless the
+        context key ``allocation_skip_auto_approve`` is set), are approved at once.
+
+        :raise UserError: when another state is given
+        """
         for values in vals_list:
             if 'state' in values and values['state'] != 'confirm':
                 raise UserError(_('Incorrect state for new allocation'))
@@ -909,6 +1198,8 @@ class HrLeaveAllocation(models.Model):
             if not values.get('department_id'):
                 values.update({'department_id': self.env['hr.employee'].sudo().browse(employee_id).department_id.id})
         allocations = super(HrLeaveAllocation, self.with_context(mail_create_nosubscribe=True)).create(vals_list)
+        is_officer = self.env.user.has_group('hr_holidays.group_hr_holidays_user')
+        skip_auto_approve = self.env.context.get('allocation_skip_auto_approve', False)
         for allocation in allocations:
             partners_to_subscribe = set()
             if allocation.employee_id.user_id:
@@ -919,11 +1210,23 @@ class HrLeaveAllocation(models.Model):
             allocation.message_subscribe(partner_ids=tuple(partners_to_subscribe))
             if not self.env.context.get('import_file'):
                 allocation.activity_update()
-            if allocation.validation_type == 'no_validation' and allocation.state == 'confirm':
+            if allocation.state == "confirm" and (
+                allocation.validation_type == "no_validation"
+                or (
+                    is_officer
+                    and (allocation.can_validate or allocation.can_approve)
+                    and not skip_auto_approve
+                )
+            ):
                 allocation.action_approve()
         return allocations
 
     def write(self, vals):
+        """Write on allocations, checking the state transitions.
+
+        :raise ValidationError: when the change reduces the balance below the time already
+            taken (beyond the negative cap of the type)
+        """
         values = vals
         employee_id = values.get('employee_id', False)
         if values.get('state'):
@@ -933,13 +1236,13 @@ class HrLeaveAllocation(models.Model):
 
         tracked_fields = {'number_of_days_display', 'number_of_hours', 'state', 'date_to'}
         tracked_updates = tracked_fields.intersection(values)
-        if not tracked_updates:
+        if not tracked_updates or self.env.context.get('time_rule_deduction'):
             return super().write(values)
 
         def total_excess(extra_data):
             excess_days = extra_data.get('excess_days', {})
             total = sum(leave_date['amount'] for leave_date in excess_days.values())
-            return total - min(extra_data.get('exceeding_duration', 0), 0)
+            return total + extra_data.get('future_accrual_exceeding_duration', 0)
 
         previous_consumed_leaves = self.employee_id._get_consumed_leaves(work_entry_types=self.work_entry_type_id)
         result = super().write(values)
@@ -986,16 +1289,18 @@ class HrLeaveAllocation(models.Model):
     ####################################################
 
     def action_approve(self):
+        """Approve the allocations: validate them, or give the first approval (``'validate1'``).
+
+        :raise UserError: when the user can neither validate nor approve an allocation
+        """
         current_employee = self.env.user.employee_id
-        allocation_to_approve = self.env['hr.leave.allocation']
-        allocation_to_validate = self.env['hr.leave.allocation']
-        for allocation in self:
-            if allocation.can_validate:
-                allocation_to_validate += allocation
-            elif allocation.can_approve:
-                allocation_to_approve += allocation
-            else:
-                raise UserError(_('Allocation must be "To Approve" in order to approve it.'))
+        allocation_to_validate, allocation_to_approve, invalid_allocations = self.partitioned('can_validate', 'can_approve')
+        if invalid_allocations:
+            raise UserError(_('Allocation must be "To Approve" in order to approve it.'))
+
+        self.filtered(lambda allocation: allocation.state == 'refuse').write(
+            {'approver_id': False, 'second_approver_id': False}
+        )
 
         allocation_to_approve.write({'state': 'validate1', 'approver_id': current_employee.id})
         allocation_to_validate._action_validate()
@@ -1003,6 +1308,7 @@ class HrLeaveAllocation(models.Model):
         return True
 
     def _action_validate(self):
+        """Set the allocations to ``'validate'`` and record the approvers."""
         current_employee = self.env.user.employee_id
 
         allocation_both = self.filtered(lambda allocation: allocation.validation_type == 'both')
@@ -1016,6 +1322,11 @@ class HrLeaveAllocation(models.Model):
         (self - allocation_both).write({'state': 'validate', 'approver_id': current_employee.id})
 
     def action_refuse(self):
+        """Refuse the allocations.
+
+        :raise UserError: when an allocation is not ``'confirm'``, ``'validate1'`` or
+            ``'validate'``
+        """
         current_employee = self.env.user.employee_id
         if any(allocation.state not in ['confirm', 'validate', 'validate1'] for allocation in self):
             raise UserError(_('Allocation request must be confirmed, second approval or validated in order to refuse it.'))
@@ -1024,9 +1335,32 @@ class HrLeaveAllocation(models.Model):
         self.activity_update()
         return True
 
+    def action_submit(self):
+        """Submit refused allocations for approval again after editing them. As at their creation, the ones of a type
+        without validation are approved at once.
+
+        :raise UserError: when an allocation is not ``'refuse'``
+        """
+        if any(allocation.state != 'refuse' for allocation in self):
+            raise UserError(self.env._('Only a refused allocation can be submitted again.'))
+        self._check_approval_update('confirm')
+        self.write({'state': 'confirm', 'approver_id': False, 'second_approver_id': False})
+        self.activity_update()
+        self.filtered(lambda allocation: allocation.validation_type == 'no_validation').action_approve()
+        return True
+
     def _check_approval_update(self, state, raise_if_not_possible=True):
-        """ Check if target state is achievable. """
-        if self.env.is_superuser():
+        """Check that the current user can move the allocations to ``state``.
+
+        Only time off administrators can approve their own allocations (unless the type needs no
+        validation). The superuser can do everything.
+
+        :param str state: target state
+        :param bool raise_if_not_possible: raise instead of returning ``False``
+        :rtype: bool
+        :raise UserError: when not possible and ``raise_if_not_possible``
+        """
+        if self.env.su:
             return True
         current_employee = self.env.user.employee_id
         is_administrator = self.env.user.has_group('hr_holidays.group_hr_holidays_manager')
@@ -1036,8 +1370,13 @@ class HrLeaveAllocation(models.Model):
             dict_all_possible_state = allocation._get_next_states_by_state()
             if allocation.state == state:
                 error_message = _('You can\'t do the same action twice.')
-            elif allocation.employee_id == current_employee and \
-                allocation.work_entry_type_id.allocation_validation_type != 'no_validation' and not is_administrator:
+            elif (
+                allocation.employee_id == current_employee
+                # submitting a refused request again is no approval
+                and not (allocation.state == 'refuse' and state == 'confirm')
+                and allocation.work_entry_type_id.allocation_validation_type != 'no_validation'
+                and not is_administrator
+            ):
                 error_message = _('Only a time off Administrator can approve/refuse their own requests.')
             elif state not in dict_all_possible_state.get(allocation.state, {}):
                 if state == 'confirm':
@@ -1075,11 +1414,16 @@ class HrLeaveAllocation(models.Model):
         return True
 
     def _get_init_accrual_plan_values(self):
+        """Return the values resetting the accrual of an allocation.
+
+        :rtype: dict
+        """
         return {
             'last_accrual': False,
             'lastcall': False,
             'nextcall': False,
             'number_of_days': 0.0,
+            'yearly_accrued_days': 0,
             'carried_over_days_expiration_date': False,
             'previous_carryover_number_of_days': 0,
         }
@@ -1094,6 +1438,7 @@ class HrLeaveAllocation(models.Model):
     # Allows user to simulate how many days an accrual plan would give from a certain start date.
     @api.onchange('date_from', 'accrual_plan_id', 'date_to', 'employee_id')
     def _onchange_process_accrual_plans(self):
+        """Simulate in the form the time the accrual plan grants from ``date_from`` until today."""
         if not self.date_from or not self.accrual_plan_id or self.state == 'validate'\
            or not self.employee_id:
             return
@@ -1107,6 +1452,13 @@ class HrLeaveAllocation(models.Model):
     # ------------------------------------------------------------
 
     def _get_responsible_for_approval(self):
+        """Return the user who must approve the allocation in its current state.
+
+        Same rules as
+        :meth:`~odoo.addons.hr_holidays.models.hr_leave.HrLeave._get_responsible_for_approval`.
+
+        :rtype: res.users
+        """
         self.ensure_one()
         responsible = self.env['res.users']
 
@@ -1131,7 +1483,7 @@ class HrLeaveAllocation(models.Model):
         approval_activity = self.env.ref('hr_holidays.mail_act_leave_allocation_second_approval')
         for allocation in self:
             if allocation.state in ['confirm', 'validate1']:
-                if allocation.work_entry_type_id.leave_validation_type != 'no_validation':
+                if allocation.work_entry_type_id.allocation_validation_type != 'no_validation':
                     if allocation.state == 'confirm':
                         activity_type = confirm_activity
                         note = _(
@@ -1180,13 +1532,17 @@ class HrLeaveAllocation(models.Model):
     def _track_template_parameters(self, tracked_fields):
         self.ensure_one()
         res = super()._track_template_parameters(tracked_fields)
-        if 'state' in tracked_fields and self.state == 'validate':
-            subtype = self.work_entry_type_id.allocation_notif_subtype_id or self.env.ref('hr_holidays.mt_leave_allocation')
+        is_requested_by_employee = self.employee_id.user_id and self.create_uid == self.employee_id.user_id
+        if 'state' in tracked_fields and self.state == 'validate' and is_requested_by_employee:
+            subtype = (
+                self.work_entry_type_id.allocation_notif_subtype_id
+                or self.env.ref('hr_holidays.mt_leave_allocation', raise_if_not_found=False)
+            )
             if self.employee_id:
                 partner = self.employee_id.work_contact_id or self.employee_id.user_id.partner_id
             res['state'] = (self.env.ref('hr_holidays.mail_template_allocation_confirmed'), {
                 'auto_delete_keep_log': False,
-                'subtype_id': subtype.id,
+                'subtype_id': subtype.id if subtype else False,
                 'email_layout_xmlid': 'mail.mail_notification_layout',
                 'partner_ids': partner.ids if partner else [],
             })

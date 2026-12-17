@@ -1,9 +1,9 @@
 import { DYNAMIC_FIELD_PLUGINS } from "@html_editor/backend/dynamic_field/dynamic_field_plugin";
 import { HtmlViewer } from "@html_editor/components/html_viewer/html_viewer";
 import { EditorVersionPlugin } from "@html_editor/core/editor_version_plugin";
-import { isHtmlContentSupported } from "@html_editor/core/selection_plugin";
 import { stripVersion } from "@html_editor/html_migrations/html_migrations_utils";
 import { HtmlUpgradeManager } from "@html_editor/html_migrations/html_upgrade_manager";
+import { extractUnmappedAttachmentsIds } from "@html_editor/main/media/media_plugin";
 import { stripHistoryIds } from "@html_editor/others/collaboration/collaboration_odoo_plugin";
 import {
     MAIN_EMBEDDINGS,
@@ -24,11 +24,11 @@ import {
     markup,
     proxy,
     signal,
-    status,
     t,
     useApp,
     useEffect,
     useProps,
+    useScope,
 } from "@odoo/owl";
 import { localization } from "@web/core/l10n/localization";
 import { _t } from "@web/core/l10n/translation";
@@ -87,6 +87,8 @@ export class HtmlField extends Component {
     get classList() {
         return ["o-html-field"];
     }
+
+    scope = useScope();
 
     setup() {
         this.htmlUpgradeManager = new HtmlUpgradeManager();
@@ -222,51 +224,53 @@ export class HtmlField extends Component {
         this.props.record.model.bus.trigger("FIELD_IS_DIRTY", this.isDirty);
     }
 
+    /**
+     * Hook to pre-compute values before cloning the editable content
+     * in @see getEditorContent
+     */
+    prepareSaveWithPendingImages() {}
+
+    savePendingImages(content) {
+        return this.editor.shared.imageSave?.savePendingImagesInClone(content);
+    }
+
     async getEditorContent() {
+        this.prepareSaveWithPendingImages();
         const content = this.editor.getElContent();
-        const oldSrcToNewSrcMap = await this.editor.shared.imageSave?.savePendingImages(content);
-        // Update the actual editable if still in the DOM.
-        if (this.editor.editable && oldSrcToNewSrcMap) {
-            this.editor.editable
-                .querySelectorAll(".o_b64_image_to_save, .o_modified_image_to_save")
-                .forEach((unsavedImage) => {
-                    const oldSrc = unsavedImage.getAttribute("src");
-                    if (oldSrcToNewSrcMap.has(oldSrc)) {
-                        unsavedImage.setAttribute("src", oldSrcToNewSrcMap.get(oldSrc));
-                    }
-                    unsavedImage.classList.remove(
-                        "o_b64_image_to_save",
-                        "o_modified_image_to_save"
-                    );
-                });
-        }
+        await this.savePendingImages(content);
         return content;
     }
 
     async _commitChanges({ urgent }) {
-        if (status(this) === "destroyed") {
+        if (this.scope.isDestroyed() || !this.isDirty) {
             return;
         }
-        if (this.isDirty) {
-            if (this.state.showCodeView) {
-                await this.updateValue(this.codeViewRef().value);
-                return;
-            }
-            if (urgent) {
-                await this.updateValue(this.editor.getContent());
-            }
-            const changeId = this.lastChangeId;
-            const el = await this.getEditorContent();
-            this.pendingAttachmentsService.addPendingAttachments(
-                this.props.record?.resId,
-                this.editor?.shared?.media?.extractUnmappedAttachmentsIds(this.editor.editable)
-            );
-            const content = el.innerHTML;
-            this.clearElementToCompare(el);
-            const comparisonValue = el.innerHTML;
-            if (!urgent || (urgent && this.lastValue !== comparisonValue)) {
-                await this.updateValue(content, { changeId });
-            }
+        const recordResId = this.props.record?.resId;
+        if (this.state.showCodeView) {
+            await this.updateValue(this.codeViewRef().value);
+            return;
+        }
+        if (urgent) {
+            await this.updateValue(this.editor.getContent());
+        }
+        if (this.scope.isDestroyed() || recordResId !== this.props.record.resId) {
+            return;
+        }
+        const changeId = this.lastChangeId;
+        const editable = this.editor.editable;
+        const el = await this.getEditorContent();
+        if (recordResId !== this.props.record.resId) {
+            return;
+        }
+        this.pendingAttachmentsService.addPendingAttachments(
+            recordResId,
+            extractUnmappedAttachmentsIds(editable)
+        );
+        const content = el.innerHTML;
+        this.clearElementToCompare(el);
+        const comparisonValue = el.innerHTML;
+        if (!urgent || (urgent && this.lastValue !== comparisonValue)) {
+            await this.updateValue(content, { changeId });
         }
     }
 
@@ -299,6 +303,7 @@ export class HtmlField extends Component {
         this.state.showCodeView = this.state.forceCodeView || !this.state.showCodeView;
         if (!this.state.showCodeView && this.editor) {
             this.editor.editable.innerHTML = this.value;
+            this.editor.processThrough("html_compatibility_processors", this.editor.editable);
             this.editor.shared.history.commit();
         }
     }
@@ -341,7 +346,7 @@ export class HtmlField extends Component {
             getPendingAttachmentsIds: () => {
                 this.pendingAttachmentsService.addPendingAttachments(
                     this.props.record?.resId,
-                    this.editor?.shared?.media?.extractUnmappedAttachmentsIds(this.editor.editable)
+                    extractUnmappedAttachmentsIds(this.editor.editable)
                 );
                 return this.pendingAttachmentsService.pendingAttachmentIds[
                     this.props.record?.resId
@@ -365,9 +370,9 @@ export class HtmlField extends Component {
         if (
             !("allowVideo" in config) &&
             !this.props.embeddedComponents &&
-            (sanitize_tags || (sanitize_tags === undefined && sanitize))
+            (sanitize_tags || sanitize)
         ) {
-            config.allowVideo = false; // Tag-sanitized fields remove videos.
+            config.allowVideo = false;
         }
         if (this.props.codeview) {
             config.resources = {
@@ -378,7 +383,6 @@ export class HtmlField extends Component {
                         description: _t("Code view"),
                         icon: "code",
                         run: this.toggleCodeView.bind(this),
-                        isAvailable: isHtmlContentSupported,
                     },
                 ],
                 toolbar_groups: withSequence(100, {
@@ -443,6 +447,12 @@ export const htmlField = {
         }
         if ("allowChecklist" in options) {
             editorConfig.allowChecklist = Boolean(options.allowChecklist);
+        }
+        if ("allowScrollableTables" in options) {
+            editorConfig.allowScrollableTables = Boolean(options.allowScrollableTables);
+        }
+        if ("saveScrollableTables" in options) {
+            editorConfig.saveScrollableTables = Boolean(options.saveScrollableTables);
         }
         if ("allowAttachmentCreation" in options) {
             editorConfig.allowImage = Boolean(options.allowAttachmentCreation);
@@ -524,7 +534,9 @@ const pendingAttachmentsService = {
             if (!pendingAttachmentIds[recordId]) {
                 pendingAttachmentIds[recordId] = [];
             }
-            pendingAttachmentIds[recordId].push(...ids);
+            if (ids) {
+                pendingAttachmentIds[recordId].push(...ids);
+            }
         }
         function clearPendingAttachments(recordId) {
             delete pendingAttachmentIds[recordId];

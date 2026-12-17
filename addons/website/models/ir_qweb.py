@@ -6,7 +6,7 @@ from collections import OrderedDict
 from odoo import models
 from odoo.http import request
 from odoo.addons.website.tools import add_form_signature
-
+from odoo.exceptions import AccessError
 
 re_background_image = re.compile(r"(background-image\s*:\s*url\(\s*['\"]?\s*)([^)'\"]+)")
 re_translate_span = re.compile(r'<span.+?data-oe-translation-source-sha.+?>(.+?)</span>')
@@ -77,8 +77,15 @@ class IrQweb(models.AbstractModel):
         atts = super()._post_processing_att(tagName, atts)
 
         website = self.env.website
-        if website and tagName == 'img' and 'loading' not in atts:
-            atts['loading'] = 'lazy'  # default is auto
+
+        if website and tagName == 'img':
+            if 'loading' not in atts:
+                atts['loading'] = 'lazy'  # default is auto
+            if len(dimensions := atts.get('data-img-dimensions', '').split(' ')) == 3:
+                src, natural_width, natural_height = dimensions
+                if src == atts.get('src'):
+                    atts['width'] = natural_width
+                    atts['height'] = natural_height
 
         if self.env.context.get('inherit_branding') or self.env.context.get('rendering_bundle') or \
            self.env.context.get('edit_translations') or self.env.context.get('debug') or (request and request.session.debug):
@@ -117,3 +124,10 @@ class IrQweb(models.AbstractModel):
         if isinstance(atts.get('style'), str) and 'background-image' in atts['style']:
             atts['style'] = re_background_image.sub(lambda m: '%s%s' % (m[1], url_adapter(m[2])), atts['style'])
         return atts
+
+    def _can_user_modify(self, record):
+        try:
+            self.env.website._check_user_can_modify(record)
+        except AccessError:
+            return False
+        return True

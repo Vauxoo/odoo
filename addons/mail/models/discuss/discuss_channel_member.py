@@ -42,7 +42,7 @@ class DiscussChannelMember(models.Model):
     # state
     is_favorite = fields.Boolean("Favorite")
     seen_message_id = fields.Many2one('mail.message', string='Last Seen', index="btree_not_null")
-    new_message_separator = fields.Integer(help="Message id before which the separator should be displayed", default=0, required=True)
+    new_message_separator = fields.Integer(help="Message id before which the separator should be displayed", default=0, required=True, bigint=True)
     message_unread_counter = fields.Integer('Unread Messages Counter', compute='_compute_message_unread', compute_sudo=True)
     is_unread = fields.Boolean(
         "Has unread messages",
@@ -80,7 +80,7 @@ class DiscussChannelMember(models.Model):
         self.env["discuss.channel"].flush_model()
         self.env["discuss.channel.member"].flush_model()
         self.env["mail.message"].flush_model()
-        self.env.cr.execute(
+        self.env.cr.execute(SQL(
             """
             SELECT member.id
               FROM discuss_channel_member member
@@ -97,20 +97,23 @@ class DiscussChannelMember(models.Model):
                AND NOT EXISTS (
                    SELECT 1
                      FROM mail_message
-                    WHERE mail_message.res_id = channel.id
-                      AND mail_message.model = 'discuss.channel'
+                    WHERE %(is_channel_message)s
                       AND mail_message.id >= member.new_message_separator
                       AND mail_message.message_type NOT IN ('notification', 'user_notification')
                )
             """,
-            {"outdated_dt": outdated_dt},
-        )
+            is_channel_message=self.env["discuss.channel"]._get_message_sql(
+                SQL("mail_message"),
+                SQL("channel.id"),
+            ),
+            outdated_dt=outdated_dt,
+        ))
         members = self.env["discuss.channel.member"].search(
             [("id", "in", [row[0] for row in self.env.cr.fetchall()])],
         )
         members.unpin_dt = fields.Datetime.now()
         for member, store in members._get_member_store_list():
-            store.add(member.channel_id, {"close_chat_window": True})
+            store.add(member.channel_id, lambda res: res.attr("close_chat_window", True, version=False))
 
     @api.constrains('partner_id')
     def _contrains_no_public_member(self):
@@ -121,7 +124,10 @@ class DiscussChannelMember(models.Model):
     @api.constrains("channel_role", "channel_id")
     def _check_channel_role_supported(self):
         for member in self:
-            if member.channel_role and member.channel_id.channel_type not in ["group", "channel"]:
+            if (
+                member.channel_role
+                and member.channel_id.channel_type not in member.channel_id._role_allowed_channel_types()
+            ):
                 raise ValidationError(
                     _(
                         "The role '%(role_name)s' is not supported for the channel type '%(channel_type)s'.",
@@ -133,6 +139,16 @@ class DiscussChannelMember(models.Model):
     def _compute_can_unlink(self):
         for member in self:
             member.can_unlink = member.has_access("unlink")
+
+    @api.constrains("channel_id", "rtc_inviting_session_id")
+    def _constrains_rtc_inviting_session_id(self):
+        for member in self:
+            # sudo: discuss.channel.rtc.session - reading its channel to validate is acceptable
+            if (
+                member.rtc_inviting_session_id
+                and member.rtc_inviting_session_id.sudo().channel_id != member.channel_id
+            ):
+                raise ValidationError(_("The call invitation must belong to the member's channel."))
 
     @api.depends_context("uid", "guest")
     def _compute_is_self(self):
@@ -176,14 +192,13 @@ class DiscussChannelMember(models.Model):
         if self.ids:
             self.env['mail.message'].flush_model()
             self.flush_recordset(['channel_id', 'new_message_separator'])
-            self.env.cr.execute("""
+            self.env.cr.execute(SQL("""
                      SELECT count(mail_message.id) AS count,
                             discuss_channel_member.id
                        FROM mail_message
                  INNER JOIN discuss_channel_member
-                         ON discuss_channel_member.channel_id = mail_message.res_id
-                      WHERE mail_message.model = 'discuss.channel'
-                        AND mail_message.message_type != 'user_notification'
+                         ON %(is_channel_message)s
+                      WHERE mail_message.message_type != 'user_notification'
                         AND (
                             mail_message.message_type != 'notification'
                             OR mail_message.subtype_id = %(subtype_id)s
@@ -191,7 +206,16 @@ class DiscussChannelMember(models.Model):
                         AND mail_message.id >= discuss_channel_member.new_message_separator
                         AND discuss_channel_member.id IN %(ids)s
                    GROUP BY discuss_channel_member.id
-            """, {"ids": tuple(self.ids), "subtype_id": self.env["ir.model.data"]._xmlid_to_res_id("mail.mt_important_notification")})
+            """,
+                ids=tuple(self.ids),
+                is_channel_message=self.env["discuss.channel"]._get_message_sql(
+                    SQL("mail_message"),
+                    SQL("discuss_channel_member.channel_id"),
+                ),
+                subtype_id=self.env["ir.model.data"]._xmlid_to_res_id(
+                    "mail.mt_important_notification",
+                ),
+            ))
             unread_counter_by_member = {res['id']: res['count'] for res in self.env.cr.dictfetchall()}
             for member in self:
                 member.message_unread_counter = unread_counter_by_member.get(member.id)
@@ -208,8 +232,7 @@ class DiscussChannelMember(models.Model):
             EXISTS (
                 SELECT 1
                   FROM mail_message
-                 WHERE mail_message.model = 'discuss.channel'
-                   AND mail_message.res_id = %(channel_id)s
+                 WHERE %(is_channel_message)s
                     AND mail_message.message_type != 'user_notification'
                     AND (
                         mail_message.message_type != 'notification'
@@ -218,7 +241,10 @@ class DiscussChannelMember(models.Model):
                    AND mail_message.id >= %(separator)s
             )
             """,
-            channel_id=table.channel_id,
+            is_channel_message=self.env["discuss.channel"]._get_message_sql(
+                SQL("mail_message"),
+                table.channel_id,
+            ),
             separator=table.new_message_separator,
             subtype_id=self.env["ir.model.data"]._xmlid_to_res_id("mail.mt_important_notification"),
         )
@@ -253,6 +279,29 @@ class DiscussChannelMember(models.Model):
         'CHECK((partner_id IS NOT NULL AND guest_id IS NULL) OR (partner_id IS NULL AND guest_id IS NOT NULL))',
         'A channel member must be a partner or a guest.',
     )
+
+    @api.model
+    def _load_records_create(self, vals_list):
+        # A data member loses its xmlid when its partner leaves the channel: reuse the member
+        # created by joining again (module data only, imports must still report duplicates).
+        if not self.env.context.get("install_mode"):
+            return super()._load_records_create(vals_list)
+        existing = {}
+        for index, vals in enumerate(vals_list):
+            if vals.get("channel_id") and vals.get("partner_id"):
+                member = self.search([
+                    ("channel_id", "=", vals["channel_id"]),
+                    ("partner_id", "=", vals["partner_id"]),
+                ], limit=1)
+                if member:
+                    existing[index] = member
+        new_members = iter(super()._load_records_create(
+            [vals for index, vals in enumerate(vals_list) if index not in existing]
+        ))
+        return self.browse([
+            existing[index].id if index in existing else next(new_members).id
+            for index in range(len(vals_list))
+        ])
 
     @api.model_create_multi
     def create(self, vals_list):
@@ -316,7 +365,8 @@ class DiscussChannelMember(models.Model):
         res["channel_id", None].attr("channel_role", sudo=True)
         res["channel_id", None].attr("invitation_sent_dt")
         res[None].extend(["custom_notifications", "is_favorite"])
-        res[None].extend(["is_pinned", "last_interest_dt", "message_unread_counter"])
+        res[None].extend(["is_pinned", "last_interest_dt"])
+        res[None].attr("message_unread_counter", version=False)
         res[None].extend(["mute_until_dt", "new_message_separator"])
         # sudo: discuss.channel.rtc.session - each member can see who is inviting them
         res[None].one("rtc_inviting_session_id", "_store_extra_fields", sudo=True)
@@ -326,7 +376,11 @@ class DiscussChannelMember(models.Model):
         super()._store_sync_extra_fields(res)
         self._store_identifying_fields(res)
         if "message_unread_counter" in res:
-            res.attr("message_unread_counter_bus_id", self.env["bus.bus"].sudo()._bus_last_id())
+            res.attr(
+                "message_unread_counter_bus_id",
+                self.env["bus.bus"].sudo()._bus_last_id(),
+                version=False,
+            )
         if "is_pinned" in res:
             res.remove("is_pinned")
             res.one("channel_id", "_store_channel_fields", predicate=lambda m: m.is_pinned)
@@ -337,11 +391,16 @@ class DiscussChannelMember(models.Model):
         post_leave_message = self.env.context.get("post_leave_message") is POST_LEAVE_MESSAGE
         for member in self:
             channel = member.channel_id
-            channel.message_unsubscribe(member.partner_id.ids)
             if close_chat_window:
                 for bus_channel in member._bus_channels():
                     custom_store = Store(bus_channel=bus_channel)
-                    custom_store.add(channel, {"close_chat_window": True, "isLocallyPinned": False})
+                    custom_store.add(
+                        channel,
+                        lambda res: (
+                            res.attr("close_chat_window", True, version=False),
+                            res.attr("isLocallyPinned", False, version=False),
+                        ),
+                    )
             if channel.channel_type != "channel" and post_leave_message:
                 notification = Markup(
                     '<div class="o_mail_notification" data-oe-type="channel-left">%s</div>',
@@ -390,7 +449,7 @@ class DiscussChannelMember(models.Model):
                 lambda res: res.many("channel_name_member_ids", "_store_member_fields", sort="id"),
             )
         for channel, members in members_by_channel.items():
-            stores[channel].delete(members).add(channel, ["member_count"])
+            stores[channel].delete(members).add(channel, lambda res: res.attr("member_count", version=False))
         return res
 
     def _bus_channels(self):
@@ -400,13 +459,14 @@ class DiscussChannelMember(models.Model):
         """ Broadcast the typing notification to channel members
             :param is_typing: (boolean) tells whether the members are typing or not
         """
+        version = self.env.cr.now()
         for member in self:
             Store(bus_channel=member.channel_id).add(
                 member,
                 lambda res: (
                     res.from_method("_store_member_fields"),
-                    res.attr("isTyping", is_typing),
-                    res.attr("is_typing_dt", fields.Datetime.now()),
+                    res.attr("isTyping", is_typing, version=version),
+                    res.attr("is_typing_dt", fields.Datetime.now(), version=version),
                 ),
             )
 
@@ -598,10 +658,12 @@ class DiscussChannelMember(models.Model):
 
     def _get_recording_permissions(self, user, sfu_url=True):
         can_record = bool(user and user._is_internal() and sfu_url)
+        channel = self.channel_id
+        can_record_media = can_record and channel._has_recording_feature()
         return {
-            "audioRecording": can_record,
-            "transcription": False,
-            "videoRecording": can_record,
+            "audioRecording": can_record_media,
+            "transcription": can_record and channel._has_transcription_feature(),
+            "videoRecording": can_record_media,
         }
 
     def _get_rtc_server_info(self, rtc_session, ice_servers=None, key=None):
@@ -703,24 +765,30 @@ class DiscussChannelMember(models.Model):
                     "_store_avatar_card_fields",
                     value=members,
                     mode="ADD",
+                    version=False,
                 ),
             )
-            devices, private_key, public_key = self.channel_id._web_push_get_partners_parameters(members.partner_id.ids)
+            devices, private_key, public_key = self.env["mail.push.device"]._web_push_get_partners_parameters(members.partner_id.ids)
             if devices:
-                if self.channel_id.channel_type != 'chat':
+                user, guest = self.env["res.users"]._get_current_persona()
+                caller = guest or user.partner_id
+                icon = f"/web/image/{caller._name}/{caller.id}/avatar_128"
+                if self.channel_id.channel_type == "group":
                     icon = f"/web/image/discuss.channel/{self.channel_id.id}/avatar_128"
-                elif guest := self.env["mail.guest"]._get_guest_from_context():
-                    icon = f"/web/image/mail.guest/{guest.id}/avatar_128"
-                elif partner := self.env.user.partner_id:
-                    icon = f"/web/image/res.partner/{partner.id}/avatar_128"
                 languages = [partner.lang for partner in devices.partner_id]
                 payload_by_lang = {}
                 for lang in languages:
+                    if self.channel_id.channel_type == "chat":
+                        title = caller.name
+                    elif self.channel_id.channel_type == "channel":
+                        title = f"#{self.channel_id.display_name}"
+                    else:
+                        title = self.channel_id.with_context(lang=lang).display_name
                     env_lang = self.with_context(lang=lang).env
                     payload_by_lang[lang] = {
-                        "title": env_lang._("Incoming call"),
+                        "title": title,
                         "options": {
-                            "body": env_lang._("Conference: %s", self.channel_id.display_name),
+                            "body": env_lang._("Incoming call"),
                             "icon": icon,
                             "vibrate": [100, 50, 100],
                             "requireInteraction": True,
@@ -745,7 +813,7 @@ class DiscussChannelMember(models.Model):
                             ]
                         }
                     }
-                self.channel_id._web_push_send_notification(devices, private_key, public_key, payload_by_lang=payload_by_lang)
+                devices._web_push_send_notification(private_key, public_key, payload_by_lang=payload_by_lang)
         return members
 
     def _mark_as_read(self, last_message_id):
@@ -759,12 +827,14 @@ class DiscussChannelMember(models.Model):
         if self.invitation_sent_dt:
             # Reading the channel is showing up: the invitation is no longer pending.
             self.invitation_sent_dt = False
-        domain = [
-            ("model", "=", "discuss.channel"),
-            ("res_id", "=", self.channel_id.id),
-            ("id", "<=", last_message_id),
-        ]
-        last_message = self.env['mail.message'].search(domain, order="id DESC", limit=1)
+        domain = (
+            self.channel_id._get_message_domain()
+            & Domain("id", "<=", last_message_id)
+            & self.env["mail.message"]._get_search_domain_share()
+        )
+        # sudo: technical method, actual ACL should not impact mark as read, but
+        # include share domain to avoid leaking message IDs
+        last_message = self.env["mail.message"].sudo().search(domain, order="id DESC", limit=1)
         if not last_message:
             return
         self._set_last_seen_message(last_message)
@@ -805,8 +875,8 @@ class DiscussChannelMember(models.Model):
                 Store(bus_channel=bus_channel).add(
                     self,
                     lambda res: (
-                        res.attr("message_unread_counter"),
-                        res.attr("message_unread_counter_bus_id", bus_last_id),
+                        res.attr("message_unread_counter", version=False),
+                        res.attr("message_unread_counter_bus_id", bus_last_id, version=False),
                         res.attr("new_message_separator"),
                         res.from_method("_store_identifying_fields"),
                     ),

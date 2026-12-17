@@ -1,4 +1,5 @@
-import { useForwardRefsToParent } from "@mail/utils/common/hooks";
+import { MessageHighlightPlugin } from "@mail/core/common/message_highlight_plugin";
+import { useForwardRefsToParent, useMaybePlugin } from "@mail/utils/common/hooks";
 import { Component, htmlEscape, markup, signal, t, useProps } from "@odoo/owl";
 import { _t } from "@web/core/l10n/translation";
 import { useService } from "@web/core/utils/hooks";
@@ -12,6 +13,7 @@ export class NotificationMessage extends Component {
         useForwardRefsToParent("messageRefs", (props) => props.message.id, this.rootRef);
         this.htmlEscape = htmlEscape;
         this.store = useService("mail.store");
+        this.messageHighlight = useMaybePlugin(MessageHighlightPlugin);
         this.props = useProps({
             message: t.instanceOf(this.store["mail.message"]),
             messageRefs: t.instanceOf(Map).optional(),
@@ -26,11 +28,9 @@ export class NotificationMessage extends Component {
         this.store.handleClickOnLink(ev, this.props.thread);
         const { oeType, oeId } = ev.target.dataset;
         if (oeType === "highlight") {
-            await this.env.messageHighlight?.highlightMessage(
+            await this.messageHighlight?.highlightMessage(
                 this.store["mail.message"].insert({
                     id: Number(oeId),
-                    res_id: this.props.thread.id,
-                    model: this.props.thread.model,
                     thread: this.props.thread,
                 })
             );
@@ -55,7 +55,7 @@ export class NotificationMessage extends Component {
             }
         );
     }
-    
+
     get showDate() {
         return true;
     }
@@ -76,6 +76,24 @@ export class NotificationMessage extends Component {
             .map(([unit, amount]) => unit);
         return _t("Call lasted %(duration)s.", {
             duration: duration.shiftTo(...units).toHuman({ unitDisplay: "short" }),
+        });
+    }
+
+    get pinInformation() {
+        return _t(
+            "%(user)s pinned %(message_link_start)sa message%(message_link_end)s to this channel.",
+            {
+                user: this.message.authorName,
+                message_link_start: markup`<a href="#" data-oe-type="highlight" data-oe-id="${this.message.pinnedMessageId}">`,
+                message_link_end: markup`</a>`,
+            }
+        );
+    }
+
+    get seeAllPinsInformation() {
+        return _t("See %(pins_link_start)sall pinned messages%(pins_link_end)s.", {
+            pins_link_start: markup`<a href="#" data-oe-type="pin-menu">`,
+            pins_link_end: markup`</a>`,
         });
     }
 

@@ -6,15 +6,25 @@ import { useAttachmentUploader } from "@mail/core/common/attachment_uploader_hoo
 import { usePopoutAttachment } from "@mail/core/common/attachment_view";
 import { MailAttachmentDropzone } from "@mail/core/common/mail_attachment_dropzone";
 import { MessageCardList } from "@mail/core/common/message_card_list";
-import { useMessageSearch } from "@mail/core/common/message_search_hook";
+import { MessageSearchPlugin } from "@mail/core/common/message_search_plugin";
 import { SearchMessageInput } from "@mail/core/common/search_message_input";
 import { SearchMessageResult } from "@mail/core/common/search_message_result";
 import { Activity } from "@mail/core/web/activity";
-import { FollowerList } from "@mail/core/web/follower_list";
+import { FollowerList, useFollowerListNavigation } from "@mail/core/web/follower_list";
 import { groupAttachments } from "@mail/utils/common/attachments";
+import { mergeProps } from "@mail/utils/common/hooks";
 import { assignGetter, isDragSourceExternalFile } from "@mail/utils/common/misc";
 
-import { status, t, untrack, useEffect, useOnChange, useProps } from "@odoo/owl";
+import {
+    providePlugins,
+    t,
+    untrack,
+    useEffect,
+    useOnChange,
+    usePlugin,
+    useProps,
+    useScope,
+} from "@odoo/owl";
 
 import { Dropdown } from "@web/core/dropdown/dropdown";
 import { useDropdownState } from "@web/core/dropdown/dropdown_hooks";
@@ -22,10 +32,11 @@ import { useCustomDropzone } from "@web/core/dropzone/dropzone_hook";
 import { _t } from "@web/core/l10n/translation";
 import { rpc } from "@web/core/network/rpc";
 import { KeepLast } from "@web/core/utils/concurrency";
-import { useService } from "@web/core/utils/hooks";
 import { patch } from "@web/core/utils/patch";
 import { Record } from "@web/model/relational_model/record";
 import { FileUploader } from "@web/views/fields/file_handler";
+import { isMobileOS } from "@web/core/browser/feature_detection";
+import { DialogPlugin } from "@web/core/dialog/dialog_plugin";
 
 const CHATTER_PANEL = Object.freeze({
     ATTACHMENT: "ATTACHMENT",
@@ -50,37 +61,36 @@ Object.assign(Chatter.components, {
 
 /**
  * @type {import("@mail/chatter/web_portal_project/chatter").Chatter }
- * @typedef {Object} Props
- * @property {function} [close]
  */
 const chatterPatch = {
     setup() {
         super.setup(...arguments);
+        this.scope = useScope();
         // bind once so the references stay stable across renders
         this.onActivityChanged = this.onActivityChanged.bind(this);
         this.reloadParentView = this.reloadParentView.bind(this);
-        this.webChatterProps = useProps({
-            close: t.function([]).optional(),
-            has_activities: t.boolean().optional(true),
-            hasAttachmentPreview: t.boolean().optional(false),
-            hasParentReloadOnActivityChanged: t.boolean().optional(false),
-            hasParentReloadOnAttachmentsChanged: t.boolean().optional(false),
-            hasParentReloadOnFollowersUpdate: t.boolean().optional(false),
-            hasParentReloadOnMessagePosted: t.boolean().optional(false),
-            isAttachmentBoxVisibleInitially: t.boolean().optional(false),
-            isChatterAside: t.boolean().optional(false),
-            isInFormSheetBg: t.boolean().optional(true),
-            record: t.instanceOf(Record).optional(),
-            saveRecord: t.function([]).optional(),
-        });
+        mergeProps(
+            this.props,
+            useProps({
+                has_activities: t.boolean().optional(true),
+                hasAttachmentPreview: t.boolean().optional(false),
+                hasParentReloadOnActivityChanged: t.boolean().optional(false),
+                hasParentReloadOnAttachmentsChanged: t.boolean().optional(false),
+                hasParentReloadOnFollowersUpdate: t.boolean().optional(false),
+                hasParentReloadOnMessagePosted: t.boolean().optional(false),
+                isAttachmentBoxVisibleInitially: t.boolean().optional(false),
+                isChatterAside: t.boolean().optional(false),
+                record: t.instanceOf(Record).optional(),
+                saveRecord: t.function([]).optional(),
+            })
+        );
         // When there's no highlight in the URL (e.g. the record was opened in a new
         // window from the messaging menu), fall back to the one carried by the action
         // context.
-        this.highlightMessage ??= this.webChatterProps.record?.context?.highlight_message_id;
-        this.orm = useService("orm");
+        this.highlightMessage ??= this.props.record?.context?.highlight_message_id;
         this.keepLastSuggestedRecipientsUpdate = new KeepLast();
         useEffect(() => {
-            const record = this.webChatterProps.record;
+            const record = this.props.record;
             // Track the record identity + all of its field changes.
             if (record?.data) {
                 Object.keys(record.data).forEach((field) => record.data[field]);
@@ -90,7 +100,7 @@ const chatterPatch = {
         this.attachmentPopout = usePopoutAttachment({ thread: this.thread });
         this.CHATTER_PANEL = CHATTER_PANEL;
         Object.assign(this.state, {
-            activePanel: this.webChatterProps.isAttachmentBoxVisibleInitially
+            activePanel: this.props.isAttachmentBoxVisibleInitially
                 ? CHATTER_PANEL.ATTACHMENT
                 : CHATTER_PANEL.NONE,
             composerType: false,
@@ -101,14 +111,17 @@ const chatterPatch = {
             showAttachmentLoading: false,
             showScheduledMessages: true,
         });
-        this.dialog = useService("dialog");
-        this.messageSearch = useMessageSearch();
+        this.dialog = usePlugin(DialogPlugin);
+        providePlugins([MessageSearchPlugin], { thread: this.thread });
+        this.messageSearch = usePlugin(MessageSearchPlugin);
         this.attachmentUploader = useAttachmentUploader(this.thread);
         this.followerListDropdown = useDropdownState();
+        this.followerListNavigation = useFollowerListNavigation(this.followerListDropdown);
         /** @type {number|null} */
         this.loadingAttachmentTimeout = null;
         /** @type {Map<string, Function>} */
         this.uploadHandlers = new Map();
+        this.isMobileOS = isMobileOS();
         useCustomDropzone(
             this.rootRef,
             MailAttachmentDropzone,
@@ -122,7 +135,7 @@ const chatterPatch = {
                     if (isDragSourceExternalFile(ev.dataTransfer)) {
                         const files = [...ev.dataTransfer.files];
                         if (!this.state.thread.id) {
-                            const saved = await this.webChatterProps.saveRecord?.();
+                            const saved = await this.props.saveRecord?.();
                             if (!saved) {
                                 return;
                             }
@@ -134,12 +147,13 @@ const chatterPatch = {
                                 this.reloadParentView();
                             }
                         });
+                        this.closeSearch();
                         this.state.activePanel = CHATTER_PANEL.ATTACHMENT;
                     }
                 },
             },
             () =>
-                (!this.store.meetingViewOpened || this.env.inMeetingView) &&
+                (!this.store.meetingViewOpened || this.ancestors.inMeetingView) &&
                 (this.thread()?.isTransient || this.thread()?.canPostMessage) &&
                 !this.thread()?.messageInEdition?.composer?.isEditComposerVisible
         );
@@ -159,9 +173,10 @@ const chatterPatch = {
                     this.state.showAttachmentLoading = false;
                     if (
                         this.state.activePanel !== CHATTER_PANEL.ATTACHMENT &&
-                        this.webChatterProps.isAttachmentBoxVisibleInitially &&
+                        this.props.isAttachmentBoxVisibleInitially &&
                         this.attachments.length > 0
                     ) {
+                        this.closeSearch();
                         this.state.activePanel = CHATTER_PANEL.ATTACHMENT;
                     }
                 }
@@ -201,33 +216,30 @@ const chatterPatch = {
                 email = value;
             }
         }
-        if ((!partnerIds.length && !email) || mode !== "message" || status(this) === "destroyed") {
+        if ((!partnerIds.length && !email) || mode !== "message" || this.scope.isDestroyed()) {
             return;
         }
+        const thread = this.thread();
         const recipients = await this.keepLastSuggestedRecipientsUpdate.add(
             rpc("/mail/thread/recipients/get_suggested_recipients", {
-                thread_model: this.thread().model,
-                thread_id: this.thread().id,
+                thread_model: thread.model,
+                thread_id: thread.id,
                 partner_ids: partnerIds,
                 main_email: email,
             })
         );
-        if (status(this) === "destroyed" && !this.state.thread) {
-            return;
-        }
-        this.state.thread.suggestedRecipients = recipients.map((result) => ({
+        thread.suggestedRecipients = recipients.map((result) => ({
             display_name: result.display_name,
             email: result.email,
             partner_id: result.partner_id,
             name: result.name || result.email,
             recipient_type: result.recipient_type,
         }));
-        this.state.thread.additionalRecipients = this.state.thread.additionalRecipients.filter(
-            (additionalRecipient) =>
-                this.state.thread.suggestedRecipients.every(
-                    (suggestedRecipient) =>
-                        suggestedRecipient.partner_id !== additionalRecipient.partner_id
-                )
+        thread.additionalRecipients = thread.additionalRecipients.filter((additionalRecipient) =>
+            thread.suggestedRecipients.every(
+                (suggestedRecipient) =>
+                    suggestedRecipient.partner_id !== additionalRecipient.partner_id
+            )
         );
     },
 
@@ -269,10 +281,10 @@ const chatterPatch = {
         return _t("Delete %(count)s files", { count });
     },
 
-    get subEnv() {
-        const res = super.subEnv;
-        assignGetter(res.inChatter, { aside: () => this.webChatterProps.isChatterAside });
-        Object.assign(res.inChatter, { toggleComposer: this.toggleComposer.bind(this) });
+    get chatterAncestor() {
+        const res = super.chatterAncestor;
+        assignGetter(res, { aside: () => this.props.isChatterAside });
+        Object.assign(res, { toggleComposer: this.toggleComposer.bind(this) });
         return res;
     },
 
@@ -280,9 +292,6 @@ const chatterPatch = {
         return _t("Show Followers");
     },
 
-    get followingText() {
-        return _t("Following");
-    },
     get hasPinnedMessages() {
         return (
             this.state.thread?.has_pinned_messages || this.state.thread?.pinnedMessages?.length > 0
@@ -333,7 +342,6 @@ const chatterPatch = {
         } else {
             this.onThreadCreated?.(this.state.thread);
             this.onThreadCreated = null;
-            this.messageSearch.thread = this.state.thread;
             this.closeSearch();
         }
     },
@@ -357,19 +365,20 @@ const chatterPatch = {
         if (!thread?.id || !this.state.thread?.eq(thread)) {
             return;
         }
-        this.updateRecipients(this.webChatterProps.record);
+        await thread.fetchThreadData(requestList.filter((r) => r !== "messages"));
+        this.updateRecipients(this.props.record);
     },
 
     onActivityChanged(thread) {
         this.load(thread, this.initialRequestList);
-        if (this.webChatterProps.hasParentReloadOnActivityChanged) {
+        if (this.props.hasParentReloadOnActivityChanged) {
             this.reloadParentView();
         }
     },
 
     onAddFollowers() {
         this.load(this.state.thread, ["followers", "suggestedRecipients"]);
-        if (this.webChatterProps.hasParentReloadOnFollowersUpdate) {
+        if (this.props.hasParentReloadOnFollowersUpdate) {
             this.reloadParentView();
         }
     },
@@ -392,7 +401,7 @@ const chatterPatch = {
         if (this.state.thread.id) {
             return;
         }
-        const saved = await this.webChatterProps.saveRecord?.();
+        const saved = await this.props.saveRecord?.();
         if (!saved) {
             return false;
         }
@@ -419,10 +428,11 @@ const chatterPatch = {
         }
     },
     onClickSearch() {
-        this.state.activePanel =
-            this.state.activePanel === CHATTER_PANEL.SEARCH
-                ? CHATTER_PANEL.NONE
-                : CHATTER_PANEL.SEARCH;
+        if (this.state.activePanel === CHATTER_PANEL.SEARCH) {
+            this.closeSearch();
+        } else {
+            this.state.activePanel = CHATTER_PANEL.SEARCH;
+        }
         this.state.composerType = false;
     },
     onClickSelectAttachments() {
@@ -432,7 +442,7 @@ const chatterPatch = {
 
     onCloseFullComposerCallback(isDiscard) {
         this.toggleComposer();
-        super.onCloseFullComposerCallback();
+        this.load(this.thread(), this.thread().fullComposerCloseRequestList);
         if (!isDiscard) {
             this.reloadParentView();
         }
@@ -440,7 +450,6 @@ const chatterPatch = {
 
     /** @param {import("models").Thread} thread */
     onFollowerChanged(thread) {
-        document.body.click(); // hack to close dropdown
         if (thread?.eq(this.state.thread)) {
             this.reloadParentView();
         }
@@ -462,10 +471,6 @@ const chatterPatch = {
         this.reloadParentView();
     },
 
-    onSuggestedRecipientAdded(thread) {
-        this.load(thread, ["suggestedRecipients"]);
-    },
-
     /** @param {import("models").Thread} thread */
     onUploaded({ thread } = {}) {
         const threadLocalId = thread.localId;
@@ -480,6 +485,7 @@ const chatterPatch = {
                     if (self.hasParentReloadOnAttachmentsChanged) {
                         self.reloadParentView();
                     }
+                    self.closeSearch();
                     self.state.activePanel = CHATTER_PANEL.ATTACHMENT;
                     if (self.rootRef()) {
                         self.rootRef().scrollTop = 0;
@@ -494,12 +500,14 @@ const chatterPatch = {
     },
 
     async reloadParentView() {
-        if (status(this) === "destroyed") {
+        if (this.scope.isDestroyed()) {
             return;
         }
-        await this.webChatterProps.saveRecord?.();
-        if (this.webChatterProps.record) {
-            await this.webChatterProps.record.load();
+        if (this.props.saveRecord && !(await this.props.saveRecord())) {
+            return;
+        }
+        if (this.props.record) {
+            await this.props.record.load();
         }
     },
 
@@ -508,7 +516,7 @@ const chatterPatch = {
         const schedule = async (thread) => {
             await this.store.scheduleActivity(thread.model, [thread.id]);
             this.load(thread, ["activities", "messages"]);
-            if (this.webChatterProps.hasParentReloadOnActivityChanged) {
+            if (this.props.hasParentReloadOnActivityChanged) {
                 await this.reloadParentView();
             }
         };
@@ -516,7 +524,7 @@ const chatterPatch = {
             schedule(this.state.thread);
         } else {
             this.onThreadCreated = schedule;
-            this.webChatterProps.saveRecord?.();
+            this.props.saveRecord?.();
         }
     },
 
@@ -539,7 +547,7 @@ const chatterPatch = {
                 this.state.composerType = false;
             } else {
                 if (mode === "message") {
-                    await this.updateRecipients(this.webChatterProps.record, mode);
+                    await this.updateRecipients(this.props.record, mode);
                 }
                 this.state.composerType = mode;
             }
@@ -548,7 +556,7 @@ const chatterPatch = {
             toggle();
         } else {
             this.onThreadCreated = toggle;
-            this.webChatterProps.saveRecord?.();
+            this.props.saveRecord?.();
         }
     },
 
@@ -564,16 +572,24 @@ const chatterPatch = {
         }
     },
 
+    get showsAttachmentPopout() {
+        return (
+            !this.isMobileOS &&
+            this.props.hasAttachmentPreview &&
+            Boolean(this.state.thread.attachmentsInWebClientView.length)
+        );
+    },
+
     popoutAttachment() {
         this.attachmentPopout.popout();
     },
 
     get hasParentReloadOnMessagePosted() {
-        return this.webChatterProps.hasParentReloadOnMessagePosted;
+        return this.props.hasParentReloadOnMessagePosted;
     },
 
     get hasParentReloadOnAttachmentsChanged() {
-        return this.webChatterProps.hasParentReloadOnAttachmentsChanged;
+        return this.props.hasParentReloadOnAttachmentsChanged;
     },
 };
 patch(Chatter.prototype, chatterPatch);

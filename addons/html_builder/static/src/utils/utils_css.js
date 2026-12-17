@@ -1,13 +1,8 @@
-import { EDITOR_COLOR_CSS_VARIABLES, isColorCombinationName } from "@html_editor/utils/color";
+import { EDITOR_COLOR_CSS_VARIABLES } from "@html_editor/utils/color";
 import { selectElements } from "@html_editor/utils/dom_traversal";
 import { convertNumericToUnit, getCSSVariableValue } from "@html_editor/utils/formatting";
 import { backgroundImageCssToParts, getBgImageURLFromURL } from "@html_editor/utils/image";
-import {
-    normalizeCSSColor,
-    isCSSColor,
-    isColorGradient,
-    convertCSSColorToRgba,
-} from "@web/core/utils/colors";
+import { normalizeCSSColor, isCSSColor, isColorGradient } from "@web/core/utils/colors";
 
 /**
  * window.getComputedStyle cannot work properly with CSS shortcuts (like
@@ -228,26 +223,6 @@ export function isCSSVariable(value) {
     return /^var\(--.+?\)$/.test(value);
 }
 /**
- * @param {string[]} colorNames
- * @param {string} [prefix='bg-']
- * @returns {string[]}
- */
-export function computeColorClasses(colorNames, prefix = "bg-") {
-    let hasCCClasses = false;
-    const isBgPrefix = prefix === "bg-";
-    const classes = colorNames.map((c) => {
-        if (isBgPrefix && isColorCombinationName(c)) {
-            hasCCClasses = true;
-            return `o_cc${c}`;
-        }
-        return prefix + c;
-    });
-    if (hasCCClasses) {
-        classes.push("o_cc");
-    }
-    return classes;
-}
-/**
  * Normalize a color in case it is a variable name so it can be used outside of
  * css.
  *
@@ -271,32 +246,6 @@ export function getBgImageURLFromEl(el) {
     const parts = backgroundImageCssToParts(style.backgroundImage);
     const string = parts.url || "";
     return getBgImageURLFromURL(string);
-}
-/**
- * Returns the class of the element that matches the specified prefix.
- *
- * @private
- * @param {Element} el element from which to recover the color class
- * @param {string[]} colorNames
- * @param {string} prefix prefix of the color class to recover
- * @returns {string} color class matching the prefix or an empty string
- */
-export function getColorClass(el, colorNames, prefix) {
-    const prefixedColorNames = computeColorClasses(colorNames, prefix);
-    return el.classList.value
-        .split(" ")
-        .filter((cl) => prefixedColorNames.includes(cl))
-        .join(" ");
-}
-/**
- * Add one or more new attributes related to background images in the
- * BACKGROUND_IMAGE_ATTRIBUTES set.
- *
- * @param {...string} newAttributes The new attributes to add in the
- * BACKGROUND_IMAGE_ATTRIBUTES set.
- */
-export function addBackgroundImageAttributes(...newAttributes) {
-    BACKGROUND_IMAGE_ATTRIBUTES.add(...newAttributes);
 }
 /**
  * Check if an attribute is in the BACKGROUND_IMAGE_ATTRIBUTES set.
@@ -330,15 +279,6 @@ export function shouldEditableMediaBeEditable(mediaEl) {
         (mediaEl.parentElement && !!mediaEl.parentElement.closest(".o_savable")) ||
         mediaEl.matches(".o_savable_attribute")
     );
-}
-/**
- * Returns the label of a link element.
- *
- * @param {HTMLElement} linkEl
- * @returns {string}
- */
-export function getLinkLabel(linkEl) {
-    return linkEl.textContent.replaceAll("\u200B", "").replaceAll("\uFEFF", "");
 }
 /**
  * Forwards an image source to its carousel thumbnail.
@@ -430,7 +370,7 @@ export function parseBoxShadow(value) {
     return value.match(regex)?.groups ?? {};
 }
 
-export function getAllUsedColors(el) {
+export function getAllUsedColors(el, noTransparency = false) {
     const usedCustomColors = new Set();
     const collectColor = (colorValue) => {
         if (isCSSColor(colorValue)) {
@@ -475,46 +415,24 @@ export function getAllUsedColors(el) {
     )) {
         collectUrlColors(getBgImageURLFromEl(bgEl));
     }
-    return usedCustomColors;
-}
 
-/**
- * Returns the most contrasting color (pure black or white) with the given CSS
- * color or custom property.
- *
- * @param {string} color - CSS color or CSS custom property
- * @param {CSSStyleDeclaration} htmlStyle - styles of the document element
- * @returns {"#000000"|"#FFFFFF"}
- */
-export function getContrastingColor(color, htmlStyle) {
-    color = normalizeColor(color, htmlStyle);
-    return isRelativeLuminanceLight(color) ? "#000000" : "#FFFFFF";
-}
-
-/**
- * Returns whether the given color's luminance is light.
- * Formula adapted from APCA's simplification at
- * https://gist.github.com/Myndex/e1025706436736166561d339fd667493#the-38-flip
- *
- * @param {string} color - CSS color
- * @returns {boolean|undefined} true if the color is light, false if it's dark,
- * undefined if the color is not recognized.
- */
-function isRelativeLuminanceLight(color) {
-    color = convertCSSColorToRgba(color);
-    if (!color) {
-        return;
+    if (noTransparency) {
+        for (const color of usedCustomColors) {
+            if (color.length > 7) {
+                usedCustomColors.delete(color);
+            }
+        }
     }
-    const { red, green, blue } = color;
-    const rgbContrastRatios = { red: 0.2126, green: 0.7152, blue: 0.0722 };
-    const channelLuminance = (channel, value) =>
-        Math.pow(value / 255, 2.2) * rgbContrastRatios[channel];
-    const l =
-        channelLuminance("red", red) +
-        channelLuminance("green", green) +
-        channelLuminance("blue", blue);
-    // Perceptual luminance inflection point for the human eye is 0.38, not 0.5.
-    // > 0.38 => light luminance
-    // < 0.38 => dark luminance
-    return l > 0.38;
+
+    const collectGradientColors = (gradient) => {
+        usedCustomColors.add(normalizeCSSColor(gradient));
+    };
+
+    for (const bgEl of selectElements(el, '[style*="background-image"]')) {
+        const parts = backgroundImageCssToParts(bgEl.style.backgroundImage);
+        if (!parts.url && parts.gradient) {
+            collectGradientColors(parts.gradient);
+        }
+    }
+    return usedCustomColors;
 }

@@ -38,6 +38,7 @@
             # Remove CSS files since we're not testing the UI with hoot in PoS self order
             # CSS files make html_editor tests fail
             ('remove', 'pos_self_order/static/src/**/*.scss'),
+            ('remove', 'pos_self_order/static/src/**/*.css'),
 
             # Re-include debug and router files that were removed in point_of_sale.base_app
             # but are required for running unit tests
@@ -48,7 +49,6 @@
             'pos_self_order/static/tests/unit/**/*',
         ],
         'point_of_sale._assets_pos': [
-            'pos_self_order/static/src/app/models/utils/snooze_tracker.js',
             'pos_self_order/static/src/backend/qr_order_button/*',
             'pos_self_order/static/src/overrides/**/*',
         ],
@@ -70,12 +70,13 @@
             "web/static/src/views/fields/translation/*",
             "web/static/src/views/fields/dynamic_placeholder_hook.js",
             "web/static/src/views/fields/dynamic_placeholder_popover.*",
+            "web/static/src/views/fields/allowed_qweb_expressions_plugin.js",
             "web/static/src/views/fields/formatters.js",
             "web/static/src/views/fields/standard_field_props.js",
             "web/static/src/views/fields/input_field_hook.js",
             "web/static/src/core/model_field_selector/model_field_selector_popover.js",
             "web/static/src/core/model_field_selector/model_field_selector_popover.xml",
-            "web/static/src/core/model_field_selector/model_field_selector_popover.scss",
+            "web/static/src/core/model_field_selector/model_field_selector_popover.css",
             'web/static/src/core/currency.js',
             'barcodes/static/src/barcode_plugin.js',
             'point_of_sale/static/src/utils.js',
@@ -99,7 +100,6 @@
             "point_of_sale/static/src/app/components/numpad/*",
             "point_of_sale/static/src/app/components/loader/*",
             "point_of_sale/static/src/app/components/loader/critical_pos_error/*",
-            "point_of_sale/static/src/app/components/product_card/*",
             "point_of_sale/static/src/app/components/order_display/*",
             "point_of_sale/static/src/app/components/orderline/*",
             "point_of_sale/static/src/app/components/centered_icon/*",
@@ -114,6 +114,7 @@
             'point_of_sale/static/src/app/plugins/pos_number_buffer_plugin.js',
             'mail/static/src/core/common/sound_effects_plugin.js',  # Needed by pos_number_buffer_plugin
             'point_of_sale/static/src/app/plugins/pos_ticket_printer_plugin.js',
+            'point_of_sale/static/src/app/plugins/interval_plugin.js',
             'point_of_sale/static/src/app/components/popups/retry_print_popup/**',
             'point_of_sale/static/src/app/components/popups/text_input_popup/**',
             "pos_self_order/static/src/app/**/*",

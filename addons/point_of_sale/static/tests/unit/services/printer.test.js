@@ -1,4 +1,4 @@
-import { test, expect } from "@odoo/hoot";
+import { test, expect, getFixture } from "@odoo/hoot";
 import { getFilledOrder, setupPosEnv } from "../utils";
 import { definePosModels } from "../data/generate_model_definitions";
 import { patchWithCleanup } from "@web/../tests/web_test_helpers";
@@ -85,4 +85,40 @@ test("Cashdrawer: the default printer is restored after a refresh", async () => 
 
     expect(store.ticketPrinter.defaultPrinter).toBe(printer);
     expect.verifySteps(["cashbox opened"]);
+});
+
+test("printWithFallback shows the retry popup when the printer has no instance", async () => {
+    const store = await setupPosEnv();
+    const printer = store.models["pos.printer"].get(1);
+    printer._instance = false;
+    const iframe = document.createElement("iframe");
+    iframe.srcdoc = '<html id="pos-receipt"><head></head><body>Receipt</body></html>';
+    getFixture().appendChild(iframe);
+    await new Promise((resolve) => (iframe.onload = resolve));
+    patchWithCleanup(store.ticketPrinter, {
+        showPrinterErrorDialog(message) {
+            expect.step(message.body);
+        },
+    });
+    const status = await store.ticketPrinter.printWithFallback({
+        iframe,
+        printer,
+        fallbacks: [],
+    });
+    expect(status.successful).toBe(false);
+    expect.verifySteps(["An unexpected error occurred while printing."]);
+});
+
+test("printWeb gives the focus back to the POS window after printing", async () => {
+    const store = await setupPosEnv();
+    const iframe = document.createElement("iframe");
+    getFixture().appendChild(iframe);
+    patchWithCleanup(store.ticketPrinter, {
+        _print() {
+            expect.step(document.activeElement === iframe ? "print from iframe" : "print");
+        },
+    });
+    store.ticketPrinter.printWeb(iframe);
+    expect.verifySteps(["print from iframe"]);
+    expect(document.activeElement).not.toBe(iframe);
 });

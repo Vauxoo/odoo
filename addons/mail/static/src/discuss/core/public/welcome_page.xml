@@ -26,13 +26,13 @@
 </t>
 
 <t t-name="mail.WelcomePage.core">
-    <div t-att-class="this.ui.isSmall ? 'd-flex flex-column gap-1' : ''">
+    <div t-att-class="this.ui.isSmall() ? 'd-flex flex-column gap-1' : ''">
         <section class="card shadow-sm border-0 rounded-2 overflow-hidden">
             <div class="card-body p-2">
                 <div class="d-flex flex-column gap-2">
                     <t t-call="mail.WelcomePage.inviteHeader"/>
                     <div class="bg-100 rounded-2 p-2 d-flex flex-column gap-3">
-                        <t t-call="mail.WelcomePage.invitedBy"/>
+                        <t t-if="!this.channel.create_uid.is_public" t-call="mail.WelcomePage.invitedBy"/>
                         <t t-call="mail.WelcomePage.meetingDetails"/>
                         <t t-call="mail.WelcomePage.joiningAs"/>
                     </div>
@@ -50,7 +50,6 @@
             <span class="fw-bold text-uppercase text-muted smaller opacity-75">Invited by</span>
             <div class="d-flex gap-1">
                 <span class="fw-bold text-truncate" t-att-title="this.channel.create_uid.name" t-out="this.channel.create_uid.name"/>
-                <span t-if="this.store.companyName" class="text-truncate text-muted" t-att-title="this.store.companyName" t-out="this.store.companyName"/>
             </div>
         </div>
     </div>
@@ -86,7 +85,7 @@
                 <t t-out="this.state.userName.length"/>/60
             </small>
         </label>
-        <input class="form-control form-control-lg rounded" type="text" name="guest_name" placeholder="E.g: John Doe" t-model.proxy="this.state.userName" t-on-keydown="this.onKeydownInput"/>
+        <input class="form-control form-control-lg rounded" type="text" name="guest_name" autocomplete="name" placeholder="E.g: John Doe" t-model.proxy="this.state.userName" t-on-keydown="this.onKeydownInput"/>
     </div>
     <button class="btn btn-primary btn-lg w-100 my-2" title="Join Channel" t-att-disabled="!this.canJoin" t-on-click="this.joinChannel">
         <t t-if="this.showCallPreview">Join Call</t>

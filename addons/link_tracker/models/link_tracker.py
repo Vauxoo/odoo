@@ -3,6 +3,7 @@
 import logging
 import random
 import string
+from urllib.parse import quote_plus
 
 from werkzeug import urls
 
@@ -229,7 +230,7 @@ class LinkTracker(models.Model):
     def search_or_create(self, vals_list):
         """Get existing or newly created records matching vals_list items in preserved order supporting duplicates."""
         if not isinstance(vals_list, list):
-            _logger.warning("Deprecated usage of LinkTracker.search_or_create which now expects a list of dictionaries as input.")
+            _logger.warning("Since 18.0, deprecated usage of LinkTracker.search_or_create which now expects a list of dictionaries as input.")
             vals_list = [vals_list]
 
         def _format_key(obj):
@@ -278,7 +279,7 @@ class LinkTracker(models.Model):
         found_trackers = self.search(Domain.OR(_format_key_domain(key) for key in unique_keys))
         key_to_trackers_map = {_format_key(tracker): tracker for tracker in found_trackers}
 
-        if len(unique_keys) != len(found_trackers):
+        if any(key not in key_to_trackers_map for key in unique_keys):
             # Create trackers for values with unique keys not found
             seen_keys = set(key_to_trackers_map.keys())
             new_trackers = self.create([
@@ -299,7 +300,7 @@ class LinkTracker(models.Model):
 
     def action_download_qrcode(self):
         self.ensure_one()
-        url = urls.url_quote_plus(self.short_url)
+        url = quote_plus(self.short_url)
 
         return {
             "type": "ir.actions.act_url",

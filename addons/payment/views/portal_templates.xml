@@ -134,14 +134,7 @@
                                     <h1 class="h3-fs">
                                         Please wait...
                                     </h1>
-                                    <p>
-                                        <t t-if="tx._should_create_payment()">
-                                            Your payment is being processed.
-                                        </t>
-                                        <t t-else="">
-                                            Your order is being processed.
-                                        </t>
-                                    </p>
+                                    <p>Your payment is being processed.</p>
                                 </div>
                                 <div class="o_payment_summary d-flex gap-3">
                                     <t t-call="payment.summary_item"
@@ -314,6 +307,27 @@
                 <t t-out="status_message"/>
             </div>
         </div>
+    </template>
+
+    <template id="payment.authorization_error">
+        <!-- Variables description:
+            - error_message: The reason of the error
+            - provider_form_route: The route to the payment provider's form view
+        -->
+        <t t-call="portal.frontend_layout">
+            <div class="wrap">
+                <div class="container">
+                    <h1>An error occurred</h1>
+                    <p>
+                        An error occurred while linking your account with Odoo.
+                    </p>
+                    <p><t t-out="error_message"/></p>
+                    <a t-att-href="provider_form_route" class="btn btn-primary mt-2">
+                        Back to the provider
+                    </a>
+                </div>
+            </div>
+        </t>
     </template>
 
 </odoo>

@@ -11,6 +11,7 @@ import { registry } from "@web/core/registry";
 import { useAutofocus, useBus, useService } from "@web/core/utils/hooks";
 import { useSortable } from "@web/core/utils/sortable_owl";
 import { getTabableElements } from "@web/core/utils/ui";
+import { getAggregateCurrencyId } from "@web/model/currency_aggregates";
 import { AGGREGATABLE_FIELD_TYPES, combineModifiers } from "@web/model/relational_model/utils";
 import { onWillRender, render } from "@web/owl2/utils";
 import { Field, getPropertyFieldInfo } from "@web/views/fields/field";
@@ -37,11 +38,11 @@ import {
     onWillUnmount,
     proxy,
     signal,
-    status,
     t,
     useListener,
     usePlugin,
     useProps,
+    useScope,
 } from "@odoo/owl";
 import { getCurrencyRates } from "@web/core/currency";
 import { DebugModePlugin } from "@web/core/debug_mode_plugin";
@@ -97,6 +98,9 @@ function containsActiveElement(parent) {
     return parent !== activeElement && parent.contains(activeElement);
 }
 
+const READONLY_COLUMN_GROUP_FIELD =
+    ".o_column_group_field.o_readonly_modifier, .o_readonly_modifier > .o_column_group_field";
+
 /**
  * Tabable elements of a cell, or of a single one of its column group fields,
  * ignoring those of readonly column group fields, e.g. the link of a readonly
@@ -105,9 +109,7 @@ function containsActiveElement(parent) {
  * @param {HTMLElement} parent
  */
 function getEditableTabableElements(parent) {
-    return getTabableElements(parent).filter(
-        (el) => !el.closest(".o_column_group_field.o_readonly_modifier")
-    );
+    return getTabableElements(parent).filter((el) => !el.closest(READONLY_COLUMN_GROUP_FIELD));
 }
 
 /**
@@ -126,7 +128,14 @@ function getElementToFocus(cell, index) {
  */
 function hasOnlyReadonlyFields(cell) {
     const fields = [...cell.children];
-    return fields.length > 0 && fields.every((el) => el.classList.contains("o_readonly_modifier"));
+    return (
+        fields.length > 0 &&
+        fields.every(
+            (el) =>
+                el.classList.contains("o_readonly_modifier") ||
+                el.matches(READONLY_COLUMN_GROUP_FIELD)
+        )
+    );
 }
 
 export const listRendererProps = {
@@ -179,6 +188,8 @@ export class ListRenderer extends Component {
     optionalActiveFields = proxy(this.props.optionalActiveFields || {});
 
     debugMode = usePlugin(DebugModePlugin);
+
+    scope = useScope();
 
     setup() {
         this.uiService = useService("ui");
@@ -376,7 +387,7 @@ export class ListRenderer extends Component {
             // HACK: we need to wait for the next tick to be sure that the Field components are patched.
             // OWL don't wait the patch for the children components if the children trigger a patch by himself.
             await Promise.resolve();
-            if (status(this) === "destroyed") {
+            if (this.scope.isDestroyed()) {
                 return;
             }
             if (this.activeElement !== this.uiService.activeElement) {
@@ -410,6 +421,12 @@ export class ListRenderer extends Component {
     getActiveColumns() {
         return this.allColumns.filter((col) => {
             if (col.optional && !this.optionalActiveFields[col.name]) {
+                return false;
+            }
+            if (
+                col.type === "column_group" &&
+                col.fields.every((f) => f.optional && !this.optionalActiveFields[f.name])
+            ) {
                 return false;
             }
             if (this.evalColumnInvisible(col.column_invisible)) {
@@ -560,11 +577,11 @@ export class ListRenderer extends Component {
         if (!this.props.list.canResequence() || this.props.readonly) {
             return false;
         }
-        const { groupBy, groupByField, handleField, orderBy } = this.props.list;
-        if (groupBy?.length > 1 || (groupByField && !this.isMovableField(groupByField))) {
+        const { activeFields, groupBy, groupByField, handleField } = this.props.list;
+        if (["True", "1"].includes(activeFields[handleField]?.readonly)) {
             return false;
         }
-        return !orderBy.length || (orderBy.length && orderBy[0].name === handleField);
+        return !(groupBy?.length > 1 || (groupByField && !this.isMovableField(groupByField)));
     }
 
     get fields() {
@@ -878,17 +895,28 @@ export class ListRenderer extends Component {
             if (type === "monetary" || widget === "monetary") {
                 const currencyField = this.getCurrencyField(aggColumn);
                 if (currencyField in this.props.list.activeFields) {
-                    if (this.props.list.isGrouped && !this.props.list.selection.length) {
-                        currencyId = values.find((v) => v[currencyField]?.length)?.[
-                            currencyField
-                        ][0];
+                    const isGroupAggregate =
+                        this.props.list.isGrouped && !this.props.list.selection.length;
+                    if (isGroupAggregate) {
+                        const group = values.find((v) => v[currencyField]?.length);
+                        currencyId = group && getAggregateCurrencyId(field, group[currencyField]);
                     } else {
                         currencyId = values[0][currencyField] && values[0][currencyField].id;
                     }
                     if (func && type === "monetary") {
                         const currencies = this.getFieldCurrencies(aggColumn);
-                        // in case of multiple currencies, convert values into default currency using conversion rates
-                        if (currencies.size > 1) {
+                        if (
+                            isGroupAggregate &&
+                            values.some(
+                                (v) =>
+                                    v[currencyField]?.length &&
+                                    !getAggregateCurrencyId(field, v[currencyField])
+                            )
+                        ) {
+                            // a group mixing currencies has an aggregate that can't be converted
+                            currencyId = undefined;
+                        } else if (currencies.size > 1) {
+                            // in case of multiple currencies, convert values into default currency using conversion rates
                             multiCurrency = true;
                             currencyId = user.activeCompany.currency_id;
                             for (const i in values) {
@@ -897,12 +925,9 @@ export class ListRenderer extends Component {
                                     continue;
                                 }
                                 let currency = currencyValue.id;
-                                if (
-                                    this.props.list.isGrouped &&
-                                    !this.props.list.selection.length
-                                ) {
-                                    currency =
-                                        currencyValue.length > 1 ? currencyId : currencyValue[0];
+                                if (isGroupAggregate) {
+                                    // a group aggregate may already be converted
+                                    currency = getAggregateCurrencyId(field, currencyValue);
                                 }
                                 if (currency !== currencyId) {
                                     fieldValues[i] *= currency
@@ -1011,15 +1036,14 @@ export class ListRenderer extends Component {
         };
         if (field.type === "monetary") {
             const currencies = group.aggregates[field.currency_field];
-            if (currencies.length > 1 && aggregateValue !== false) {
-                formatOptions.currencyId = user.activeCompany.currency_id;
+            formatOptions.currencyId = getAggregateCurrencyId(field, currencies);
+            if (formatOptions.currencyId && currencies.length > 1 && aggregateValue !== false) {
                 return {
                     value: formatter ? formatter(aggregateValue, formatOptions) : aggregateValue,
                     multiCurrency: true,
                     rawValue: aggregateValue,
                 };
             }
-            formatOptions.currencyId = currencies[0];
         }
         return {
             value: formatter ? formatter(aggregateValue, formatOptions) : aggregateValue,
@@ -1150,7 +1174,7 @@ export class ListRenderer extends Component {
      */
     getCellClass(column, record) {
         if (column.relatedPropertyField && !(column.name in record.data)) {
-            return "";
+            return "cursor-pointer";
         }
 
         if (!this.cellClassByColumn[column.id]) {
@@ -1178,30 +1202,63 @@ export class ListRenderer extends Component {
             this.cellClassByColumn[column.id] = classNames;
         }
         const classNames = [...this.cellClassByColumn[column.id]];
+        // The cell takes the modifiers of the field it displays, a column group
+        // displaying a lone field included. When it stacks several of them, the cell
+        // takes none and each field styles itself (see getColumnGroupFieldClasses).
+        let cellField = null;
         if (column.type === "field") {
-            if (evaluateBooleanExpr(column.required, record.evalContextWithVirtualIds)) {
+            cellField = column;
+        } else if (column.type === "column_group") {
+            const visibleFields = this.getVisibleColumnGroupFields(column, record);
+            if (visibleFields.length > 1) {
+                classNames.push("o_stacked_fields");
+            } else {
+                cellField = visibleFields[0] || null;
+            }
+        }
+        if (cellField) {
+            if (evaluateBooleanExpr(cellField.required, record.evalContextWithVirtualIds)) {
                 classNames.push("o_required_modifier");
             }
-            if (record.isFieldInvalid(column.name)) {
+            if (record.isFieldInvalid(cellField.name)) {
                 classNames.push("o_invalid_cell");
             }
-            if (this.isFieldReadonly(column, record)) {
+            if (this.isFieldReadonly(cellField, record)) {
                 classNames.push("o_readonly_modifier");
             }
-            if (this.canUseFormatter(column, record)) {
-                classNames.push(...this.getDecorationClassNames(column, record));
+            if (this.canUseFormatter(cellField, record)) {
+                classNames.push(...this.getDecorationClassNames(cellField, record));
             }
             if (
                 record.isInEdition &&
                 this.editedRecord() &&
-                this.isFieldReadonly(column, this.editedRecord())
+                this.isFieldReadonly(cellField, this.editedRecord())
             ) {
                 classNames.push("text-muted");
-            } else if (this.isRecordAvailable(record)) {
-                classNames.push("cursor-pointer");
             }
         }
+        if (column.type === "field" || column.type === "column_group") {
+            classNames.push(this.getCellCursorClass(column, record));
+        }
+
         return classNames.join(" ");
+    }
+
+    /**
+     * Where a click edits the cell, the cursor tells whether it can be edited,
+     * as clicking a readonly cell does nothing (see onCellClicked). Elsewhere,
+     * a click opens the record.
+     *
+     * @param {Column} column
+     * @param {RelationalRecord} record
+     */
+    getCellCursorClass(column, record) {
+        const clickEdits =
+            this.isRecordAvailable(record) && (record.selected || this.isInlineEditable(record));
+        if (!clickEdits) {
+            return "cursor-pointer";
+        }
+        return this.isCellReadonly(column, record) ? "cursor-default" : "o_cursor_text";
     }
 
     /**
@@ -1213,6 +1270,23 @@ export class ListRenderer extends Component {
             this.isRecordReadonly(record) ||
             (column.relatedPropertyField && record.selected && record.model.multiEdit) ||
             evaluateBooleanExpr(column.readonly, record.evalContextWithVirtualIds)
+        );
+    }
+
+    /**
+     * A column group cell is readonly when all its visible fields are: clicking
+     * one of its readonly fields focuses its first editable one instead.
+     *
+     * @param {Column} column
+     * @param {RelationalRecord} record
+     */
+    isCellReadonly(column, record) {
+        if (column.type !== "column_group") {
+            return this.isFieldReadonly(column, record);
+        }
+        const visibleFields = this.getVisibleColumnGroupFields(column, record);
+        return (
+            visibleFields.length > 0 && visibleFields.every((f) => this.isFieldReadonly(f, record))
         );
     }
 
@@ -1240,34 +1314,71 @@ export class ListRenderer extends Component {
     }
 
     /**
+     * Only use a tooltip template if we're in debug mode (advanced tooltip) or
+     * if the field has an help message. If not, the tooltip will only display
+     * the field's label. By not defining a template, we allow the tooltip
+     * service to decide not to display the tooltip if its content is the same as
+     * the column header.
+     *
+     * @param {Column} column
+     * @returns {string | undefined }
+     */
+    getColumnTooltipTemplate(column) {
+        if (this.debugMode.isActive()) {
+            return "web.FieldTooltip";
+        }
+        // the help can be defined in the arch, or on the field itself (same
+        // resolution as in getTooltipInfo)
+        if (column.help ?? this.fields[column.name].help) {
+            return "web.ListHeaderHelpTooltip";
+        }
+    }
+
+    /**
      * Classes to apply on the element displaying a given field of a column group.
-     * When the field is displayed by the Field component, that component already
-     * applies the arch class and the decorations itself.
+     * The modifiers and decorations only go there when several fields are stacked,
+     * a lone field has them on its cell (see getCellClass). When the field is
+     * displayed by the Field component, that component already applies the arch
+     * class and the decorations itself.
      *
      * @param {Column} fieldInfo
      * @param {RelationalRecord} record
+     * @param {boolean} isStacked
      */
-    getColumnGroupFieldClasses(fieldInfo, record) {
+    getColumnGroupFieldClasses(fieldInfo, record, isStacked) {
         const classNames = [];
-        if (evaluateBooleanExpr(fieldInfo.required, record.evalContextWithVirtualIds)) {
-            classNames.push("o_required_modifier");
-        }
-        if (record.isFieldInvalid(fieldInfo.name)) {
-            classNames.push("o_invalid_cell");
-        }
-        if (this.isFieldReadonly(fieldInfo, record)) {
-            classNames.push("o_readonly_modifier");
-            if (record.isInEdition) {
-                classNames.push("text-muted");
+        const canUseFormatter = this.canUseFormatter(fieldInfo, record);
+        if (isStacked) {
+            if (evaluateBooleanExpr(fieldInfo.required, record.evalContextWithVirtualIds)) {
+                classNames.push("o_required_modifier");
+            }
+            if (record.isFieldInvalid(fieldInfo.name)) {
+                classNames.push("o_invalid_cell");
+            }
+            if (this.isFieldReadonly(fieldInfo, record)) {
+                classNames.push("o_readonly_modifier");
+                if (record.isInEdition) {
+                    classNames.push("text-muted");
+                }
+            }
+            if (canUseFormatter) {
+                classNames.push(...this.getDecorationClassNames(fieldInfo, record));
             }
         }
-        if (this.canUseFormatter(fieldInfo, record)) {
-            classNames.push(...this.getDecorationClassNames(fieldInfo, record));
-            if (this.getFieldClass(fieldInfo)) {
-                classNames.push(this.getFieldClass(fieldInfo));
-            }
+        if (canUseFormatter && this.getFieldClass(fieldInfo)) {
+            classNames.push(this.getFieldClass(fieldInfo));
         }
         return classNames.join(" ");
+    }
+
+    /**
+     * @param {Column} column
+     * @param {RelationalRecord} record
+     */
+    getVisibleColumnGroupFields(column, record) {
+        return column.fields.filter((fieldInfo) =>
+            this.isColumnGroupFieldVisible(column, fieldInfo, record)
+        );
     }
 
     isColumnGroupFieldVisible(column, fieldInfo, record) {
@@ -1516,21 +1627,24 @@ export class ListRenderer extends Component {
      * @param {RelationalRecord} record
      * @param {Column} column
      * @param {PointerEvent} ev
+     * @param {Boolean} newWindow
+     * @param {Boolean} allowEditOnReadOnlyCells
      */
-    async onCellClicked(record, column, ev, newWindow) {
+    async onCellClicked(record, column, ev, newWindow, allowEditOnReadOnlyCells) {
         if (ev.target.special_click) {
             return;
         }
 
         const multiEdit = this.props.list.model.multiEdit;
         const hasSelection = !!this.props.list.selection.length;
+        const clickedSubFieldName = ev.target.closest("[data-field-name]")?.dataset.fieldName;
+        const isCurrentCellReadonly = column && this.isCellReadonly(column, record);
         if (hasSelection && this.canSelectRecord && (!multiEdit || !record.selected)) {
             this.toggleRecordSelection(record);
         } else if (
             (multiEdit && record.selected) ||
             (this.isInlineEditable(record) && !hasSelection)
         ) {
-            const clickedSubFieldName = ev.target.closest("[data-field-name]")?.dataset.fieldName;
             if (record.isInEdition && this.editedRecord() === record) {
                 const cell = this.tableRef().querySelector(
                     `.o_selected_row td[name='${column.name}']`
@@ -1542,13 +1656,20 @@ export class ListRenderer extends Component {
                     this.lastEditedCell = { column, record };
                     return;
                 }
-                this.focusCell(column, true, clickedSubFieldName);
+                if (isCurrentCellReadonly && !allowEditOnReadOnlyCells) {
+                    document.activeElement?.blur();
+                } else {
+                    this.focusCell(column, true, clickedSubFieldName);
+                }
                 this.cellToFocus = null;
             } else {
                 const recordIndex = this.props.list.records.indexOf(record);
                 await this.resequencePromise;
                 // row might have changed record after resequence
                 record = this.props.list.records[recordIndex] || record;
+                if (isCurrentCellReadonly && !allowEditOnReadOnlyCells) {
+                    return;
+                }
                 await this.props.list.enterEditMode(record);
                 this.cellToFocus = { column, record, subFieldName: clickedSubFieldName };
                 if (
@@ -1556,10 +1677,7 @@ export class ListRenderer extends Component {
                     record.fields[column.name].type === "boolean" &&
                     (!column.widget || column.widget === "boolean")
                 ) {
-                    if (
-                        !this.isFieldReadonly(column, record) &&
-                        !this.evalInvisible(column.invisible, record)
-                    ) {
+                    if (!isCurrentCellReadonly && !this.evalInvisible(column.invisible, record)) {
                         await record.update({ [column.name]: !record.data[column.name] });
                     }
                 }
@@ -1589,7 +1707,7 @@ export class ListRenderer extends Component {
     }
 
     openMultiCurrencyPopover(ev, value, column) {
-        if (!this.multiCurrencyPopover.isOpen) {
+        if (!this.multiCurrencyPopover.isOpen()) {
             this.multiCurrencyPopover.open(ev.target, {
                 currencyIds: Array.from(this.getFieldCurrencies(column)),
                 target: ev.target,
@@ -2274,7 +2392,8 @@ export class ListRenderer extends Component {
 
     get showNoContentHelper() {
         const { model } = this.props.list;
-        return this.props.noContentHelp && (model.useSampleModel || !model.hasData());
+        const hasHelp = this.props.noContentHelp || this.env.config.noContentHelpArchInfo;
+        return hasHelp && (model.useSampleModel || !model.hasData());
     }
 
     /**
@@ -2440,10 +2559,11 @@ export class ListRenderer extends Component {
         if (target.closest(".o_datetime_picker")) {
             return;
         }
-        // Save, Discard
+        // Save, Discard, Add
         if (
             target.closest(".o_list_button_save") ||
             target.closest(".o_list_button_discard") ||
+            target.closest(".o_list_button_add") ||
             target.closest(".o_form_status_indicator_buttons")
         ) {
             return;

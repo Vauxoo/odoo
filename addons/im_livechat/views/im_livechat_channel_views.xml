@@ -44,7 +44,7 @@
                                 <span groups="!im_livechat.im_livechat_group_manager">View Channel</span>
                             </a>
                         </t>
-                        <t t-name="card" class="p-0 row g-0">
+                        <t t-name="card" class="p-0 row g-0 overflow-hidden">
                             <main class="pe-4 py-2 ps-4 col" t-att-class="{'o-livechat-ChannelKanban-highlighted': record.available_operator_ids.raw_value.length > 0}">
                                 <div class="d-flex justify-content-between">
                                     <div>
@@ -58,7 +58,7 @@
                                 </div>
                                 <footer class="pt-0">
                                     <field name="available_operator_ids" widget="many2many_avatar_user" readonly="True"/>
-                                    <a t-if="record.rating_count.raw_value > 0" name="action_view_rating" class="ms-auto fs-6" type="object" tabindex="10" title="Percentage of positive ratings in the last 30 days">
+                                    <a t-if="record.rating_count.raw_value > 0" name="action_view_rating" class="ms-auto mt-auto fs-6 text-nowrap" type="object" title="Percentage of positive ratings in the last 30 days">
                                         <i class="oi text-success" data-icon="sentiment_satisfied" role="img" aria-label="Happy face"/> <field name="rating_percentage_satisfaction"/>%
                                     </a>
                                 </footer>
@@ -77,10 +77,10 @@
                     <header>
                         <button type="object" name="action_join" class="oe_highlight" string="Join Channel" invisible="are_you_inside"/>
                         <button type="object" name="action_quit" class="btn btn-primary" string="Leave Channel" invisible="not are_you_inside"/>
-                        <field name="are_you_inside" invisible="1"/>
+                        <field name="are_you_inside" invisible="1"/> <!-- drives invisible of the action_join button, the action_quit button -->
                     </header>
                     <sheet>
-                        <field name="rating_count" invisible="1"/>
+                        <field name="rating_count" invisible="1"/> <!-- drives invisible of the o_stat_info block -->
                         <div class="oe_button_box" name="button_box">
                             <button class="oe_stat_button" type="object" name="action_view_chatbot_scripts" icon="oi_android"
                                 invisible="chatbot_script_count == 0" groups="im_livechat.im_livechat_group_manager">
@@ -130,7 +130,7 @@
                                                     <main class="ps-1">
                                                         <div class="d-flex justify-content-between align-items-baseline">
                                                             <field name="name" class="fw-bold fs-5"/>
-                                                            <a class="btn p-0 opacity-75 opacity-100-hover" role="button" groups="im_livechat.im_livechat_group_manager" type="delete">
+                                                            <a aria-label="Remove operator" class="btn p-0 opacity-75 opacity-100-hover" role="button" groups="im_livechat.im_livechat_group_manager" type="delete">
                                                                 <i title="Remove operator" class="oi oi-fw oi-lg" data-icon="close"/>
                                                             </a>
                                                         </div>
@@ -155,7 +155,7 @@
                                         </group>
                                         <group class="oe_subtotal_footer">
                                             <div class="container p-0 mw-100">
-                                                <field name="available_operator_ids" invisible="1"/>
+                                                <field name="available_operator_ids" invisible="1"/> <!-- read by the livechat channel kanban menu -->
                                                 <div class="row mb-2">
                                                     <div class="col"><label class="fw-bold" for="available_operator_ids_count"/></div>
                                                     <div class="col me-1 text-end"><field name="available_operator_ids_count" nolabel="1"/></div>
@@ -205,7 +205,15 @@
                                 <div class="text-muted" colspan="2">
                                     To apply the rule only to certain pages of your website, enter a URL regex like /shop. This will match any page that starts with /shop, such as /shop/product. Leave the field empty to apply the rule to all pages.<br/>
                                     For on-premise databases, GeoIP must be installed on your server to geolocate visitors. Without it, rules that include country restrictions will be ignored.
-                                    <widget name="documentation_link" path="/administration/on_premise/geo_ip.html" icon="info" icon_class="oi-fw"/>
+                                    <a
+                                        href="/web/documentation/administration/on_premise/geo_ip.html"
+                                        class="o_doc_link"
+                                        target="_blank"
+                                        title="Documentation"
+                                        aria-label="Documentation"
+                                    >
+                                        <i class="oi" data-icon="info" aria-hidden="true"/>
+                                    </a>
                                 </div>
                             </page>
                             <page string="Widget" name="configuration_widget" groups="im_livechat.im_livechat_group_manager">
@@ -218,7 +226,7 @@
                                     </p>
                                     <separator string="FOR WEBSITES BUILT WITH ODOO" />
                                     <ol>
-                                        <li>Go to <strong>Website</strong> > <strong>Configuration</strong> > <strong>Settings</strong> > <strong>Email</strong> &amp; <strong>Marketing.</strong></li>
+                                        <li>Go to <strong>Website</strong> > <strong>Configuration</strong> > <strong>Settings</strong> > <strong>General.</strong></li>
                                         <li>Turn on the <strong>Live Chat</strong> feature.</li>
                                         <li>Choose the live chat channel you want to display on your website.</li>
                                     </ol>

@@ -197,7 +197,7 @@ class TestRepair(TestRepairCommon):
             'group_ids': [Command.set([self.env.ref('stock.group_stock_user').id])],
         })
         self.repair0.invalidate_recordset()
-        self.repair0.with_user(stock_user).read(['invoice_count', 'can_create_sale_or_invoice'])
+        self.repair0.with_user(stock_user).fetch(['invoice_count', 'can_create_sale_or_invoice'])
 
     def test_01_repair_states_transition(self):
         repair = self._create_simple_repair_order()
@@ -496,8 +496,6 @@ class TestRepair(TestRepairCommon):
         Test that the purchase price is correctly set on the SO line,
         when creating a SO from a repair order.
         """
-        if not self.env['ir.module.module'].search([('name', '=', 'sale_margin'), ('state', '=', 'installed')]):
-            self.skipTest("sale_margin is not installed, so there is no purchase price to test")
         self.product_product_11.standard_price = 10
         repair = self.env['repair.order'].create({
             'partner_id': self.res_partner_1.id,
@@ -674,6 +672,18 @@ class TestRepair(TestRepairCommon):
         repair_order.picking_type_id = picking_type_1
         self.assertEqual(repair_order.name, "PT1/00002")
         self.assertEqual(move.reference, "PT1/00002")
+
+    def test_change_picking_type_and_remove_part(self):
+        """Check that a part can be removed from a repair order while changing its
+        operation type."""
+        picking_type_2 = self.stock_warehouse.repair_type_id.copy()
+
+        with Form(self.repair1) as ro_form:
+            ro_form.picking_type_id = picking_type_2
+            ro_form.move_ids.remove(0)
+
+        self.assertEqual(self.repair1.picking_type_id, picking_type_2)
+        self.assertFalse(self.repair1.move_ids)
 
     def test_repair_components_lots_show_in_invoice(self):
         """
@@ -1092,6 +1102,23 @@ class TestRepair(TestRepairCommon):
         repair_order.action_repair_end()
 
         self.assertEqual(repair_order.repair_service_line_ids.sale_line_id.price_unit, 0.0)
+
+    def test_repair_order_from_sale_order_in_branch(self):
+        """ The RO created on SO confirmation must belong to the SO's company, even when confirming
+        from another company (e.g. a branch SO confirmed by the payment post-processing cron).
+        """
+        main_company = self.env.company
+        branch = self.env['res.company'].create({
+            'name': 'Branch Company',
+            'parent_id': main_company.id,
+        })
+        sale_order = self.env['sale.order'].create({
+            'partner_id': self.res_partner_1.id,
+            'company_id': branch.id,
+            'order_line': [Command.create({'product_id': self.product_order_repair.id})],
+        })
+        sale_order.with_company(main_company).action_confirm()
+        self.assertEqual(sale_order.repair_order_ids.company_id, branch)
 
 
 @tagged('post_install', '-at_install')

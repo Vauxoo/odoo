@@ -1,24 +1,27 @@
 from odoo import Command
 from odoo.exceptions import MissingError
+from odoo.tests.common import tagged
 
 from .test_domain_expression import TransactionExpressionCase
 
 
+@tagged('at_install', '-post_install')
 class One2manyCase(TransactionExpressionCase):
-    def setUp(self):
-        super().setUp()
-        self.Line = self.env["test_orm.multi.line"]
-        self.multi = self.env["test_orm.multi"].create({
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.Line = cls.env["test_orm.multi.line"]
+        cls.multi = cls.env["test_orm.multi"].create({
             "name": "What is up?",
         })
 
         # data for One2many with inverse field Integer
-        self.Edition = self.env["test_orm.creativework.edition"]
-        self.Book = self.env["test_orm.creativework.book"]
-        self.Movie = self.env["test_orm.creativework.movie"]
+        cls.Edition = cls.env["test_orm.creativework.edition"]
+        cls.Book = cls.env["test_orm.creativework.book"]
+        cls.Movie = cls.env["test_orm.creativework.movie"]
 
-        book_model_id = self.env['ir.model'].search([('model', '=', self.Book._name)]).id
-        movie_model_id = self.env['ir.model'].search([('model', '=', self.Movie._name)]).id
+        book_model_id = cls.env['ir.model'].search([('model', '=', cls.Book._name)]).id
+        movie_model_id = cls.env['ir.model'].search([('model', '=', cls.Movie._name)]).id
 
         books_data = (
             ('Imaginary book', ()),
@@ -33,14 +36,14 @@ class One2manyCase(TransactionExpressionCase):
         )
 
         for name, editions in books_data:
-            book_id = self.Book.create({'name': name}).id
+            book_id = cls.Book.create({'name': name}).id
             for edition in editions:
-                self.Edition.create({'res_model_id': book_model_id, 'name': edition, 'res_id': book_id})
+                cls.Edition.create({'res_model_id': book_model_id, 'name': edition, 'res_id': book_id})
 
         for name, editions in movies_data:
-            movie_id = self.Movie.create({'name': name}).id
+            movie_id = cls.Movie.create({'name': name}).id
             for edition in editions:
-                self.Edition.create({'res_model_id': movie_model_id, 'name': edition, 'res_id': movie_id})
+                cls.Edition.create({'res_model_id': movie_model_id, 'name': edition, 'res_id': movie_id})
 
     def operations(self):
         """Run operations on o2m fields to check all works fine."""
@@ -150,6 +153,56 @@ class One2manyCase(TransactionExpressionCase):
         res_movies_not_of_edition_name = self._search(self.Movie, [('editions', '!=', one_movie_edition.name)])
         self.assertItemsEqual(t(res_movies_not_of_edition_name), t(movies.filtered(lambda r: one_movie_edition not in r.editions)))
 
+    def test_many2one_reference_callable_ondelete(self):
+        """Removing lines from a one2many whose inverse is a many2one_reference
+        with a callable ondelete must apply the policy returned by it."""
+        # book: ondelete is 'cascade', removed editions are deleted
+        book = self.Book.search([('name', '=', 'Nineteen Eighty Four')])
+        first, fourth = book.editions.sorted('name')
+        self.assertEqual(first.name, 'First edition')
+        book.editions = [Command.unlink(first.id)]
+        self.assertFalse(first.exists())
+        self.assertEqual(book.editions, fourth)
+        book.editions = [Command.clear()]
+        self.assertFalse(fourth.exists())
+        self.assertFalse(book.editions)
+
+        # movie: ondelete is 'set null', removed editions are kept
+        movie = self.Movie.search([('name', '=', 'The Gold Rush')])
+        editions = movie.editions
+        self.assertEqual(len(editions), 2)
+        movie.editions = [Command.unlink(editions[0].id)]
+        self.assertTrue(editions[0].exists())
+        self.assertFalse(editions[0].res_id)
+        self.assertEqual(movie.editions, editions[1])
+        movie.editions = [Command.set([])]
+        self.assertEqual(editions.exists(), editions)
+        self.assertFalse(any(editions.mapped('res_id')))
+        self.assertFalse(movie.editions)
+
+    def test_many2one_reference_inverse_cache(self):
+        """Writing on a many2one_reference updates the cache of its inverses."""
+        gold_rush = self.Movie.search([('name', '=', 'The Gold Rush')])
+        other = self.Movie.search([('name', '=', 'Imaginary movie')])
+        edition = gold_rush.editions[0]
+        self.assertEqual(len(gold_rush.editions), 2)
+        self.assertFalse(other.editions)
+
+        edition.res_id = other.id
+        with self.assertQueryCount(0):
+            self.assertNotIn(edition, gold_rush.editions)
+            self.assertEqual(other.editions, edition)
+
+        edition.res_id = False
+        with self.assertQueryCount(0):
+            self.assertFalse(other.editions)
+            self.assertEqual(len(gold_rush.editions), 1)
+
+        # check that the cache is consistent with the database
+        cached = (gold_rush.editions, other.editions)
+        self.env.invalidate_all()
+        self.assertEqual((gold_rush.editions, other.editions), cached)
+
     def test_merge_partner(self):
         model = self.env['test_orm.field_with_caps']
         partner = self.env['res.partner']
@@ -171,6 +224,20 @@ class One2manyCase(TransactionExpressionCase):
 
     def test_cache_invalidation(self):
         """ Cache invalidation for one2many with integer inverse. """
+        Attachment = self.registry['test_orm.attachment']
+
+        def modified(self, fnames, *args, **kwargs):
+            if not self:
+                return None
+            comodel = self.env[self.res_model]
+            if 'res_id' in fnames and 'attachment_ids' in comodel:
+                record = comodel.browse(self.res_id)
+                record.invalidate_recordset(['attachment_ids'])
+                record.modified(['attachment_ids'])
+            return super(Attachment, self).modified(fnames, *args, **kwargs)
+
+        self.patch(Attachment, 'modified', modified)
+
         record0 = self.env['test_orm.attachment.host'].create({})
         with self.assertQueryCount(0):
             self.assertFalse(record0.attachment_ids, "inconsistent cache")

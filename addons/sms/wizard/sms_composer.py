@@ -33,11 +33,13 @@ class SmsComposer(models.TransientModel):
             values = {
                 'res_model': result.get('res_model') or self.env.context.get('active_model'),
             }
-            active_ids = self.env.context.get('active_ids') or []
-            if len(active_ids) > 1:
-                values['res_ids'] = repr(active_ids)
-            elif active_id := self.env.context.get('active_id'):
-                values['res_id'] = active_id
+            # use active_id(s) only when no document is given through defaults
+            if not result.get('res_ids') and not result.get('res_id'):
+                active_ids = self.env.context.get('active_ids') or []
+                if len(active_ids) > 1:
+                    values['res_ids'] = repr(active_ids)
+                elif active_id := self.env.context.get('active_id'):
+                    values['res_id'] = active_id
 
         for field, value in values.items():
             if not fields or field in fields:
@@ -53,7 +55,7 @@ class SmsComposer(models.TransientModel):
         compute='_compute_composition_mode', precompute=True, readonly=False, required=True, store=True)
     res_model = fields.Char('Document Model Name')
     res_model_description = fields.Char('Document Model Description', compute='_compute_res_model_description')
-    res_id = fields.Integer('Document ID')
+    res_id = fields.Integer('Document ID', bigint=True)
     res_ids = fields.Char('Document IDs')
     res_ids_count = fields.Integer(
         'Visible records count', compute='_compute_res_ids_count', compute_sudo=False,
@@ -85,7 +87,7 @@ class SmsComposer(models.TransientModel):
     numbers = fields.Char('Recipients (Numbers)')
     sanitized_numbers = fields.Char('Sanitized Number', compute='_compute_sanitized_numbers', compute_sudo=False)
     # content
-    template_id = fields.Many2one('sms.template', string='Use Template', domain="[('model', '=', res_model)]")
+    template_id = fields.Many2one('sms.template', string='Use Template', ui_domain="[('model', '=', res_model)]")
     body = fields.Text(
         'Message', compute='_compute_body',
         precompute=True, readonly=False, store=True, required=True)
@@ -99,7 +101,6 @@ class SmsComposer(models.TransientModel):
     template_name = fields.Char(string='Template Name')
 
     @api.depends('res_ids_count')
-    @api.depends_context('sms_composition_mode')
     def _compute_composition_mode(self):
         for composer in self:
             if self.env.context.get('sms_composition_mode') == 'guess' or not composer.composition_mode:
@@ -389,6 +390,10 @@ class SmsComposer(models.TransientModel):
     def _action_send_sms_comment_prepare_values(self):
         return {
             'number_field': self.number_field_name,
+            # posting in batch (res_ids, e.g. server actions) uses the queue unless
+            # asked to send directly, so that the SMS are only sent once the
+            # transaction is committed
+            'put_in_queue': not self.comment_single_recipient and not self.mass_force_send,
             'sms_numbers': self.sanitized_numbers.split(',') if self.sanitized_numbers else None,
             'sms_type': self.sms_type,
             'subtype_id': self.env['ir.model.data']._xmlid_to_res_id('mail.mt_note'),

@@ -684,6 +684,111 @@ class TestPosStockFlow(CommonPosStockTest):
             "stock moves have zero valuation",
         )
 
+    def test_no_serial_total_cost_fallback_to_standard_price(self):
+        self.pos_config_usd.open_ui()
+        current_session = self.pos_config_usd.current_session_id
+        stock_location = self.company_data['default_warehouse'].lot_stock_id
+
+        categ = self.env['product.category'].create({
+            'name': 'FIFO Serial Category',
+            'property_cost_method': 'fifo',
+            'property_valuation': 'real_time',
+        })
+        # needed in the order so total quantity is not 0 and backorder is created
+        available_product = self.env['product.product'].create({
+            'name': 'Available Product',
+            'categ_id': categ.id,
+            'lst_price': 5,
+            'standard_price': 2,
+            'is_storable': True,
+        })
+        self.env['stock.quant']._update_available_quantity(available_product, stock_location, 5)
+        serial_product = self.env['product.product'].create({
+            'name': 'Out of Stock Serial Product',
+            'categ_id': categ.id,
+            'lst_price': 15,
+            'standard_price': 10,
+            'is_storable': True,
+            'tracking': 'serial',
+        })
+
+        order_data = {
+            'company_id': self.env.company.id,
+            'session_id': current_session.id,
+            'partner_id': self.partner.id,
+            'lines': [Command.create({
+                'name': "OL/0001",
+                'product_id': available_product.id,
+                'price_unit': 5,
+                'discount': 0,
+                'qty': 1,
+                'tax_ids': [Command.clear()],
+                'price_subtotal': 5,
+                'price_subtotal_incl': 5,
+            }), Command.create({
+                'name': "OL/0002",
+                'product_id': serial_product.id,
+                'price_unit': 15,
+                'discount': 0,
+                'qty': 1,
+                'pack_lot_ids': [],
+                'tax_ids': [Command.clear()],
+                'price_subtotal': 15,
+                'price_subtotal_incl': 15,
+            })],
+            'payment_ids': [Command.create({
+                'amount': 20,
+                'name': fields.Datetime.now(),
+                'payment_method_id': self.cash_payment_method.id,
+            })],
+            'amount_paid': 20.0,
+            'amount_total': 20.0,
+            'amount_tax': 0.0,
+            'amount_return': 0.0,
+        }
+        self.env['pos.order'].sync_from_ui([order_data])
+        order = current_session.order_ids[0]
+        serial_line = order.lines.filtered(lambda l: l.product_id == serial_product)
+
+        self.assertTrue(order.picking_ids.backorder_ids, "A backorder should have been created for the missing serial")
+        self.assertEqual(
+            serial_line.total_cost, 10,
+            "total_cost should equal qty * standard_price (1 * 10 = 10) when the serial "
+            "line has no valued stock move because it was sold out of stock",
+        )
+
+    def test_zero_cost_delivered_stock_not_overridden_by_standard_price(self):
+        categ = self.env['product.category'].create({
+            'name': 'FIFO Category',
+            'property_cost_method': 'fifo',
+            'property_valuation': 'real_time',
+        })
+        product = self.env['product.product'].create({
+            'name': 'Free Sample Product',
+            'categ_id': categ.id,
+            'standard_price': 10,
+            'is_storable': True,
+        })
+        self.env['stock.quant']._update_available_quantity(
+            product, self.company_data['default_warehouse'].lot_stock_id, 1)
+
+        order, _ = self.create_backend_pos_order({
+            'line_data': [{'product_id': product.id}],
+            'payment_data': [{'payment_method_id': self.cash_payment_method.id}],
+        })
+        out_move = order.picking_ids.move_ids
+        self.assertTrue(out_move._get_valued_qty(), "The move should have a real delivered quantity")
+        self.env['product.value'].create({'move_id': out_move.id, 'value': 0})
+        order.lines.is_total_cost_computed = False
+        order.lines._compute_total_cost()
+
+        self.assertEqual(
+            order.lines.total_cost, 0,
+            "total_cost should stay 0 for a move that was actually delivered and genuinely "
+            "costs 0, even though the product's standard_price is non-zero: only moves with "
+            "no valued quantity at all should fall back to standard_price",
+        )
+
     def test_sum_only_pos_locations(self):
         """Test that quantities are summed only from POS source locations"""
 
@@ -936,6 +1041,7 @@ class TestPosStockFlow(CommonPosStockTest):
             4. Assign a partner to Order A and invoice it AFTER the session is closed.
             - Confirm that `reversed_move_ids` is set accordingly.
         """
+        self.env.user.company_ids = self.env.company  # else the default tax picks another company's
         self.env.company.inventory_valuation = 'real_time'
         self.real_time_categ = self.env['product.category'].create({
             'name': 'test category',
@@ -1300,7 +1406,7 @@ class TestPosStockFlow(CommonPosStockTest):
         make_payment.check()
         self.assertEqual(refund_order.state, 'paid')
 
-        order._invalidate_cache()
+        order.invalidate_model()
         self.assertEqual(set(order.picking_ids.mapped('state')), {'cancel'})
         self.assertFalse(refund_order.picking_ids)
 
@@ -1401,8 +1507,8 @@ class TestPosStockFlow(CommonPosStockTest):
         make_payment.check()
         self.assertEqual(refund_order.state, 'paid')
 
-        order._invalidate_cache()
-        picking._invalidate_cache()
+        order.invalidate_model()
+        picking.invalidate_model()
 
         # Original picking should still exist and stay reserved (ready)
         self.assertEqual(picking.state, 'assigned')
@@ -1414,12 +1520,12 @@ class TestPosStockFlow(CommonPosStockTest):
         )
 
         # product2 move should be reduced from 3 to 2 (1 unit refunded)
-        product2_move._invalidate_cache()
+        product2_move.invalidate_model()
         self.assertEqual(product2_move.product_uom_qty, 2.0)
         self.assertIn(product2_move.state, ('draft', 'confirmed', 'assigned'))
 
         # product3 move should be unchanged (not refunded)
-        product3_move._invalidate_cache()
+        product3_move.invalidate_model()
         self.assertEqual(product3_move.product_uom_qty, 2.0)
         self.assertIn(product3_move.state, ('draft', 'confirmed', 'assigned'))
 
@@ -1514,7 +1620,7 @@ class TestPosStockFlow(CommonPosStockTest):
         make_payment.check()
         self.assertEqual(refund_order.state, 'paid')
 
-        picking._invalidate_cache()
+        picking.invalidate_model()
 
         # Picking should still be active (C not refunded)
         self.assertIn(picking.state, ('draft', 'confirmed', 'assigned'))
@@ -1614,3 +1720,44 @@ class TestPosStockFlow(CommonPosStockTest):
         order = self.env['pos.order'].search([('session_id', '=', current_session_b.id)])
         self.assertEqual(len(order), 1)
         self.assertTrue(order.account_move)
+
+    def test_no_delivery_confirmation_for_counter_sales(self):
+        """
+        No delivery confirmation is sent for orders picked up over the counter
+        """
+        self.env.company.stock_move_email_validation = True
+        self.pos_config_usd.picking_type_id = self.pos_config_usd.picking_type_id.copy()
+        self.pos_config_usd.open_ui()
+        current_session = self.pos_config_usd.current_session_id
+
+        order = self.env['pos.order'].create({
+            'company_id': self.env.company.id,
+            'session_id': current_session.id,
+            'partner_id': self.partner.id,
+            'lines': [(0, 0, {
+                'name': "OL/0001",
+                'product_id': self.ten_dollars_no_tax.product_variant_id.id,
+                'price_unit': 450,
+                'discount': 0,
+                'qty': 1,
+                'tax_ids': [[6, False, []]],
+                'price_subtotal': 450,
+                'price_subtotal_incl': 450,
+            })],
+            'pricelist_id': self.pos_config_usd.pricelist_id.id,
+            'amount_paid': 450.0,
+            'amount_total': 450.0,
+            'amount_tax': 0.0,
+            'amount_return': 0.0,
+            'to_invoice': False,
+        })
+
+        payment_context = {"active_ids": order.ids, "active_id": order.id}
+        order_payment = self.env['pos.make.payment'].with_context(payment_context).create({
+            'amount': order.amount_total,
+            'payment_method_id': self.bank_payment_method.id,
+        })
+        order_payment.with_context(payment_context).check()
+
+        self.assertEqual(order.picking_ids.state, 'done')
+        self.assertFalse(order.picking_ids.message_ids.filtered(lambda m: m.subtype_id == self.env.ref('mail.mt_comment')))

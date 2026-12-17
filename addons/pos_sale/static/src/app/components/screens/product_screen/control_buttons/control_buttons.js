@@ -1,6 +1,7 @@
 import { patch } from "@web/core/utils/patch";
 import { ControlButtons } from "@point_of_sale/app/screens/product_screen/control_buttons/control_buttons";
 import { SelectCreateDialog } from "@web/views/view_dialogs/select_create_dialog";
+import { _t } from "@web/core/l10n/translation";
 
 patch(ControlButtons.prototype, {
     onClickQuotation() {
@@ -9,12 +10,7 @@ patch(ControlButtons.prototype, {
             context["search_default_partner_id"] = this.partner.id;
         }
 
-        let domain = [
-            ["state", "!=", "cancel"],
-            ["invoice_status", "!=", "invoiced"],
-            ["currency_id", "=", this.pos.currency.id],
-            ["amount_unpaid", ">", 0],
-        ];
+        let domain = [...this.pos.config._sale_order_payable_domain];
 
         const saleOrderIds = this.pos
             .getOrder()
@@ -25,6 +21,7 @@ patch(ControlButtons.prototype, {
         }
 
         this.dialog.add(SelectCreateDialog, {
+            title: _t("Quotation / Order"),
             resModel: "sale.order",
             noCreate: true,
             multiSelect: false,

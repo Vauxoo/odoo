@@ -11,7 +11,7 @@ import { isBarcodeScannerSupported } from "@web/core/barcode/barcode_video_scann
 import { BarcodePlugin } from "@barcodes/barcode_plugin";
 import { OrderTabs } from "@point_of_sale/app/components/order_tabs/order_tabs";
 import { _t } from "@web/core/l10n/translation";
-import { isPrivateIp } from "@point_of_sale/utils";
+import { isPrivateIp } from "@point_of_sale/app/utils/init_lna";
 import { QrCodeCustomerDisplay } from "@point_of_sale/app/customer_display/customer_display_qr_code_popup";
 import { useAsyncLockedMethod } from "@point_of_sale/app/hooks/hooks";
 import { AlertDialog } from "@web/core/confirmation_dialog/confirmation_dialog";
@@ -30,7 +30,7 @@ export class Navbar extends Component {
     inputRef = signal.ref();
     setup() {
         this.pos = usePos();
-        this.ui = useService("ui");
+        this.ui = this.pos.ui;
         this.state = proxy({ searchBarOpen: false });
         this.dialog = useService("dialog");
         this.notification = useService("notification");
@@ -121,7 +121,7 @@ export class Navbar extends Component {
 
     checkInput(event) {
         if (
-            !this.ui.isSmall &&
+            !this.ui.isSmall() &&
             this.inputRef() &&
             document.activeElement !== this.inputRef() &&
             !this.pos.getOrder()?.getSelectedOrderline() &&

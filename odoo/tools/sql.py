@@ -251,6 +251,7 @@ def table_kind(cr: Cursor, tablename: str) -> TableKind | None:
 # on 1 byte, columns aligned on 8 bytes(values have been chosen to minimize
 # padding in rows; unknown column types are put last)
 SQL_ORDER_BY_TYPE = defaultdict(lambda: 16, {
+    'int8': 0,          # 8 bytes aligned on 8 bytes
     'int4': 1,          # 4 bytes aligned on 4 bytes
     'varchar': 2,       # variable aligned on 4 bytes
     'date': 3,          # 4 bytes aligned on 4 bytes
@@ -263,10 +264,34 @@ SQL_ORDER_BY_TYPE = defaultdict(lambda: 16, {
 })
 
 
-def create_model_table(cr: Cursor, tablename: str, comment: str | None = None, columns: Iterable[tuple[str, SQL, str | None]] = ()):
-    """ Create the table for a model. """
+#: column types a record identifier may have: 64-bit for databases created
+#: since identifiers became bigint, 32-bit for the ones created before.
+ID_COLUMN_TYPE_BIG = ('int8', 'int8')
+ID_COLUMN_TYPE_SMALL = ('int4', 'int4')
+ID_COLUMN_TYPES = frozenset({'int4', 'int8'})
+
+#: serial type matching each identifier column type
+ID_SERIAL_TYPES = {'int8': 'BIGSERIAL', 'int4': 'SERIAL'}
+
+#: SQL of each identifier column type, as literals
+ID_SQL_TYPES = {'int8': SQL('int8'), 'int4': SQL('int4')}
+
+
+def create_model_table(
+    cr: Cursor,
+    tablename: str,
+    comment: str | None = None,
+    columns: Iterable[tuple[str, SQL, str | None]] = (),
+    id_type: str = 'int8',
+):
+    """ Create the table for a model.
+
+    :param id_type: column type of the primary key, ``int8`` or ``int4``; it
+        must match what the rest of the database uses, see
+        :attr:`odoo.orm.registry.Registry.id_column_type`.
+    """
     colspecs = [
-        SQL('id SERIAL NOT NULL'),
+        SQL('id %s NOT NULL', SQL(ID_SERIAL_TYPES[id_type])),
         *(SQL("%s %s", SQL.identifier(colname), coldef) for colname, coldef, _ in columns),
         SQL('PRIMARY KEY(id)'),
     ]
@@ -344,20 +369,57 @@ def column_exists(cr: Cursor, tablename: str, columnname: str) -> bool:
     return cr.rowcount
 
 
-def create_column(cr: Cursor, tablename: str, columnname: str, columntype: str | SQL, comment: str | None = None):
-    """ Create a column with the given type. """
-    sql = SQL(
-        "ALTER TABLE %s ADD COLUMN %s %s",
+def column_collation(cr: Cursor, tablename: str, columnname: str) -> str | None:
+    """ Return the name of the collation of the given column, ``'default'``
+    for the default collation of the database, or ``None`` when the column
+    does not exist or its type is not collatable. """
+    cr.execute(SQL(
+        """ SELECT co.collname
+              FROM pg_attribute a
+              JOIN pg_class c ON a.attrelid = c.oid
+              JOIN pg_namespace nc ON c.relnamespace = nc.oid
+              JOIN pg_collation co ON a.attcollation = co.oid
+             WHERE nc.nspname = current_schema
+               AND c.relname = %s
+               AND a.attname = %s
+               AND NOT a.attisdropped """,
+        tablename, columnname,
+    ))
+    row = cr.fetchone()
+    return row[0] if row else None
+
+
+def create_column(
+    cr: Cursor,
+    tablename: str,
+    columnname: str,
+    columntype: str | SQL,
+    init_value: typing.Any = None,
+    comment: str | None = None,
+):
+    """ Create a column with the given type and optionally initialize existing rows. """
+    queries = [SQL(
+        "ALTER TABLE %s ADD COLUMN %s %s%s",
         SQL.identifier(tablename),
         SQL.identifier(columnname),
         columntype if isinstance(columntype, SQL) else SQL.identifier(columntype),
-    )
+        SQL(" DEFAULT %s", init_value) if init_value is not None else SQL(),
+    )]
+    if init_value is not None:
+        # PostgreSQL stores the value supplied through DEFAULT in attmissingval
+        # rather than rewriting existing rows. Dropping the default then leaves
+        # future inserts under ORM control.
+        queries.append(SQL(
+            "ALTER TABLE %s ALTER COLUMN %s DROP DEFAULT",
+            SQL.identifier(tablename),
+            SQL.identifier(columnname),
+        ))
     if comment:
-        sql = SQL("%s; %s", sql, SQL(
+        queries.append(SQL(
             "COMMENT ON COLUMN %s IS %s",
             SQL.identifier(tablename, columnname), comment,
         ))
-    cr.execute(sql)
+    cr.execute(SQL("; ").join(queries))
     _schema.debug("Table %r: added column %r of type %s", tablename, columnname, columntype)
 
 

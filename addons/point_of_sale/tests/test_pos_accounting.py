@@ -266,6 +266,32 @@ class TestPosAccounting(AccountTestInvoicingCommon):
         self.assertEqual(cash_details['amount'], 10.6)
         self.assertEqual(cash_details['payment_amount'], 0)
 
+    def test_closing_data_amounts_are_rounded(self):
+        """ The sum of the payment amounts must not carry float noise
+        (e.g. 25.810000000000002), otherwise the closing popup shows a
+        difference while the counted amount matches the expected one.
+        """
+        self.env['decimal.precision'].search([('name', '=', 'Product Price')]).digits = 3
+        products = self.env['product.product'].create([{
+            'name': f'Product {price}',
+            'list_price': price,
+            'taxes_id': False,
+            'available_in_pos': True,
+        } for price in [12.345, 4.987, 8.474]])
+        session = self.open_pos_session()
+        for pm in [self.bank_pm, self.cash_pm]:
+            for product, amount in zip(products, [12.35, 4.99, 8.47]):
+                self.create_pos_order(
+                    payment_method=[[pm, {'amount': amount}]],
+                    products=[[product, {}]],
+                )
+
+        closing_data = session.get_closing_control_data()
+        bank_details = next(pm for pm in closing_data['non_cash_payment_methods'] if pm['id'] == self.bank_pm.id)
+        self.assertEqual(bank_details['amount'], 25.81)
+        self.assertEqual(closing_data['default_cash_details']['amount'], 25.81)
+        self.assertEqual(closing_data['default_cash_details']['payment_amount'], 25.81)
+
     def test_invoiced_order_are_on_partner_receivable_account(self):
         session = self.open_pos_session()
         order = self.create_pos_order(
@@ -400,7 +426,7 @@ class TestPosAccounting(AccountTestInvoicingCommon):
 
     def test_classic_order(self):
         session = self.open_pos_session()
-        customer_order = self.create_pos_order(
+        self.create_pos_order(
             payment_method=[[self.customer_pm, {'amount': 10.6}]],
             products=[[self.product_6, {}]],
             extra_data={'partner_id': self.partner_1.id},
@@ -419,24 +445,19 @@ class TestPosAccounting(AccountTestInvoicingCommon):
         self.close_session()
         sale_move = session.move_ids
         cash_statement = self.cash_pm.journal_id.last_statement_id
+        amount_total = session.currency_id.round(
+            sum(session.order_ids.mapped('amount_total'))
+        )
+        amount_tax = session.currency_id.round(
+            sum(session.order_ids.mapped('amount_tax'))
+        )
         self.assertEqual(cash_statement, session.bank_statement_id)     # Cash statement should be the one linked to the session
-        self.assertEqual(len(sale_move.line_ids), 4)                    # 3 payment_term + 1 product + 1 tax
-        self.assertEqual(sale_move.amount_total, 21.2)                  # 10 + 6% tax * 2 orders (customer account order is not taken into account)
-        self.assertEqual(sale_move.amount_tax, 1.2)                     # 6% tax on 30
+        self.assertEqual(len(sale_move.line_ids), 5)                    # 3 payment_term + 1 product + 1 tax
+        self.assertAlmostEqual(sale_move.amount_total, amount_total)    # 10 + 6% tax * 3 orders
+        self.assertEqual(sale_move.amount_tax, amount_tax)              # 6% tax on 30
         self.assertEqual(len(cash_statement.line_ids), 1)               # Only one line in the cash statement since the 3 orders are merged into one statement line
         self.assertEqual(cash_statement.line_ids.amount, 10.6)          # 10 + 6% tax from the cash order
         self.assertEqual(cash_statement.is_complete, True)
-
-        # Customer account invoice
-        invoice = self.env['account.move'].search([
-            ('move_type', '=', 'out_invoice'),
-            ('partner_id', '=', self.partner_1.id),
-        ])
-        self.assertEqual(invoice.amount_total, 10.6)                    # 10 + 6% tax from the customer account order
-        self.assertEqual(invoice.amount_tax, 0.6)                       # 6% tax on 10
-        self.assertEqual(invoice.amount_residual, 10.6)                 # Not yet paid
-        self.assertEqual(invoice.amount_paid, 0.0)                      # Not yet paid
-        self.assertEqual(customer_order.to_invoice, True)               # Forced to True since the order is paid with a customer account
 
     def test_cash_statement_line(self):
         session = self.open_pos_session()
@@ -499,63 +520,6 @@ class TestPosAccounting(AccountTestInvoicingCommon):
         self.assertEqual(product2.tax_ids.ids, [self.tax_12.id])        # Second tax line should be for 12% tax
         self.assertEqual(tax_lines[0].amount_currency, -0.6)            # First tax line should be at 0.6 (6% of 10)
         self.assertEqual(tax_lines[1].amount_currency, -1.2)            # Second tax line should be at 1.2 (12% of 10)
-
-    def test_separate_invoicing_pos_order(self):
-        session = self.open_pos_session()
-
-        # Create a PoS order with 2 payment methods
-        # (customer account + cash)
-        pos_order = self.create_pos_order(
-            payment_method=[
-                [self.customer_pm, {'amount': 5.3}],
-                [self.cash_pm, {'amount': 5.3}],
-            ],
-            products=[[self.product_6, {}]],
-            extra_data={'partner_id': self.partner_1.id},
-        )
-
-        closing_data = session.get_closing_control_data()
-        cash_details = closing_data['default_cash_details']
-        expected_cashbox_amount = cash_details['payment_amount']
-        session.close_session_from_ui({self.cash_pm.id: expected_cashbox_amount})
-        self.assertEqual(session.state, 'closed')
-
-        # Check that the invoice is correctly created with the customer
-        # account payment method
-        invoice = self.env['account.move'].search([
-            ('move_type', '=', 'out_invoice'),
-            ('partner_id', '=', self.partner_1.id),
-        ])
-        self.assertEqual(pos_order.account_move, invoice)               # Invoice should be linked to the PoS order
-        self.assertEqual(invoice.amount_total, 10.6)                    # 10 + 6% tax from the customer account order
-        self.assertEqual(invoice.amount_tax, 0.6)                       # 6% tax on 10
-        self.assertEqual(invoice.amount_residual, 5.3)                  # Customer account part isn't yet paid, but cash part is paid
-
-        # Check each account.move.line of the invoice to ensure that the
-        # cash payment line is reconciled with the correct invoice line
-        # (in case of multiple tax lines for example)
-        payment_terms = invoice.line_ids.filtered(
-            lambda line: line.display_type == 'payment_term',
-        )
-        cash_payment = payment_terms[0]
-        customer_payment = payment_terms[1]
-        self.assertEqual(cash_payment.amount_currency, 5.3)             # Cash part of the payment
-        self.assertEqual(customer_payment.amount_currency, 5.3)         # Customer account part of the payment
-        self.assertEqual(cash_payment.reconciled, True)                 # Cash part
-        self.assertEqual(customer_payment.reconciled, False)            # Customer account part
-
-        product_line = invoice.line_ids.filtered(
-            lambda line: line.product_id == self.product_6,
-        )
-        product_taxes = self.product_6.taxes_id.ids
-        self.assertEqual(product_line.tax_ids.ids, product_taxes)       # Taxes should be correctly copied on the invoice line
-        self.assertEqual(product_line.amount_currency, -10.0)           # Product line should be at 10 (without taxes)
-        self.assertEqual(product_line.credit, 10.0)                     # Product line should be a credit of 10 (without taxes)
-
-        tax_lines = invoice.line_ids.filtered(
-            lambda line: line.display_type == 'tax',
-        )
-        self.assertEqual(tax_lines.amount_currency, -0.6)
 
     def test_fixed_tax_negative_qty_should_be_negative(self):
         service = self.env.ref('product.product_category_services').id
@@ -671,10 +635,11 @@ class TestPosAccounting(AccountTestInvoicingCommon):
                 self.assertEqual(rounding_lines.debit, abs(rounded))
                 self.assertEqual(rounding_lines.credit, 0)
 
-        def create_order_and_check(amount, qty=1, pm=self.cash_pm):
+        def create_order_and_check(amount, qty=1, pm=self.cash_pm, extra_data={}):
             order = self.create_pos_order(
                 payment_method=[[pm, {'amount': amount}]],
                 products=[[self.product_a, {'qty': qty}]],
+                extra_data=extra_data
             )
             rounded = rounding_method.round(order.amount_total)
             self.assertEqual(order.amount_paid, rounded)
@@ -707,6 +672,20 @@ class TestPosAccounting(AccountTestInvoicingCommon):
         difference += create_order_and_check(0.05, 2, self.bank_pm)     # Rounding -0.01 (total is 0.06)
         difference += create_order_and_check(0.10, 3, self.bank_pm)     # Rounding +0.01 (total is 0.09)
         check_difference(session, difference)                           # Difference 0.00
+
+        # Round pay_later payment method as well
+        self.product_a.list_price = 0.03
+        session = self.open_pos_session()
+        difference = 0
+        difference += create_order_and_check(0.05, 2, self.customer_pm, extra_data={'partner_id': self.partner_1.id})     # Rounding -0.01 (total is 0.06)
+        difference += create_order_and_check(0.10, 3, self.customer_pm, extra_data={'partner_id': self.partner_1.id})     # Rounding +0.01 (total is 0.09)
+        check_difference(session, difference)                           # Difference 0.00
+
+        # check for receipt too
+        order_prices = session.order_ids[0].order_receipt_generate_data()['extra_data']['prices']
+        self.assertEqual(order_prices['rounding_amount'], "$ -\ufeff0.01")
+        self.assertEqual(order_prices['total_amount'], "$ 0.05")
+        self.assertEqual(order_prices['subtotal_amount'], "$ 0.06")
 
         # Try to round with mixed payment methods, both should be taken
         # into account for the rounding
@@ -829,6 +808,32 @@ class TestPosAccounting(AccountTestInvoicingCommon):
         )
         self.assertEqual(reversal_payment_lines.credit, invoice_payment_lines.debit)
 
+    def test_invoice_after_closing_reversal_is_negative(self):
+        self.open_pos_session()
+        orders = self.env['pos.order']
+        for pm in (self.cash_pm, self.bank_pm, self.customer_pm):
+            orders |= self.create_pos_order(
+                payment_method=[[pm, {'amount': 10.6}]],
+                products=[[self.product_6, {}]],
+                extra_data={'partner_id': self.partner_1.id},
+            )
+        session = self.close_session()
+
+        # The last invoiced order detaches the closing entry from all its
+        # orders, the sign of every reversal must not depend on it.
+        for order in orders:
+            order.action_pos_order_invoice()
+
+        reversal_moves = session.sale_move_ids.reversal_move_ids
+        self.assertEqual(len(reversal_moves), 3)
+        for order in orders:
+            reversal = reversal_moves.filtered(lambda m, o=order: m.reversed_pos_order_id == o)
+            self.assertEqual(
+                reversal.amount_total_signed,
+                -10.6,
+                f"Reversal of order paid with {order.payment_ids.payment_method_id.name} should be negative",
+            )
+
     def test_order_partial_refund_rounding(self):
         """
         This test ensures that the refund amount of a partial order
@@ -876,6 +881,46 @@ class TestPosAccounting(AccountTestInvoicingCommon):
 
         self.assertEqual(refund.state, 'done')
         self.assertEqual(session.state, 'closed')
+
+    def test_qty_available_updated_at_closing_without_stock(self):
+        if not self.env['pos.order']._should_update_quantity_on_product():
+            self.skipTest("The quantity is handled by the stock module")
+        self.open_pos_session()
+        order = self.create_pos_order(
+            payment_method=[[self.cash_pm, {'amount': 21.2}]],
+            products=[[self.product_6, {'qty': 2}]],
+            extra_data={'partner_id': self.partner_1.id},
+        )
+        refund = self.create_pos_order(
+            payment_method=[[self.cash_pm, {'amount': -10.6}]],
+            products=[[self.product_6, {'qty': -1}]],
+            extra_data={'partner_id': self.partner_1.id, 'is_refund': True, 'refunded_order_id': order.id},
+        )
+        self.assertEqual(self.product_6.qty_available, 100)
+        self.create_pos_order(
+            payment_method=[[self.cash_pm, {'amount': 10.6}]],
+            products=[[self.product_6, {}]],
+            extra_data={'partner_id': self.partner_1.id, 'to_invoice': True},
+        )
+        self.assertEqual(self.product_6.qty_available, 99)  # moved by its invoice
+
+        self.close_session()
+        self.assertEqual(self.product_6.qty_available, 98)
+
+        # Invoicing after closing must not move it a second time
+        order.action_pos_order_invoice()
+        refund.action_pos_order_invoice()
+        self.assertEqual(self.product_6.qty_available, 98)
+
+        # Closing entry with product lines must not move it a second time either
+        self.pos_config.use_closing_entry_by_product = True
+        self.open_pos_session()
+        self.create_pos_order(
+            payment_method=[[self.cash_pm, {'amount': 10.6}]],
+            products=[[self.product_6, {}]],
+        )
+        self.close_session()
+        self.assertEqual(self.product_6.qty_available, 97)
 
     def test_pos_order_sale_and_refund_with_taxes_not_invoiced(self):
         """
@@ -1253,6 +1298,35 @@ class TestPosAccounting(AccountTestInvoicingCommon):
         self.assertEqual(line_ids[1].debit, 0)                          # Line should be at 0 since it's a zero amount order
         self.assertEqual(line_ids[1].credit, 0)                         # Line should be at 0 since it's a zero amount order
 
+    def test_close_session_with_only_fully_discounted_orders(self):
+        session = self.open_pos_session()
+        orders = self.env['pos.order']
+        for qty in (1, -1):
+            order = self.create_pos_order(products=[[self.product_6, {'discount': 100, 'qty': qty}]])
+            order.with_context(generate_pdf=False)._process_saved_order(False)
+            self.assertEqual(order.state, 'paid')
+            self.assertEqual(order.amount_total, 0)
+            orders |= order
+
+        session.close_session_from_ui({self.cash_pm.id: 0})
+        self.assertEqual(session.state, 'closed')
+        self.assertEqual(orders.mapped('state'), ['done', 'done'])
+        self.assertFalse(session.move_ids)
+
+    def test_close_session_with_only_zero_total_order_paid_by_zero_payment(self):
+        session = self.open_pos_session()
+        order = self.create_pos_order(
+            payment_method=[[self.bank_pm, {'amount': 0}]],
+            products=[[self.product_6, {'qty': 1}], [self.product_6, {'qty': -1}]],
+        )
+        self.assertEqual(order.state, 'paid')
+        self.assertEqual(order.amount_total, 0)
+
+        session.close_session_from_ui({self.cash_pm.id: 0})
+        self.assertEqual(session.state, 'closed')
+        self.assertEqual(order.state, 'done')
+        self.assertFalse(session.move_ids)
+
     def test_various_orders(self):
         StatementLine = self.env['account.bank.statement.line']
         BankPayment = self.env['account.payment']
@@ -1319,13 +1393,8 @@ class TestPosAccounting(AccountTestInvoicingCommon):
                     self.assertEqual(len(statement), 1)
                     self.assertEqual(statement.amount, payment.amount)
                 elif pm.type == 'pay_later':
-                    self.assertEqual(order.to_invoice, True)
-                    self.assertNotIn(
-                        order.account_move,
-                        session.sale_move_ids,
-                    )
-                    acc = self.partner_1.property_account_receivable_id
-                    self.assertEqual(term.account_id, acc)
+                    session_move = session.sale_move_ids
+                    self.assertEqual(order.account_move, session_move)  # Customer account can now be globally invoiced
                 elif pm.type == 'bank':
                     payment = BankPayment.search([
                         ('pos_session_id', '=', order.session_id.id),
@@ -1842,6 +1911,212 @@ class TestPosAccounting(AccountTestInvoicingCommon):
         )
         self.close_session()
 
+    def _setup_invoice_cash_rounding(self, only_round_cash_method):
+        self.product_21.lst_price = 6  # Total is 7.26 (6 + 21% tax), not a multiple of 0.05
+        self.rounding_method.rounding_method = 'HALF-UP'
+        self.pos_config.write({
+            'cash_rounding': True,
+            'rounding_method': self.rounding_method.id,
+            'only_round_cash_method': only_round_cash_method,
+        })
+
+    def _create_invoiced_order(self, payments, qty=1, to_invoice=True):
+        return self.create_pos_order(
+            payment_method=[[pm, {'amount': amount}] for pm, amount in payments],
+            products=[[self.product_21, {'qty': qty}]],
+            extra_data={
+                'partner_id': self.partner_1.id,
+                'to_invoice': to_invoice,
+            },
+        )
+
+    def _consolidate_invoices(self, orders):
+        self.env['pos.make.invoice'].create({
+            'consolidated_billing': True,
+        }).with_context(active_ids=orders.ids).action_create_invoices()
+
+    def _assert_invoice_cash_rounding(self, orders, expected_rounding):
+        """ Check the invoice of `orders` matches what the customer actually paid:
+        a single rounding line of `expected_rounding` (in invoice currency, signed
+        like the order amounts) or none at all, a balanced move and a fully paid invoice.
+        """
+        invoice = orders.account_move
+        amount_paid = abs(sum(orders.mapped('amount_paid')))
+        self.assertEqual(len(invoice), 1)
+        self.assertEqual(invoice.state, 'posted')
+        # 1 for an invoice, -1 for a credit note
+        sign = -invoice.direction_sign
+
+        rounding_lines = invoice.line_ids.filtered(lambda line: line.display_type == 'rounding')
+        if expected_rounding:
+            self.assertEqual(len(rounding_lines), 1, "Exactly one rounding line is expected")
+            self.assertAlmostEqual(
+                -rounding_lines.amount_currency * sign,
+                expected_rounding,
+                places=2,
+            )
+        else:
+            self.assertFalse(rounding_lines, "No rounding line is expected when no rounding is needed")
+
+        self.assertAlmostEqual(sum(invoice.line_ids.mapped('balance')), 0.0, places=2)
+        self.assertAlmostEqual(abs(invoice.amount_total), amount_paid, places=2)
+        self.assertAlmostEqual(invoice.amount_residual, 0.0, places=2)
+        self.assertIn(invoice.payment_state, ('paid', 'in_payment'))
+
+        payment_term_lines = invoice.line_ids.filtered(lambda line: line.display_type == 'payment_term')
+        self.assertAlmostEqual(
+            sum(payment_term_lines.mapped('amount_currency')) * sign,
+            amount_paid,
+            places=2,
+        )
+        return invoice
+
+    def test_invoice_cash_rounding_mixed_payments_no_rounding_needed(self):
+        """ Cash + bank paying the exact unrounded total must not leave the rounding
+        line computed by account.move on the whole move total on the invoice.
+        """
+        self._setup_invoice_cash_rounding(only_round_cash_method=True)
+        self.open_pos_session()
+
+        # Cash first, bank pays the exact remaining amount: no rounding at all
+        order = self._create_invoiced_order([(self.cash_pm, 5), (self.bank_pm, 2.26)])
+        self.assertAlmostEqual(order.amount_paid, 7.26, places=2)
+        self._assert_invoice_cash_rounding(order, 0.0)
+
+        # Same with several units, total 21.78
+        order = self._create_invoiced_order([(self.cash_pm, 10), (self.bank_pm, 11.78)], qty=3)
+        self.assertAlmostEqual(order.amount_paid, 21.78, places=2)
+        self._assert_invoice_cash_rounding(order, 0.0)
+
+        # Bank only, nothing to round since only cash is rounded
+        order = self._create_invoiced_order([(self.bank_pm, 7.26)])
+        self._assert_invoice_cash_rounding(order, 0.0)
+
+        session = self.close_session()
+        self.assertTrue(all(move.state == 'posted' for move in session.sale_move_ids))
+
+    def test_invoice_cash_rounding_mixed_payments_rounding_needed(self):
+        """ When the cash payment is the last one and gets rounded, the invoice keeps
+        exactly one rounding line for the rounded difference.
+        """
+        self._setup_invoice_cash_rounding(only_round_cash_method=True)
+        self.open_pos_session()
+
+        # Bank first, cash pays the remaining 2.26 rounded down to 2.25
+        order = self._create_invoiced_order([(self.bank_pm, 5), (self.cash_pm, 2.25)])
+        self.assertAlmostEqual(order.amount_paid, 7.25, places=2)
+        self._assert_invoice_cash_rounding(order, -0.01)
+
+        # Cash only, 7.26 rounded down to 7.25
+        order = self._create_invoiced_order([(self.cash_pm, 7.25)])
+        self._assert_invoice_cash_rounding(order, -0.01)
+
+        # Cash only, 21.78 rounded up to 21.80
+        order = self._create_invoiced_order([(self.cash_pm, 21.80)], qty=3)
+        self._assert_invoice_cash_rounding(order, 0.02)
+
+        self.close_session()
+
+    def test_invoice_cash_rounding_all_payment_methods(self):
+        """ Without only_round_cash_method, every payment is rounded so a mixed payment
+        of the rounded total has a rounding line, while an already rounded total has none.
+        """
+        self._setup_invoice_cash_rounding(only_round_cash_method=False)
+        self.open_pos_session()
+
+        order = self._create_invoiced_order([(self.cash_pm, 5), (self.bank_pm, 2.25)])
+        self.assertAlmostEqual(order.amount_paid, 7.25, places=2)
+        self._assert_invoice_cash_rounding(order, -0.01)
+
+        # 6 * 1.21 * 5 = 36.30, already a multiple of 0.05
+        order = self._create_invoiced_order([(self.cash_pm, 20), (self.bank_pm, 16.30)], qty=5)
+        self._assert_invoice_cash_rounding(order, 0.0)
+
+        self.close_session()
+
+    def test_invoice_cash_rounding_consolidated_differences_cancel_out(self):
+        """ Each order is rounded, so the invoice gets the cash rounding method, but the
+        differences cancel out on the consolidated invoice. account.move computes a rounding
+        line on the whole move total (14.52 -> 14.50) which must be dropped since the
+        customer paid exactly 14.52.
+        """
+        self._setup_invoice_cash_rounding(only_round_cash_method=True)
+        self.open_pos_session()
+
+        # 7.26: bank 5.02, remaining 2.24 paid 2.25 in cash -> +0.01
+        order_up = self._create_invoiced_order([(self.bank_pm, 5.02), (self.cash_pm, 2.25)], to_invoice=False)
+        # 7.26: bank 5.00, remaining 2.26 paid 2.25 in cash -> -0.01
+        order_down = self._create_invoiced_order([(self.bank_pm, 5.00), (self.cash_pm, 2.25)], to_invoice=False)
+        orders = order_up + order_down
+        self.assertAlmostEqual(order_up.amount_difference, 0.01, places=2)
+        self.assertAlmostEqual(order_down.amount_difference, -0.01, places=2)
+
+        self._consolidate_invoices(orders)
+        self.assertTrue(orders.account_move.invoice_cash_rounding_id)
+        self._assert_invoice_cash_rounding(orders, 0.0)
+
+        self.close_session()
+
+    def test_invoice_cash_rounding_consolidated_cash_only_differences_cancel_out(self):
+        """ Same as above with cash only payments and without only_round_cash_method. """
+        self._setup_invoice_cash_rounding(only_round_cash_method=False)
+        self.open_pos_session()
+
+        # 7.26 -> 7.25 (-0.01) and 21.78 -> 21.80 (+0.02): the whole total 29.04 would be
+        # rounded to 29.05 by account.move while the customer paid 29.05 with -0.01 + 0.02
+        order_down = self._create_invoiced_order([(self.cash_pm, 7.25)], to_invoice=False)
+        order_up = self._create_invoiced_order([(self.cash_pm, 21.80)], qty=3, to_invoice=False)
+        orders = order_down + order_up
+
+        self._consolidate_invoices(orders)
+        self._assert_invoice_cash_rounding(orders, 0.01)
+
+        self.close_session()
+
+    def test_invoice_cash_rounding_consolidated_differences_add_up(self):
+        """ When the differences of the consolidated orders do not cancel out, the invoice
+        keeps a single rounding line for their sum.
+        """
+        self._setup_invoice_cash_rounding(only_round_cash_method=True)
+        self.open_pos_session()
+
+        # Two orders of 7.26 paid 7.25 -> -0.02 in total, on a whole total of 14.52
+        orders = self._create_invoiced_order([(self.bank_pm, 5), (self.cash_pm, 2.25)], to_invoice=False)
+        orders += self._create_invoiced_order([(self.cash_pm, 7.25)], to_invoice=False)
+
+        self._consolidate_invoices(orders)
+        self._assert_invoice_cash_rounding(orders, -0.02)
+
+        self.close_session()
+
+    def test_invoice_cash_rounding_mixed_payments_refund(self):
+        """ Refunding a cash + bank order paid without rounding gives a credit note
+        without rounding line either.
+        """
+        self._setup_invoice_cash_rounding(only_round_cash_method=True)
+        self.open_pos_session()
+
+        order = self._create_invoiced_order([(self.cash_pm, 5), (self.bank_pm, 2.26)])
+        self._assert_invoice_cash_rounding(order, 0.0)
+
+        refund = self.env['pos.order'].browse(order.refund()['res_id'])
+        self.assertAlmostEqual(refund.amount_total, -7.26, places=2)
+        refund_payment = self.env['pos.make.payment'].with_context(
+            active_ids=refund.ids,
+            active_id=refund.id,
+        ).create({
+            'amount': refund.amount_total,
+            'payment_method_id': self.bank_pm.id,
+        })
+        refund_payment.check()
+        refund.action_pos_order_invoice()
+
+        credit_note = self._assert_invoice_cash_rounding(refund, 0.0)
+        self.assertEqual(credit_note.move_type, 'out_refund')
+        self.assertEqual(credit_note.reversed_entry_id, order.account_move)
+
+        self.close_session()
+
     def test_cash_destination_account(self):
         session = self.open_pos_session()
         session_dest = session._get_receivable_account()
@@ -2045,6 +2320,53 @@ class TestPosAccounting(AccountTestInvoicingCommon):
         other_orders = session.order_ids - order
         self.assertFalse(other_orders.account_move.reversal_move_ids)
 
+    def test_consolidated_invoice_customer_account_after_closing(self):
+        """
+        The customer account line of the closing entry holds the amount of
+        every order of the customer, each reversal must only take the share
+        of its own order.
+        """
+        session = self.open_pos_session()
+        orders = self.env['pos.order']
+        for _i in range(2):
+            orders |= self.create_pos_order(
+                payment_method=[[self.customer_pm, {'amount': 11.2}]],
+                products=[[self.product_12, {}]],
+                extra_data={'partner_id': self.partner_1.id},
+            )
+        self.create_pos_order(
+            payment_method=[[self.cash_pm, {'amount': 11.2}]],
+            products=[[self.product_12, {}]],
+        )
+        self.close_session()
+
+        receivable = self.partner_1.property_account_receivable_id
+        transfer_line = self.env['account.move.line'].search([
+            ('account_id', '=', receivable.id),
+            ('partner_id', '=', self.partner_1.id),
+            ('move_id.move_type', '=', 'entry'),
+        ])
+        self.assertEqual(transfer_line.debit, 22.4)                     # One transfer for both orders
+
+        self.env['pos.make.invoice'].create({
+            'consolidated_billing': True,
+        }).with_context(active_ids=orders.ids).action_create_invoices()
+
+        invoice = orders.account_move
+        self.assertEqual(len(invoice), 1)
+        self.assertEqual(invoice.amount_total, 22.4)
+
+        reversal = session.sale_move_ids.reversal_move_ids
+        self.assertEqual(len(reversal), 1)                              # One reversal for the orders of the session
+        reversal_lines = reversal.line_ids.filtered(
+            lambda line: line.account_id == receivable,
+        )
+        self.assertEqual(sum(reversal_lines.mapped('credit')), 22.4)    # Only the share of these orders, not the cash one
+
+        # The customer debt moved from the transfer entry to the invoice
+        self.assertTrue(transfer_line.reconciled)
+        self.assertEqual(invoice.amount_residual, 22.4)
+
     @mute_logger('odoo.addons.point_of_sale.models.pos_session')
     def test_launch_cron_generate_invoice_period_rollback_on_failure(self):
         session_ok = self.open_pos_session()
@@ -2150,3 +2472,152 @@ class TestPosAccounting(AccountTestInvoicingCommon):
         self.assertEqual(session.sale_move_ids.journal_id, closing_journal)
         self.assertEqual(session.sale_move_ids.move_type, 'out_invoice')
         self.assertEqual(session.sale_move_ids.amount_total, 10.6)
+
+    def test_closing_untaxed_line_keeps_global_rounding_delta(self):
+        """ With global rounding, the base delta of an order can be allocated to an
+        untaxed line. It must be kept in the closing entry or the move is unbalanced.
+        """
+        self.main_company.tax_calculation_rounding_method = 'round_globally'
+        tax_21_incl, tax_12_incl = (self.tax_21 + self.tax_12).copy({'price_include_override': 'tax_included'})
+        product_21 = self.product_21.copy({'taxes_id': [(6, 0, tax_21_incl.ids)]})
+        product_12 = self.product_12.copy({'taxes_id': [(6, 0, tax_12_incl.ids)]})
+        product_untaxed = self.product_21.copy({'taxes_id': [(5, 0, 0)]})
+
+        session = self.open_pos_session()
+        order = self.create_pos_order(
+            payment_method=[[self.cash_pm, {'amount': 4.5}]],
+            products=[
+                [product_21, {'price_unit': 0.4}],
+                [product_12, {'price_unit': 0.12}],
+                [product_12, {'price_unit': 1.47}],
+                [product_12, {'price_unit': 0.15}],
+                [product_12, {'price_unit': 0.36}],
+                [product_21, {'price_unit': 3.2}],
+                [product_21, {'price_unit': 3.8}],
+                [product_untaxed, {'price_unit': -5.0}],
+            ],
+        )
+        self.assertEqual(order.amount_total, 4.5)
+        self.close_session()
+
+        move = session.sale_move_ids
+        self.assertEqual(move.state, 'posted')
+        self.assertEqual(move.amount_total, 4.5)
+        self.assertEqual(sum(move.line_ids.mapped('debit')), sum(move.line_ids.mapped('credit')))
+        untaxed_line = move.line_ids.filtered(lambda line: line.display_type == 'product' and not line.tax_ids)
+        self.assertEqual(untaxed_line.balance, 4.99)
+
+    def test_closing_default_pos_receivable_not_receivable_type(self):
+        """ Some charts (e.g. l10n_tn) set a cash account as default PoS receivable. The
+        closing invoice must still put its payment_term lines on a receivable account.
+        """
+        cash_account = self.cash_journal.default_account_id
+        self.assertEqual(cash_account.account_type, 'asset_cash')
+        self.main_company.account_default_pos_receivable_account_id = cash_account
+        self.pos_config.default_partner_id = self.pos_config._default_partner()
+
+        session = self.open_pos_session()
+        self.create_pos_order(
+            payment_method=[[self.cash_pm, {'amount': 10.6}]],
+            products=[[self.product_6, {}]],
+        )
+        self.close_session()
+
+        move = session.sale_move_ids
+        self.assertEqual(move.state, 'posted')
+        self.assertEqual(move.payment_state, 'paid')
+        term_lines = move.line_ids.filtered(lambda line: line.display_type == 'payment_term')
+        self.assertEqual(term_lines.account_id, self.main_company.receivable_account_id)
+
+    def test_bank_payment_method_without_outstanding_account(self):
+        outstanding_receipts = self.env['account.chart.template'].ref('account_journal_payment_debit_account_id')
+        # Created without outstanding account, as from an import or by a user without accounting rights
+        new_bank_pm = self.env['pos.payment.method'].create({
+            'name': 'New Bank',
+            'type': 'bank',
+            'journal_id': self.bank_journal.id,
+        })
+        self.assertEqual(new_bank_pm.outstanding_account_id, outstanding_receipts)
+
+        # With accounting installed, account.payment does not fall back to a default outstanding account
+        self.startPatcher(patch.object(self.env.registry['account.move'], '_get_invoice_in_payment_state', return_value='in_payment'))
+        self.bank_pm.outstanding_account_id = False
+        method_lines = self.bank_journal.inbound_payment_method_line_ids | self.bank_journal.outbound_payment_method_line_ids
+        method_lines.payment_account_id = False
+        session = self.open_pos_session()
+        self.create_pos_order(
+            payment_method=[[self.bank_pm, {'amount': 10.6}]],
+            products=[[self.product_6, {}]],
+        )
+
+        # No payment without journal entry
+        with self.assertRaisesRegex(UserError, "The payment method Bank has no outstanding account"):
+            self.create_pos_order(
+                payment_method=[[self.bank_pm, {'amount': 10.6}]],
+                products=[[self.product_6, {}]],
+                extra_data={
+                    'partner_id': self.partner_1.id,
+                    'to_invoice': True,
+                },
+            )
+        with self.assertRaisesRegex(UserError, "The payment method Bank has no outstanding account"):
+            self.close_session()
+        self.assertFalse(self.env['account.payment'].search([('pos_session_id', '=', session.id)]))
+
+        # The missing account can be set while the session is open, but not changed afterwards
+        self.bank_pm.outstanding_account_id = outstanding_receipts
+        with self.assertRaisesRegex(UserError, "Please close and validate the following open PoS Sessions"):
+            self.bank_pm.outstanding_account_id = self.bank_outstanding_account
+        self.close_session()
+        payment = self.env['account.payment'].search([('pos_session_id', '=', session.id)])
+        self.assertEqual(payment.outstanding_account_id, outstanding_receipts)
+        self.assertTrue(payment.move_id)
+        self.assertEqual(session.sale_move_ids.amount_residual, 0.0)
+
+        # A copy in another company gets the default of that company
+        company_2_data = self.setup_other_company()
+        company_2_pm = new_bank_pm.copy({
+            'company_id': company_2_data['company'].id,
+            'journal_id': company_2_data['default_journal_bank'].id,
+        })
+        self.assertIn(company_2_data['company'], company_2_pm.outstanding_account_id.company_ids)
+
+    def test_invoice_pos_order_without_customer(self):
+        """Test that invoicing a POS order without a customer raises a UserError."""
+        self.open_pos_session()
+        order = self.create_pos_order(
+            payment_method=[[self.cash_pm, {'amount': 10.6}]],
+            products=[[self.product_6, {}]],
+        )
+        self.close_session()
+
+        with self.assertRaisesRegex(UserError, "A customer is required on the order to create an invoice."):
+            order.action_pos_order_invoice()
+
+    def test_invoice_payments_widget_two_payment_methods(self):
+        """
+        Tests that the number payments is correct after invoicing with multiple payments
+        """
+        self.open_pos_session()
+        order = self._create_invoiced_order([(self.cash_pm, 5), (self.bank_pm, 7.1)])
+
+        payments = order.account_move.invoice_payments_widget['content']
+        self.assertEqual(len(payments), 2)
+        self.assertEqual(sorted(p['amount'] for p in payments), [5, 7.1])
+
+    def test_closing_cash_amount_after_daily_closing(self):
+        session = self.open_pos_session()
+        self.create_pos_order(
+            payment_method=[[self.cash_pm, {'amount': 10.6}]],
+            products=[[self.product_6, {}]],
+        )
+        self.env['pos.session']._launch_cron_generate_invoice_period([('id', '=', session.id)])
+        self.assertEqual(session.bank_statement_id.balance_end, 10.6)
+        self.create_pos_order(
+            payment_method=[[self.cash_pm, {'amount': 10.6}]],
+            products=[[self.product_6, {}]],
+        )
+        cash_details = session.get_closing_control_data()['default_cash_details']
+        self.assertEqual(cash_details['amount'], 21.2)
+        session.close_session_from_ui({self.cash_pm.id: cash_details['amount']})
+        self.assertEqual(session.bank_statement_id.line_ids.mapped('amount'), [10.6, 10.6])

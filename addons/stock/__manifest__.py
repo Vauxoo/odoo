@@ -5,7 +5,7 @@
     'version': '1.1',
     'summary': 'Manage your stock and logistics activities',
     'website': 'https://www.odoo.com/app/inventory',
-    'depends': ['product', 'barcodes_gs1_nomenclature', 'digest'],
+    'depends': ['product', 'barcodes_gs1_nomenclature', 'digest', 'web_hierarchy'],
     'category': 'Supply Chain/Inventory',
     'sequence': 25,
     'demo': [
@@ -24,6 +24,7 @@
         'data/mail_templates.xml',
         'data/default_barcode_patterns.xml',
         'data/stock_data.xml',
+        'data/stock_quant_data.xml',
         'data/stock_sequence_data.xml',
         'data/stock_traceability_report_data.xml',
 
@@ -95,13 +96,16 @@
         'views/digest_digest_views.xml',
         'security/ir.access.csv',
     ],
+    'test_data': [
+        'tests/data/stock_warehouse.xml',
+    ],
     'application': True,
     'pre_init_hook': 'pre_init_hook',
     'post_init_hook': 'post_init_hook',
     'uninstall_hook': 'uninstall_hook',
     'assets': {
         'web.report_assets_common': [
-            'stock/static/src/scss/report_stock_reception_labels.scss',
+            'stock/static/src/scss/report_stock_reception_labels.css',
             'stock/static/src/scss/report_stock_rule.scss',
             'stock/static/src/scss/report_stockpicking_operations.scss',
         ],
@@ -116,7 +120,7 @@
             'stock/static/src/stock_forecasted/forecasted_graph.*',
         ],
         'web.assets_frontend': [
-            'stock/static/src/scss/stock_traceability_report.scss',
+            'stock/static/src/scss/stock_traceability_report.css',
         ],
         'web.assets_tests': [
             'stock/static/tests/tours/*.js',

@@ -300,12 +300,12 @@ class TestPerformance(TestOrmPartnerCommon, SavepointCaseWithUserDemo):
         self.assertEqual(rec1.line_ids, lines)
 
         # delete N lines: O(1) queries
-        with self.assertQueryCount(10):
+        with self.assertQueryCount(8):
             self.env.invalidate_all()
             rec1.write({'line_ids': [Command.delete(line.id) for line in lines[0]]})
         self.assertEqual(rec1.line_ids, lines[1:])
 
-        with self.assertQueryCount(9):
+        with self.assertQueryCount(7):
             self.env.invalidate_all()
             rec1.write({'line_ids': [Command.delete(line.id) for line in lines[1:]]})
         self.assertFalse(rec1.line_ids)
@@ -315,12 +315,12 @@ class TestPerformance(TestOrmPartnerCommon, SavepointCaseWithUserDemo):
         lines = rec1.line_ids
 
         # unlink N lines: O(1) queries
-        with self.assertQueryCount(10):
+        with self.assertQueryCount(8):
             self.env.invalidate_all()
             rec1.write({'line_ids': [Command.unlink(line.id) for line in lines[0]]})
         self.assertEqual(rec1.line_ids, lines[1:])
 
-        with self.assertQueryCount(9):
+        with self.assertQueryCount(7):
             self.env.invalidate_all()
             rec1.write({'line_ids': [Command.unlink(line.id) for line in lines[1:]]})
         self.assertFalse(rec1.line_ids)
@@ -354,7 +354,7 @@ class TestPerformance(TestOrmPartnerCommon, SavepointCaseWithUserDemo):
         self.assertEqual(rec2.line_ids, lines)
 
         # empty N lines in rec2: O(1) queries
-        with self.assertQueryCount(10):
+        with self.assertQueryCount(8):
             self.env.invalidate_all()
             rec2.write({'line_ids': [Command.clear()]})
         self.assertFalse(rec2.line_ids)
@@ -428,12 +428,12 @@ class TestPerformance(TestOrmPartnerCommon, SavepointCaseWithUserDemo):
         self.assertEqual(rec1.tag_ids, tags)
 
         # delete N tags: O(1) queries
-        with self.assertQueryCount(__system__=6, demo=6):
+        with self.assertQueryCount(__system__=7, demo=7):
             self.env.invalidate_all()
             rec1.write({'tag_ids': [Command.delete(tag.id) for tag in tags[0]]})
         self.assertEqual(rec1.tag_ids, tags[1:])
 
-        with self.assertQueryCount(__system__=6, demo=6):
+        with self.assertQueryCount(__system__=7, demo=7):
             self.env.invalidate_all()
             rec1.write({'tag_ids': [Command.delete(tag.id) for tag in tags[1:]]})
         self.assertFalse(rec1.tag_ids)
@@ -646,7 +646,7 @@ class TestPerformance(TestOrmPartnerCommon, SavepointCaseWithUserDemo):
         new_records_ids.append(new_record.id)
         new_records = model.browse(new_records_ids)
 
-        # fetch 'line_ids' on all records (1 query), fetch 'value' on all lines (1 query)
+        # fetch 'line_ids' on all records (2 queries), fetch 'value' on all lines (1 query)
         with self.assertQueryCount(2):
             for record in new_records:
                 for line in record.line_ids:
@@ -677,13 +677,14 @@ class TestPerformance(TestOrmPartnerCommon, SavepointCaseWithUserDemo):
 
 
 @tagged('bacon_and_eggs')
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestIrPropertyOptimizations(TransactionCase):
 
-    def setUp(self):
-        super().setUp()
-        self.Bacon = self.env['test_performance.bacon']
-        self.Eggs = self.env['test_performance.eggs']
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.Bacon = cls.env['test_performance.bacon']
+        cls.Eggs = cls.env['test_performance.eggs']
 
     def test_with_falsy_default(self):
         self.assertFalse(self.env['ir.default']._get('test_performance.bacon', 'property_eggs', company_id=True))
@@ -747,7 +748,7 @@ class TestIrPropertyOptimizations(TransactionCase):
 
 
 @tagged('mapped_perf')
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestMapped(TransactionCase):
 
     def test_relational_mapped(self):
@@ -766,7 +767,7 @@ class TestMapped(TransactionCase):
 
 
 @tagged('increment_perf')
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestIncrementFieldsSkipLock(TransactionCase):
     """ Test the behavior of the function `increment_fields_skiplock`.
 

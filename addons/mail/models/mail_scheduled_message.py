@@ -33,6 +33,7 @@ class MailScheduledMessage(models.Model):
     """
     _name = 'mail.scheduled.message'
     _description = 'Scheduled Message'
+    _access_domain_heavy = True
 
     # content
     subject = fields.Char('Subject')
@@ -47,7 +48,9 @@ class MailScheduledMessage(models.Model):
         string='Comment Options')  # mainly used for view in specific comment modes
     # related document
     model = fields.Char('Related Document Model', required=True)
-    res_id = fields.Many2oneReference('Related Document Id', model_field='model', required=True)
+    res_id = fields.Many2oneReference('Related Document Id', model_field='model', required=True,
+        ondelete=lambda self, model: 'cascade' if self._is_mail_thread(model) else 'ignore',
+    )
     # origin
     author_id = fields.Many2one('res.partner', 'Author', required=True)
     # recipients
@@ -68,8 +71,11 @@ class MailScheduledMessage(models.Model):
 
     @api.constrains('model')
     def _check_model(self):
-        if not all(model in self.pool and issubclass(self.pool[model], self.pool['mail.thread']) for model in self.mapped("model")):
+        if not all(self._is_mail_thread(model) for msg in self if (model := self.env.get(msg.model)) is not None):
             raise ValidationError(_("A message cannot be scheduled on a model that does not have a mail thread."))
+
+    def _is_mail_thread(self, model):
+        return isinstance(model, model.env.registry['mail.thread'])
 
     @api.constrains('scheduled_date')
     def _check_scheduled_date(self):
@@ -128,7 +134,7 @@ class MailScheduledMessage(models.Model):
         records = self.with_context(active_test=False).search_fetch(
             domain, ['model', 'res_id'], order='id', limit=MAX_SEARCH_LIMIT)
         if len(records) == MAX_SEARCH_LIMIT:  # avoid out of memory
-            raise ValueError(self.env._("Cannot search, too many scheduled messages"))
+            raise UserError(self.env._("Cannot search, too many scheduled messages"))
         records = records.sudo(False)._filtered_access('read')
         # [('id', 'any!', query_with_ids)] is optimized in sec_domain
         return Domain('id', 'any!', records._as_query(ordered=False))
@@ -168,7 +174,7 @@ class MailScheduledMessage(models.Model):
 
     def post_message(self):
         self.ensure_one()
-        if self.env.is_admin() or self.create_uid.id == self.env.uid:
+        if self.env.su or self.env.user._is_admin() or self.create_uid.id == self.env.uid:
             self._post_message()
         else:
             raise UserError(_("You are not allowed to send this scheduled message"))

@@ -5,7 +5,7 @@ from itertools import product
 from uuid import uuid4
 
 from odoo.addons.mail.tests.common import MailCommon
-from odoo.exceptions import UserError
+from odoo.exceptions import AccessError, UserError
 from odoo.tests import HttpCase, JsonRpcException, new_test_user, users
 from odoo.tools import mute_logger
 from odoo.tools.misc import hash_sign
@@ -185,11 +185,28 @@ class TestDiscussChannelInvite(HttpCase, MailCommon):
 
     @users("employee")
     def test_06_invite_by_email_posts_user_notification(self):
-        group_chat = self.env["discuss.channel"]._create_group(users_to=self.user_employee)
-        with self.mock_mail_gateway():
+        other_user = new_test_user(self.env, "other_user", groups="base.group_user")
+        group_chat = self.env["discuss.channel"]._create_group(users_to=self.user_employee + other_user)
+        group_chat.sudo()._add_members(guests=self.guest)
+        previous_message = group_chat.message_post(
+            body="Hello", message_type="comment", subtype_xmlid="mail.mt_comment",
+        )
+        with self.mock_mail_gateway(), self.mock_mail_app():
             group_chat.invite_by_email(["alfred@test.com"])
         last_message = group_chat._get_last_messages()
         self.assertEqual(last_message.message_type, "user_notification")
+        # user notification is not visible to other members, last message ignores it,
+        # even sudo-ed for share users
+        for user, guest, su in [
+            (other_user, self.env["mail.guest"], False),
+            (self.user_public, self.guest, False),
+            (self.user_public, self.guest, True),
+        ]:
+            with self.subTest(user=user.name, su=su):
+                self.assertEqual(
+                    group_chat.with_user(user).with_context(guest=guest).sudo(su)._get_last_messages(),
+                    previous_message,
+                )
 
     def test_07_invite_link_rotation_revokes_old_access(self):
         public_channel = self.env["discuss.channel"].create(
@@ -375,3 +392,20 @@ class TestDiscussChannelInvite(HttpCase, MailCommon):
             name, channel_id=group_chat.id, with_portal_users=True
         )
         self.assertEqual(result["partner_ids"], joel.partner_id.ids)
+
+    def test_13_reset_invite_link_as_channel_owner_or_admin(self):
+        owner, admin, member = (
+            new_test_user(self.env, login, groups="base.group_user")
+            for login in ("owner_user", "admin_user", "member_user")
+        )
+        channel = self.env["discuss.channel"].create({"name": "Reset link", "group_public_id": False})
+        channel._add_members(users=owner | admin | member)
+        member_by_partner = channel.channel_member_ids.grouped("partner_id")
+        member_by_partner[owner.partner_id].channel_role = "owner"
+        member_by_partner[admin.partner_id].channel_role = "admin"
+        for user in owner | admin:
+            old_uuid = channel.uuid
+            channel.with_user(user).action_reset_invitation_uuid()
+            self.assertNotEqual(channel.uuid, old_uuid)
+        with self.assertRaisesRegex(AccessError, "Only channel owners or administrators"):
+            channel.with_user(member).action_reset_invitation_uuid()

@@ -1,12 +1,12 @@
 import {
-    contains,
+    contains as mailContains,
     defineMailModels,
     openFormView,
     start,
     startServer,
 } from "@mail/../tests/mail_test_helpers";
 
-import { describe, test } from "@odoo/hoot";
+import { describe, test, waitFor, waitForNone } from "@odoo/hoot";
 
 describe.current.tags("desktop", "discuss_call_history");
 defineMailModels();
@@ -22,7 +22,7 @@ test("duration omits an empty hour component", async () => {
             </form>
         `,
     });
-    await contains(".o_field_discuss_call_history_duration time", { text: "1m 49s" });
+    await mailContains(".o_field_discuss_call_history_duration time", { text: "1m 49s" });
 });
 
 test("recording indicators prefer video over audio", async () => {
@@ -40,8 +40,8 @@ test("recording indicators prefer video over audio", async () => {
             </form>
         `,
     });
-    await contains("[data-icon='movie']");
-    await contains("[data-icon='volume_up']", { count: 0 });
+    await waitFor("[data-icon='movie']:count(1)");
+    await waitForNone("[data-icon='volume_up']");
 });
 
 test("recording indicators show audio when there is no video", async () => {
@@ -58,6 +58,6 @@ test("recording indicators show audio when there is no video", async () => {
             </form>
         `,
     });
-    await contains("[data-icon='volume_up']");
-    await contains("[data-icon='movie']", { count: 0 });
+    await waitFor("[data-icon='volume_up']:count(1)");
+    await waitForNone("[data-icon='movie']");
 });

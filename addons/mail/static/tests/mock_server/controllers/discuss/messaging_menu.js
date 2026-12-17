@@ -242,7 +242,6 @@ registerStoreHandler(
         if (messages.length) {
             store.add_inbox_fields = true;
         }
-        store.resolve_data_request((res) => res.attr("is_fully_loaded", messages.length < limit));
     }
 );
 
@@ -253,7 +252,7 @@ registerStoreHandler(
         const DiscussChannel = this.env["discuss.channel"];
         /** @type {import("mock_models").DiscussChannelMember} */
         const DiscussChannelMember = this.env["discuss.channel.member"];
-        const { tab_id, filter_ids, exclude_ids, limit, search_term } = params;
+        const { tab_id, filter_ids, exclude_ids, limit, search_term, draft_ids = [] } = params;
         const channelDomain = _get_menu_tab_full_domain(this.env, tab_id, filter_ids);
         if (exclude_ids?.length) {
             channelDomain.push(["id", "not in", exclude_ids]);
@@ -262,27 +261,27 @@ registerStoreHandler(
             channelDomain.push(["name", "ilike", search_term]);
         }
         const resolvedDomain = _resolve_self_member_domain.call(this, channelDomain);
-        // Favorites first, plus any tab-specific priority.
+        // Favorites and drafts first, plus any tab-specific priority.
         const selfFavoriteChannelIds = DiscussChannelMember._filter([
             ["is_favorite", "=", true],
         ]).map((m) => m.channel_id);
         const priorityDomain = messagingMenuHelpers._get_menu_tab_priority_domain(this.env, tab_id);
         const priority = [
             "|",
-            ["id", "in", selfFavoriteChannelIds],
+            ["id", "in", [...selfFavoriteChannelIds, ...draft_ids]],
             ...(priorityDomain
                 ? _resolve_self_member_domain.call(this, priorityDomain)
                 : [["id", "=", false]]),
         ];
         const channelIds = DiscussChannel.search(
             [...resolvedDomain, ...priority],
-            makeKwArgs({ limit, order: "last_interest_dt DESC, id DESC" })
+            makeKwArgs({ limit, order: "last_interest_dt DESC NULLS LAST, id DESC" })
         );
         const remaining = limit - channelIds.length;
         if (remaining > 0) {
             const otherIds = DiscussChannel.search(
                 [...resolvedDomain, ["id", "not in", channelIds]],
-                makeKwArgs({ limit: remaining, order: "last_interest_dt DESC, id DESC" })
+                makeKwArgs({ limit: remaining, order: "last_interest_dt DESC NULLS LAST, id DESC" })
             );
             channelIds.push(...otherIds);
         }
@@ -291,7 +290,9 @@ registerStoreHandler(
         }
         store.add_channels_last_message = true;
         store.add_channels_last_needaction = true;
-        store.resolve_data_request({ is_fully_loaded: channelIds.length < limit });
+        store.resolve_data_request((r) =>
+            r.many("channels", [], { value: DiscussChannel.browse(channelIds) })
+        );
     },
     { audience: "everyone" }
 );

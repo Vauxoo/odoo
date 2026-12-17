@@ -3,10 +3,13 @@ import { AttendeeCalendarSidePanel } from "@calendar/views/attendee_calendar/sid
 import { CalendarController } from "@web/views/calendar/calendar_controller";
 import { ConfirmationDialog } from "@web/core/confirmation_dialog/confirmation_dialog";
 import { useArchiveOrUnlinkCalendarEvent } from "@calendar/views/hooks";
+import { useSetupAction } from "@web/search/action_hook";
 import { user } from "@web/core/user";
 import { useService } from "@web/core/utils/hooks";
 import { onWillStart } from "@odoo/owl";
 import { CalendarEventQuickCreateFormViewDialog } from "@calendar/views/calendar_form/calendar_event_quick_create";
+
+const { DateTime } = luxon;
 
 export class AttendeeCalendarController extends CalendarController {
     static template = "calendar.AttendeeCalendarController";
@@ -21,22 +24,22 @@ export class AttendeeCalendarController extends CalendarController {
         this.actionService = useService("action");
         this.archiveOrUnlinkCalendarEvent = useArchiveOrUnlinkCalendarEvent();
         this.orm = useService("orm");
+        useSetupAction({
+            getGlobalState: () => ({ calendarFilters: this.model.selectedFilters }),
+        });
         onWillStart(async () => {
             this.isSystemUser = await user.hasGroup("base.group_system");
         });
     }
 
     onClickAddButton() {
-        this.actionService.doAction(
-            {
-                type: "ir.actions.act_window",
-                res_model: "calendar.event",
-                views: [[false, "form"]],
-            },
-            {
-                additionalContext: this.props.context,
-            }
-        );
+        const focusDate = this.model.meta.date;
+        const now = DateTime.now();
+        const start =
+            now.minute > 30
+                ? focusDate.set({ hour: now.hour + 1, minute: 0, second: 0 })
+                : focusDate.set({ hour: now.hour, minute: 30, second: 0 });
+        this.createRecord({ start });
     }
 
     goToFullEvent(resId, additionalContext) {

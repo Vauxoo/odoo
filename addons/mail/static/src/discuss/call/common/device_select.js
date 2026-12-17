@@ -5,6 +5,7 @@ import { DropdownItem } from "@web/core/dropdown/dropdown_item";
 import { _t } from "@web/core/l10n/translation";
 import { useService } from "@web/core/utils/hooks";
 import { isBrowserChrome } from "@web/core/browser/feature_detection";
+import { useAncestors } from "@mail/core/common/ancestor_plugin";
 
 export class DeviceSelect extends Component {
     static components = { Dropdown, DropdownItem };
@@ -14,6 +15,7 @@ export class DeviceSelect extends Component {
 
     setup() {
         super.setup();
+        this.ancestors = useAncestors();
         this.props = useProps({
             icon: t.string().optional(),
             iconClass: t.string().optional(),
@@ -28,7 +30,6 @@ export class DeviceSelect extends Component {
                 .optional(),
         });
         this.store = useService("mail.store");
-        this.notification = useService("notification");
         /** @type {import("@odoo/owl").Signal<Element>} */
         this.rootRef = signal();
         this.userDevices = signal.Array([], { type: t.instanceOf(MediaDeviceInfo) });
@@ -40,15 +41,6 @@ export class DeviceSelect extends Component {
         this.abortController = new AbortController();
         this.isBrowserChrome = isBrowserChrome();
         onWillStart(() => {
-            if (!window.navigator.mediaDevices) {
-                // zxing-js: isMediaDevicesSuported or canEnumerateDevices is false.
-                this.notification.add(
-                    _t("Media devices unobtainable. SSL might not be set up properly."),
-                    { type: "warning" }
-                );
-                console.warn("Media devices unobtainable. SSL might not be set up properly.");
-                return;
-            }
             this.updateDevicesList();
             this.setupEventListeners();
         });
@@ -161,5 +153,15 @@ export class DeviceSelect extends Component {
             return this.store.rtc.cameraPermission === "granted";
         }
         return this.store.rtc.microphonePermission === "granted";
+    }
+
+    /**
+     * @param {KeyboardEvent} ev
+     */
+    handlePermissionKeydown(ev) {
+        if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            this.showPermissionDialog(this.props.kind);
+        }
     }
 }

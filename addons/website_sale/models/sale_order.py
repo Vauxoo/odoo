@@ -155,24 +155,24 @@ class SaleOrder(models.Model):
     def _search_abandoned_cart(self, operator, _value):
         if operator != "in":
             return NotImplemented
-        website_ids = self.env["website"].search_read(
-            fields=["id", "cart_abandoned_delay", "partner_id"]
+        website_ids = self.env["website"].search_fetch(
+            [], field_names=["cart_abandoned_delay", "partner_id"]
         )
         return Domain.AND((
             Domain("state", "=", "draft"),
             Domain("order_line", "!=", False),
             Domain.OR(
                 [
-                    ("website_id", "=", website_id["id"]),
+                    ("website_id", "=", website_id.id),
                     (
                         "date_order",
                         "<=",
                         fields.Datetime.to_string(
                             fields.Datetime.now()
-                            - relativedelta(hours=website_id["cart_abandoned_delay"] or 1.0)
+                            - relativedelta(hours=website_id.cart_abandoned_delay or 1.0)
                         ),
                     ),
-                    ("partner_id", "!=", website_id["partner_id"][0]),
+                    ("partner_id", "!=", website_id.partner_id.id),
                 ]
                 for website_id in website_ids
             ),
@@ -389,9 +389,9 @@ class SaleOrder(models.Model):
             "tax": self.amount_tax,
         }
 
-        delivery_line = self.order_line.filtered("is_delivery")
-        if delivery_line:
-            tracking_dict["shipping"] = delivery_line.price_subtotal
+        delivery_lines = self.order_line.filtered("is_delivery")
+        if delivery_lines:
+            tracking_dict["shipping"] = sum(delivery_lines.mapped("price_subtotal"))
 
         has_previous = bool(
             self
@@ -485,7 +485,7 @@ class SaleOrder(models.Model):
             request.session[FISCAL_POSITION_SESSION_CACHE_KEY] = new_fpos.id
             request.fiscal_position = new_fpos
 
-        # If user explicitely selected a valid pricelist, we don't want to change it
+        # If user explicitly selected a valid pricelist, we don't want to change it
         if selected_pricelist_id := request.session.get(PRICELIST_SELECTED_SESSION_CACHE_KEY):
             selected_pricelist = (
                 self.env["product.pricelist"].browse(selected_pricelist_id).exists()
@@ -504,7 +504,7 @@ class SaleOrder(models.Model):
             # we need to recompute the prices to match the new pricelist if it changed
             self._recompute_prices()
 
-            self.env.website.sudo().pricelist_id = self.pricelist_id
+            self.env.website._set_current_pricelist(self.pricelist_id)
 
         if self.carrier_id and "partner_shipping_id" in fnames and self._has_deliverable_products():
             # Update the delivery method on shipping address change.
@@ -723,10 +723,8 @@ class SaleOrder(models.Model):
             available_qty = float_round(available_qty, precision_digits=0, rounding_method="DOWN")
 
             if product.minimum_quantity:
-                min_qty = float_round(
-                    product_uom._compute_quantity(product.minimum_quantity, uom, round=False),
-                    precision_digits=0,
-                    rounding_method="UP",
+                min_qty = self._get_remaining_minimum_qty(
+                    product, exclude_line=self._get_common_product_lines(product.id), uom=uom
                 )
                 if available_qty < min_qty:
                     if order_line:
@@ -972,12 +970,19 @@ class SaleOrder(models.Model):
         if request:
             request.session["website_sale_cart_quantity"] = self.cart_quantity
 
-    def _verify_cart(self):
-        """Check cart content and clear outdated/invalid lines."""
-        self.ensure_one()
+    def _cleanup_cart(self, *, force_update_checks=False):
+        """Check the cart content and clear the lines that are no longer valid.
 
-        # Remove lines with inactive products
-        self.order_line.filtered(lambda sol: sol.product_id and not sol.product_id.active).unlink()
+        :param bool force_update_checks: Whether to run the post-update checks even if no line
+            was removed, e.g. on a revived cart.
+        :rtype: None
+        """
+        self.ensure_one()
+        invalid_lines = self.order_line.filtered(lambda sol: sol._is_invalid_line())
+        invalid_lines.unlink()
+
+        if invalid_lines or force_update_checks:
+            self._verify_cart_after_update()
 
     def _cart_accessories(self):
         """Suggest accessories based on 'Accessory Products' of products in cart."""
@@ -995,12 +1000,6 @@ class SaleOrder(models.Model):
                             self.env["product.product"]._check_company_domain(line.company_id)
                         )
                         and product._is_variant_possible()
-                        and not (
-                            self.website_id.prevent_sale
-                            and self.website_id._prevent_product_sale(
-                                product, not product._get_contextual_price()
-                            )
-                        )
                     )
                 )
 
@@ -1132,6 +1131,14 @@ class SaleOrder(models.Model):
         """
         return bool(self.order_line.product_id) and not self.only_services
 
+    def _get_checkout_delivery_address(self):
+        """Return the address to select in the delivery address list of the checkout.
+
+        :return: The delivery address to select.
+        :rtype: res.partner
+        """
+        return self.partner_shipping_id
+
     def _get_preferred_delivery_method(self, available_delivery_methods):
         """Get the preferred delivery method based on available delivery methods for the order.
 
@@ -1173,18 +1180,28 @@ class SaleOrder(models.Model):
         rate = rate or delivery_method.rate_shipment(self)
         if rate.get("success"):
             self.set_delivery_line(delivery_method, rate["price"])
+            self._set_estimated_commitment_date()
 
-            if delivery_method.enable_delivery_estimate and (
-                estimated_delivery_days := delivery_method._get_estimate_delivery_days()
+    def _set_estimated_commitment_date(self):
+        """Set the commitment date to the first date that the delivery method can deliver on.
+
+        A date already set is kept if the delivery method still offers it. The commitment date is
+        left untouched when the delivery method has no estimated delivery, and reset when it has one
+        but gives no estimation.
+
+        :return: None
+        """
+        self.ensure_one()
+        if self.carrier_id.delivery_estimate_mode == "none":
+            return
+        if delivery_estimate_dates := self.carrier_id._get_delivery_estimate_dates(order=self):
+            if (
+                not self.commitment_date
+                or self.commitment_date.date().isoformat() not in delivery_estimate_dates
             ):
-                if (
-                    not self.commitment_date
-                    or self.commitment_date.date().isoformat() not in estimated_delivery_days
-                ):
-                    self.commitment_date = estimated_delivery_days[0]
-            else:
-                # reset `commitment_date` if it doesn't have an estimated delivery date set
-                self.commitment_date = None
+                self.commitment_date = delivery_estimate_dates[0]
+        else:
+            self.commitment_date = None
 
     def _get_delivery_methods(self):
         # searching on website_published will also search for available website (_search method on
@@ -1296,6 +1313,16 @@ class SaleOrder(models.Model):
             )
             return False
 
+        # Products may have become unsellable since they were added to the cart,
+        # the cart page removes their lines.
+        if any(line._is_invalid_line() for line in self.order_line):
+            self._add_warning_alert(
+                self.env._(
+                    "Some products are no longer available and have been removed from your cart."
+                )
+            )
+            return False
+
         if not self._has_deliverable_products():
             # Empty cart => block the customer
             return any(line for line in self.order_line if not line.is_delivery)
@@ -1377,7 +1404,7 @@ class SaleOrder(models.Model):
         """Whether the commitment date is still up to date with the carrier constraints."""
         self.ensure_one()
         allowed_commitment_dates = (
-            self.commitment_date and self.carrier_id._get_estimate_delivery_days()
+            self.commitment_date and self.carrier_id and self.carrier_id._get_delivery_estimate_dates(order=self)
         ) or []
         if (
             not allowed_commitment_dates  # No allowed date means any date is acceptable.
@@ -1498,6 +1525,25 @@ class SaleOrder(models.Model):
     def _get_common_product_lines(self, product_id=None):
         """Get all the lines of the current order with the given product."""
         return self.order_line.filtered(lambda sol: sol.product_id.id == product_id)
+
+    def _get_mergeable_line_qty(self, product, uom, combination):
+        """Return the quantity of the cart line that adding `product` would be merged with.
+
+        :param product.product product: The product being added.
+        :param uom.uom uom: The unit of measure of the product being added.
+        :param product.template.attribute.value combination: The selected combination, including
+            the no_variant and custom attribute values.
+        :return: The quantity of the matching line, in `uom`, or 0 if there is none.
+        :rtype: float
+        """
+        if not self or combination.filtered("is_custom"):
+            return 0.0
+        no_variant_ptavs = combination.filtered(
+            lambda ptav: ptav.attribute_id.create_variant == "no_variant"
+        )
+        return self._cart_find_product_line(
+            product.id, uom.id, no_variant_attribute_value_ids=no_variant_ptavs.sorted().ids
+        )[:1].product_uom_qty
 
     def _get_cart_and_free_qty(self, product):
         """Get cart quantity and free quantity for given product.

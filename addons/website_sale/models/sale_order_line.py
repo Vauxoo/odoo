@@ -55,14 +55,12 @@ class SaleOrderLine(models.Model):
         return super()._get_order_date()
 
     def _get_displayed_unit_price(self):
-        show_tax = self.order_id.website_id.tax_display
-        tax_display = "total_excluded" if show_tax == "tax_excluded" else "total_included"
-        is_combo = self.product_type == "combo"
-        unit_price = self._get_display_price_ignore_combo() if is_combo else self.price_unit
-
-        return self.tax_ids.compute_all(
-            unit_price, self.currency_id, 1, self.product_id, self.order_partner_id
-        )[tax_display]
+        # The displayed "unit" price is the price for a single unit of the product, before applying
+        # any discounts. The displayed "cart" price is the price for the SOL's quantity of the
+        # product, after applying any discounts. Both prices rely on the same computation, but we
+        # need to force the discount to 0, and the quantity to 1 in order to compute the "unit"
+        # price from the "cart" price.
+        return self._get_cart_display_price(discount=0.0, quantity=1.0)
 
     def _get_selected_combo_items(self):
         if self.product_id.type == "combo":
@@ -96,16 +94,35 @@ class SaleOrderLine(models.Model):
             and self.product_id._is_add_to_cart_allowed()
             and self._is_product_line()
             and not self.combo_item_id
+            and not self._is_custom_cart_line()
         )
 
-    def _get_cart_display_price(self):
+    def _get_cart_display_price(self, **kwargs):
+        """Return the price to display in the cart for this line, depending on the tax display mode.
+
+        :param kwargs: Additional parameters to pass to the tax computation methods. They should
+            match the kwargs of `account.tax._prepare_base_line_for_taxes_computation()`.
+        :return: The price to display in the cart for this line.
+        """
         self.ensure_one()
-        price_type = (
-            "price_subtotal"
-            if self.order_id.website_id.tax_display == "tax_excluded"
-            else "price_total"
+
+        AccountTax = self.env["account.tax"]
+        lines_with_price = self._get_lines_with_price()
+        base_lines = [
+            line._prepare_base_line_for_taxes_computation(**kwargs) for line in lines_with_price
+        ]
+        AccountTax._add_tax_details_in_base_lines(base_lines, self.company_id)
+        AccountTax._round_base_lines_tax_details(base_lines, self.company_id)
+        tax_totals = AccountTax._get_tax_totals_summary(
+            base_lines=base_lines,
+            currency=self.currency_id or self.company_id.currency_id,
+            company=self.company_id,
         )
-        return sum(self._get_lines_with_price().mapped(price_type))
+        return (
+            tax_totals["base_amount_currency"]
+            if self.order_id.website_id.tax_display == "tax_excluded"
+            else tax_totals["total_amount_currency"]
+        )
 
     def _check_validity(self):
         website = self.order_id.website_id
@@ -114,7 +131,7 @@ class SaleOrderLine(models.Model):
             and website.prevent_sale
             and website._prevent_product_sale(
                 self.product_template_id,
-                sum(self._get_lines_with_price().mapped("price_unit")) == 0,
+                self.currency_id.is_zero(sum(self._get_lines_with_price().mapped("price_unit"))),
             )
             # Only allow zero-price exemption for zero_price mode, not for category-based prevention
             and not (
@@ -148,7 +165,12 @@ class SaleOrderLine(models.Model):
         :return: Whether the line is sellable or not.
         :rtype: bool
         """
-        return self.product_id._is_published() and not self.is_delivery
+        return (
+            bool(self.product_id)
+            and self.product_id._is_published()
+            and not self._is_custom_cart_line()
+            and not self.is_delivery
+        )
 
     @api.depends("product_id")
     def _compute_is_donation(self):
@@ -176,16 +198,6 @@ class SaleOrderLine(models.Model):
         self.ensure_one()
         return self.order_id._get_remaining_minimum_qty(
             self.product_id, exclude_line=self, uom=self.product_uom_id
-        )
-
-    def _get_minimum_qty_reached_message(self):
-        """Return the message to display when the minimum quantity required to purchase the product
-        is not reached.
-        """
-        self.ensure_one()
-        return self.env._(
-            "The minimum quantity to purchase for this product is %(min_qty)s.",
-            min_qty=self.product_id.minimum_quantity,
         )
 
     def _get_max_line_qty(self):
@@ -263,3 +275,28 @@ class SaleOrderLine(models.Model):
     def _show_line_in_cart(self):
         self.ensure_one()
         return self._is_product_line() and not self.combo_item_id
+
+    def _is_invalid_line(self):
+        """Whether the line must be removed when verifying the cart content.
+
+        Only lines holding a product bought through the shop are dropped, once that product can
+        no longer be bought. Combo choices and the lines of custom flows (donations, event
+        tickets, appointments, rewards, ...) rely on products deliberately not sold on the shop.
+
+        :rtype: bool
+        """
+        self.ensure_one()
+        if (
+            not self.product_id
+            or not self._is_product_line()
+            or self.combo_item_id  # Checks are handled through the combo product line
+            or self._is_custom_cart_line()
+        ):
+            return False
+        return not self.product_id._is_add_to_cart_allowed()
+
+    def _is_custom_cart_line(self):
+        """Allow defining special lines that shouldn't be updated by standard checkout flows."""
+        if self.linked_line_id:
+            return self.linked_line_id._is_custom_cart_line()
+        return False

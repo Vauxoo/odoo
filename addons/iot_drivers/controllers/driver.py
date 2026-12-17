@@ -10,11 +10,11 @@ from zlib import adler32
 
 from werkzeug.exceptions import InternalServerError
 
-from odoo import http, tools
+from odoo import http
 from odoo.http.stream import Stream
 
 from odoo.addons.iot_drivers.event_manager import event_manager
-from odoo.addons.iot_drivers.tools import communication, helpers, route
+from odoo.addons.iot_drivers.tools import communication, helpers, route, system
 from odoo.addons.iot_drivers.tools.system import IOT_IDENTIFIER
 
 _logger = logging.getLogger(__name__)
@@ -60,17 +60,19 @@ class DriverController(http.Controller):
                 return event
 
         # Wait for new event
-        if req['event'].wait(50):
-            req['event'].clear()
-            req['result']['session_id'] = req['session_id']
-            return req['result']
+        if req["event"].wait(50) and req["result"]:
+            req["event"].clear()
+            req["result"]["session_id"] = req["session_id"]
+            return req["result"]
+
+        return None
 
     @route.iot_route(['/iot_drivers/download_logs', '/hw_drivers/download_logs'], type='http', cors='*', csrf=False)
     def download_logs(self):
         """
         Downloads the log file
         """
-        log_path = tools.config['logfile'] or "/var/log/odoo/odoo-server.log"
+        log_path = system.get_log_path()
         try:
             stat = os.stat(log_path)
         except FileNotFoundError:

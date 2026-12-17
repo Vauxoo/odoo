@@ -15,16 +15,18 @@ from docutils.transforms import Transform, writer_aux
 from docutils.writers.html4css1 import Writer
 from markupsafe import Markup
 
-import odoo
 from odoo import _, api, fields, models, modules, tools
 from odoo.exceptions import AccessDenied, UserError, ValidationError
 from odoo.fields import Domain
 from odoo.http import request
+from odoo.modules.loading import _FORCED_MODULES
 from odoo.modules.module import Manifest, MissingDependency
+from odoo.modules.registry import Registry
 from odoo.tools import SQL, BinaryBytes, config
 from odoo.tools.business_data import get_flag
-from odoo.tools.misc import file_open, topological_sort
+from odoo.tools.misc import OrderedSet, file_open, topological_sort
 from odoo.tools.parse_version import parse_version
+from odoo.tools.sql import column_exists
 from odoo.tools.translate import (
     TranslationImporter,
     get_datafile_translation_path,
@@ -67,7 +69,7 @@ def assert_log_admin_access[T](method: T, /) -> T:
         user = self.env.user
         origin = request.httprequest.remote_addr if request else 'n/a'
         log_data = (method.__name__, self.sudo().mapped('display_name'), user.login, user.id, origin)
-        if not self.env.is_admin():
+        if not (self.env.su or self.env.user._is_admin()):
             _logger.warning('DENY access to module.%s on %s to user %s ID #%s via %s', *log_data)
             raise AccessDenied()
         _logger.info('ALLOW access to module.%s on %s to user %s #%s via %s', *log_data)
@@ -80,6 +82,8 @@ class IrModuleCategory(models.Model):
     _description = "Application"
     _order = 'sequence, name, id'
     _allow_sudo_commands = False
+    _clear_cache_name = 'groups'
+    _clear_cache_on_fields = {'name', 'sequence'}
 
     name = fields.Char(string='Name', required=True, translate=True)
     parent_id = fields.Many2one('ir.module.category', string='Parent Application', index=True)
@@ -87,7 +91,7 @@ class IrModuleCategory(models.Model):
     module_ids = fields.One2many('ir.module.module', 'category_id', string='Modules')
     privilege_ids = fields.One2many('res.groups.privilege', 'category_id', string='Privileges')
     description = fields.Text(string='Description', translate=True)
-    sequence = fields.Integer(string='Sequence')
+    sequence = fields.Integer(string='Sequence', default=100)
     visible = fields.Boolean(string='Visible', default=True)
     exclusive = fields.Boolean(string='Exclusive')
     xml_id = fields.Char(string='External ID', compute='_compute_xml_id')
@@ -95,8 +99,8 @@ class IrModuleCategory(models.Model):
     def _compute_xml_id(self):
         xml_ids = defaultdict(list)
         domain = [('model', '=', self._name), ('res_id', 'in', self.ids)]
-        for data in self.env['ir.model.data'].sudo().search_read(domain, ['module', 'name', 'res_id']):
-            xml_ids[data['res_id']].append("%s.%s" % (data['module'], data['name']))
+        for data in self.env['ir.model.data'].sudo().search_fetch(domain, ['module', 'name', 'res_id']):
+            xml_ids[data.res_id].append("%s.%s" % (data.module, data.name))
         for cat in self:
             cat.xml_id = xml_ids.get(cat.id, [''])[0]
 
@@ -164,12 +168,11 @@ class IrModuleModule(models.Model):
     _order = 'application desc,sequence,name'
     _allow_sudo_commands = False
     _clear_cache_name = 'stable'      # cache to clear on create/write/update
-    _clear_cache_on_fields = ('name', 'state')
+    _clear_cache_on_fields = ('name', 'state', 'imported')
 
     @classmethod
     def get_module_info(cls, name):
         if isinstance(name, str):
-            # we have no info for studio_customization
             # imported modules are not found using this method
             return modules.Manifest.for_addon(name, display_warning=False) or {}
         if isinstance(name, modules.Manifest):
@@ -329,6 +332,7 @@ class IrModuleModule(models.Model):
     icon_flag = fields.Char(string='Flag', compute='_get_icon_image')
     to_buy = fields.Boolean('Odoo Enterprise Module', default=False)
     iap_paid_service = fields.Boolean("Contains In-App Purchases")
+    imported = fields.Boolean(string="Imported Module")
 
     _name_uniq = models.Constraint(
         'UNIQUE (name)',
@@ -340,10 +344,6 @@ class IrModuleModule(models.Model):
         for module in self:
             if module.state in ('installed', 'to upgrade', 'to remove', 'to install'):
                 raise UserError(_('You are trying to remove a module that is installed or will be installed.'))
-
-    def _get_modules_to_load_domain(self):
-        """ Domain to retrieve the modules that should be loaded by the registry. """
-        return [('state', '=', 'installed')]
 
     def check_external_dependencies(self, module_name, newstate='to install'):
         manifest = modules.Manifest.for_addon(module_name)
@@ -609,33 +609,37 @@ class IrModuleModule(models.Model):
                 "for help."
             )
 
-        self.env.cr.execute("SET LOCAL lock_timeout = '3s'")
-
         try:
             # raise error if database is updating for module operations
-            # acquire the shared-lock for the current transaction only
-            self.env.cr.execute("SELECT pg_advisory_xact_lock_shared(hashtext('registry_loading')) NOWAIT")
+            self.env.cr.execute("SET LOCAL lock_timeout = '10s'")
+            # acquire the exclusive-lock for the current transaction only
+            self.env.cr.execute("SELECT pg_advisory_xact_lock(hashtext('registry_loading'))")
             # raise error if another transaction is trying to schedule module operations concurrently
             self.env.cr.execute("LOCK ir_module_module IN EXCLUSIVE MODE")
         except psycopg2.OperationalError:
             self.env.cr.rollback()
-            raise UserError(_("Odoo is currently processing another module operation.\n"
-                               "Please try again later or contact your system administrator."))
+            # find which crons are running
+            crons = self.env['ir.cron'].sudo().search([])
+            crons -= crons.try_lock_for_update(allow_referencing=True)
+            if crons:
+                actions = crons[:3].mapped('name')
+                if len(crons) > 3:
+                    actions.append('...')
+                raise UserError(self.env._(
+                    "Odoo is currently processing another module or scheduled action.\n"
+                    "Running scheduled actions: %(actions)s\n"
+                    "Please try again later or contact your system administrator.",
+                    actions=str(actions),
+                ))
+            raise UserError(self.env._(
+                "Odoo is currently processing another module.\n"
+                "Please try again later or contact your system administrator."
+            ))
 
-        try:
-            # This is done because the installation/uninstallation/upgrade can modify a currently
-            # running cron job and prevent it from finishing, and since the ir_cron table is locked
-            # during execution, the lock won't be released until timeout.
-            self.env.cr.execute("SELECT FROM ir_cron FOR UPDATE")
-        except psycopg2.OperationalError:
-            self.env.cr.rollback()
-            raise UserError(_("Odoo is currently processing a scheduled action.\n"
-                              "Module operations are not possible at this time, "
-                              "please try again later or contact your system administrator."))
         function(self)
 
         self.env.cr.commit()
-        modules.registry.Registry.new(self.env.cr.dbname, update_module=True)
+        Registry.new(self.env.cr.dbname, update_module=True)
         self.env.cr.rollback()
         assert (self.env.transaction.default_env or self.env).registry is self.env.transaction.registry, "env is bound correctly to the transaction's registry"
         if request:
@@ -667,7 +671,7 @@ class IrModuleModule(models.Model):
     @assert_log_admin_access
     def button_uninstall(self):
         un_installable_modules = set(self.mapped('name')) & (
-            set(tools.config['server_wide_modules']) | set(odoo.modules.loading._FORCED_MODULES)
+            set(tools.config['server_wide_modules']) | set(_FORCED_MODULES)
         )
         if un_installable_modules:
             raise UserError(_("Those modules cannot be uninstalled: %s", ', '.join(un_installable_modules)))
@@ -702,6 +706,7 @@ class IrModuleModule(models.Model):
 
     @assert_log_admin_access
     def button_upgrade(self):
+        self = self.filtered(lambda m: not m.imported)  # noqa: PLW0642
         if not self:
             return
         Dependency = self.env['ir.module.module.dependency']
@@ -715,7 +720,7 @@ class IrModuleModule(models.Model):
             # install the new dependency.
             todo.extend(self.search([
                 ('state', '=', 'installed'),
-                ('name', '!=', 'studio_customization'),
+                ('imported', '=', False),
                 ('id', 'not in', self.ids),
             ]))
         i = 0
@@ -730,14 +735,24 @@ class IrModuleModule(models.Model):
                 if (
                     dep.module_id.state == 'installed'
                     and dep.module_id not in todo
-                    and dep.module_id.name != 'studio_customization'
+                    and not dep.module_id.imported
                 ):
                     todo.append(dep.module_id)
 
-        self.browse(module.id for module in todo).write({'state': 'to upgrade'})
+        to_upgrade_modules = self.browse(module.id for module in todo)
+        # skip imported modules since they cannot be upgraded;
+        # the column 'imported' is defined in base_import_module, hence the SQL
+        if column_exists(self.env.cr, 'ir_module_module', 'imported'):
+            rows = self.env.execute_query(SQL("""
+                SELECT id
+                  FROM ir_module_module
+                 WHERE imported IS NOT TRUE AND id IN %s
+            """, tuple(to_upgrade_modules.ids)))
+            to_upgrade_modules = self.browse(id_ for id_, in rows)
+        to_upgrade_modules.state = 'to upgrade'
 
         to_install = []
-        for module in todo:
+        for module in to_upgrade_modules:
             if not self.get_module_info(module.name).get("installable", True):
                 continue
             for dep in module.dependencies_id:
@@ -927,6 +942,11 @@ class IrModuleModule(models.Model):
         }
 
     @api.model
+    @api.ormcache(cache='stable')
+    def _get_imported_module_names(self):
+        return OrderedSet(self.sudo().search_fetch([('imported', '=', True), ('state', '=', 'installed')], ['name']).mapped('name'))
+
+    @api.model
     def search_panel_select_range(self, field_name, **kwargs):
         if field_name == 'category_id':
             enable_counters = kwargs.get('enable_counters', False)
@@ -1010,6 +1030,11 @@ class IrModuleModule(models.Model):
             translations_by_field = manifest.get_translations(langs)
             if not translations_by_field:
                 continue
+            # the manifest also holds the en_US terms: writing only the translations
+            # would let the ORM fill en_US from one of them when en_US is inactive
+            source_terms = self.get_values_from_terp(manifest)
+            for field_name, translations in translations_by_field.items():
+                translations['en_US'] = source_terms[field_name]
             module.write(translations_by_field)
 
     @api.model

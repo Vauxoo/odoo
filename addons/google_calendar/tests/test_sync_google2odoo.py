@@ -10,13 +10,14 @@ from odoo.tests.common import tagged, new_test_user, users
 from odoo.exceptions import ValidationError
 from odoo.addons.google_calendar.models.res_users import ResUsers
 from odoo.addons.google_calendar.tests.test_sync_common import TestSyncGoogle, patch_api
+from odoo.addons.mail.tests.common import MockEmail
 from odoo.addons.google_calendar.utils.google_calendar_service import GoogleEvent, GoogleCalendarService
 from odoo import Command, tools
 
 
 @patch.object(ResUsers, '_get_google_calendar_token', lambda user: 'dummy-token')
 @tagged('at_install', '-post_install')  # LEGACY at_install
-class TestSyncGoogle2Odoo(TestSyncGoogle):
+class TestSyncGoogle2Odoo(TestSyncGoogle, MockEmail):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -1373,6 +1374,7 @@ class TestSyncGoogle2Odoo(TestSyncGoogle):
             },
         }
         self.env['calendar.event']._sync_google2odoo(GoogleEvent([values]), self.env.user.primary_calendar_id)
+        self.env.cr.flush()
         triggers_after = self.env['ir.cron.trigger'].search([('cron_id', '=', cron_id)])
         new_triggers = triggers_after - triggers_before
         self.assertFalse(new_triggers, "The event should not be created with triggers.")
@@ -1404,6 +1406,7 @@ class TestSyncGoogle2Odoo(TestSyncGoogle):
             },
         }
         self.env['calendar.event']._sync_google2odoo(GoogleEvent([values]), self.env.user.primary_calendar_id)
+        self.env.cr.flush()
         triggers_after = self.env['ir.cron.trigger'].search([('cron_id', '=', cron_id)])
         new_triggers = triggers_after - triggers_before
         self.assertFalse(new_triggers, "The event should not be created with triggers.")
@@ -1605,6 +1608,30 @@ class TestSyncGoogle2Odoo(TestSyncGoogle):
         attendee = recurrence.calendar_event_ids.attendee_ids.mapped('state')
         self.assertEqual(attendee, ['declined', 'declined', 'declined'], "All events should be declined")
         self.assertGoogleAPINotCalled()
+
+    @patch_api
+    def test_recurrence_without_rrule(self):
+        """ A 'recurrence' list containing only a stale EXDATE and no RRULE does not define an
+        actual recurring series (EXDATE only has meaning together with a RRULE, per RFC5545).
+        It must be synced as a single, non-recurring event instead of a broken recurrence. """
+        google_id = 'gcalendarid123'
+        values = {
+            'id': google_id,
+            'organizer': {'email': 'odoocalendarref@gmail.com', 'self': True},
+            'summary': 'Pricing new update',
+            'recurrence': ['EXDATE;TZID=Europe/Luxembourg:20260527T113000'],
+            'reminders': {'useDefault': True},
+            'start': {'dateTime': '2026-07-01T12:00:00+02:00', 'timeZone': 'Europe/Luxembourg'},
+            'end': {'dateTime': '2026-07-01T13:00:00+02:00', 'timeZone': 'Europe/Luxembourg'},
+        }
+        google_event = GoogleEvent([values])
+        self.assertFalse(google_event.is_recurrence(), "an EXDATE without a RRULE should not be treated as a recurrence")
+        self.env['calendar.event']._sync_google2odoo(google_event, self.env.user.primary_calendar_id)
+        event = self.env['calendar.event'].search([('google_id', '=', google_id)])
+        self.assertTrue(event, "it should have created a single event")
+        self.assertFalse(event.recurrency)
+        self.assertFalse(self.env['calendar.recurrence'].search([('google_id', '=', google_id)]),
+                          "no recurrence should have been created")
 
     @patch_api
     def test_recurrence_creation_with_attendee_answer(self):
@@ -2581,6 +2608,26 @@ class TestSyncGoogle2Odoo(TestSyncGoogle):
             for i, expected_state in enumerate(expected_states):
                 self.assertEqual(attendees[i].state, expected_state)
 
+    @users('attendee_user')
+    @patch_api
+    def test_recurrence_synced_by_attendee_keeps_organizer_calendar(self):
+        """ Syncing the attendee's copy of a recurrence must not move it out of the organizer's calendar. """
+        organizer_calendar = self.organizer_user.primary_calendar_id
+        recurrence = self.generate_recurring_event(
+            mock_dt="2024-04-20",
+            google_id="abcd7",
+            rrule="FREQ=WEEKLY;COUNT=3;BYDAY=WE",
+            start=datetime(2024, 3, 20, 9, 0),
+            stop=datetime(2024, 3, 20, 10, 0),
+            calendar_id=organizer_calendar.id,
+            partner_ids=[Command.set([self.organizer_user.partner_id.id, self.attendee_user.partner_id.id])],
+        )
+        google_events = self.google_respond_to_recurrent_event_with_option_all_events(recurrence, 'accepted')
+        self.env['calendar.recurrence']._sync_google2odoo(GoogleEvent(google_events), self.env.user.primary_calendar_id)
+
+        self.assertEqual(recurrence.calendar_id, organizer_calendar)
+        self.assertGoogleEventNotDeleted()
+
     @users('organizer_user')
     @patch.object(GoogleCalendarService, 'get_events')
     def test_accepting_recurrent_event_with_all_following_option_synced_by_organizer(self, mock_get_events):
@@ -2658,4 +2705,107 @@ class TestSyncGoogle2Odoo(TestSyncGoogle):
         events = recurrence.calendar_event_ids.sorted('start')
         self.assertEqual(len(events), 3, "The new recurrence must have three events.")
         check_organizer_as_single_attendee(self, recurrence, self.organizer_user)
+
+    @patch_api
+    def test_recurrence_until_utc_boundary_negative_timezone(self):
+        """
+        When Google sends UNTIL=...Z, the UTC datetime must be converted to the
+        recurrence's local timezone before extracting the cutoff date.
+
+        UNTIL=20231026T025959Z = 2023-10-25T23:59:59-03:00 in America/Argentina/Buenos_Aires.
+        Local cutoff date: Oct 25. Last valid Thursday: Oct 19.
+        """
+        google_id = 'recurrence_until_tz_test'
+        values = [{
+            'id': google_id,
+            'summary': 'Weekly Thursday',
+            'recurrence': ['RRULE:FREQ=WEEKLY;BYDAY=TH;UNTIL=20231026T025959Z'],
+            'start': {'dateTime': '2023-10-05T12:00:00-03:00', 'timeZone': 'America/Argentina/Buenos_Aires', 'date': None},
+            'end': {'dateTime': '2023-10-05T13:00:00-03:00', 'timeZone': 'America/Argentina/Buenos_Aires', 'date': None},
+            'reminders': {'useDefault': True},
+            'updated': self.now,
+        }]
+        recurrence = self.env['calendar.recurrence']._sync_google2odoo(GoogleEvent(values), self.env.user.primary_calendar_id)
+        self.assertEqual(recurrence.event_tz, 'America/Argentina/Buenos_Aires')
+        # Local cutoff is Oct 25 -> last valid Thursday is Oct 19
+        self.assertEqual(recurrence.until, date(2023, 10, 25), "until must be the local date, not the UTC date")
+        event_starts = recurrence.calendar_event_ids.mapped('start')
+        self.assertFalse(
+            any(e.date() == date(2023, 10, 26) for e in event_starts),
+            "No event should be created on Oct 26 (the UTC boundary date)",
+        )
         self.assertGoogleAPINotCalled()
+
+    @patch_api
+    def test_prevent_creating_contact_for_meeting_rooms(self):
+        values = {
+            'id': 'oj44nep1ldf8a3ll02uip0c9aa',
+            'organizer': {'email': self.organizer_user.partner_id.email, 'self': True},
+            'summary': 'Pricing new update',
+            'visibility': 'public',
+            'attendees': [{
+                'displayName': 'Real Partner',
+                'email': 'real.partner@example.com',
+                'responseStatus': 'needsAction',
+            }, {
+                'displayName': 'Meeting Room',
+                'email': 'meetingroom@resource.calendar.google.com',
+                'resource': True,
+            }, {
+                'displayName': self.private_partner.name,
+                'email': self.private_partner.email,
+            }],
+            'reminders': {'useDefault': True},
+            'start': {
+                'dateTime': '2020-01-13T16:55:00+01:00',
+                'timeZone': 'Europe/Brussels',
+            },
+            'end': {
+                'dateTime': '2020-01-13T19:55:00+01:00',
+                'timeZone': 'Europe/Brussels',
+            },
+        }
+        self.env["calendar.event"]._sync_google2odoo(GoogleEvent([values]), self.organizer_user.primary_calendar_id)
+        event = self.env['calendar.event'].search([('google_id', '=', values.get('id'))])
+        #  Check that the meeting room has been ignored
+        self.assertTrue(event, "An event should have been created")
+        self.assertTrue(bool(self.env['res.partner'].search([('email', '=', 'real.partner@example.com')])), "The real partner should have been created")
+        self.assertFalse(bool(self.env['res.partner'].search([('email', '=', 'meetingroom@resource.calendar.google.com')])), "The meeting room should have been ignored")
+        self.assertEqual(len(event.partner_ids), 2, "Only humans should attend the event")
+        self.assertTrue(event.partner_ids.filtered_domain([('email', 'in', 'real.partner@example.com')]), 'Real partner should be an attendee of the event')
+        self.assertTrue(self.private_partner in event.partner_ids, 'Private partner should be an attendee of the event')
+        self.assertGoogleAPINotCalled()
+
+    @patch_api
+    def test_no_mail_to_attendees_on_google_sync(self):
+        """
+        Creating an event from Google must not send invitation emails from Odoo,
+        Google already notifies the attendees. This must hold even when the organizer
+        is an Odoo user whose Google access token is expired, since the organizer's
+        token validity is what usually prevents those emails from being sent.
+        """
+        now = datetime(2021, 2, 10, 12, 0)
+        self.organizer_user.sudo().res_users_settings_id.write({
+            'google_calendar_rtoken': 'organizer-rtoken',
+            'google_calendar_token': 'organizer-token',
+            'google_calendar_token_validity': now - timedelta(hours=2),
+        })
+        values = {
+            'id': 'no_mail_event',
+            'summary': 'Meeting',
+            'start': {'dateTime': '2021-02-15T08:00:00+00:00'},
+            'end': {'dateTime': '2021-02-15T10:00:00+00:00'},
+            'reminders': {'useDefault': True},
+            'creator': {'email': self.organizer_user.email},
+            'attendees': [
+                {'email': email, 'responseStatus': 'needsAction'}
+                for email in [self.organizer_user.email, self.attendee_user.email, 'external@example.com']
+            ],
+            'updated': '2021-02-10T12:00:00Z',
+        }
+        with self.mock_datetime_and_now(now), self.mock_mail_gateway():
+            self.env['calendar.event']._sync_google2odoo(GoogleEvent([values]), self.env.user.primary_calendar_id)
+        event = self.env['calendar.event'].search([('google_id', '=', 'no_mail_event')])
+        self.assertEqual(event.user_id, self.organizer_user)
+        self.assertEqual(len(event.attendee_ids), 3)
+        self.assertNotSentEmail()

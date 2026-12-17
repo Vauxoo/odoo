@@ -13,7 +13,7 @@ patch(PosOrder.prototype, {
         };
     },
     get unsentLines() {
-        return this.lines.filter(
+        return this.getOrderlines().filter(
             (l) =>
                 !l.isTipLine() &&
                 (!Object.keys(this.uiState.lineChanges).includes(l.uuid) ||
@@ -37,6 +37,11 @@ patch(PosOrder.prototype, {
             }
             return acc;
         }, {});
+    },
+    get hasGeneralNoteChange() {
+        return (
+            (this.general_customer_note || "") !== (this.uiState.last_general_customer_note || "")
+        );
     },
     get isTakeaway() {
         return this.preset_id?.service_at !== "table" && this.config.use_presets;
@@ -75,6 +80,7 @@ patch(PosOrder.prototype, {
         if (this.email && !data.email) {
             data.email = this.email;
         }
+        data.partner_id = this.raw.partner_id || false;
         return data;
     },
 });

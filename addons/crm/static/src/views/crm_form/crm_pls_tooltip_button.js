@@ -1,4 +1,4 @@
-import { Component, status, t, useProps } from "@odoo/owl";
+import { Component, t, useProps, useScope } from "@odoo/owl";
 import { standardWidgetProps } from "@web/views/widgets/standard_widget_props";
 import { localization } from "@web/core/l10n/localization";
 import { registry } from '@web/core/registry';
@@ -12,10 +12,10 @@ export class CrmPlsTooltip extends Component {
     props = useProps({
         close: t.function().optional(),
         dashArrayVals: t.string(),
-        low3Data: t.object().optional(),
+        low3Data: t.array().optional(),
         probability: t.number(),
         teamName: t.string().optional(),
-        top3Data: t.object().optional(),
+        top3Data: t.array().optional(),
     });
 }
 
@@ -24,6 +24,7 @@ export class CrmPlsTooltipButton extends Component {
     static template = "crm.PlsTooltipButton";
 
     props = useProps(standardWidgetProps);
+    scope = useScope();
 
     setup() {
         super.setup();
@@ -38,12 +39,12 @@ export class CrmPlsTooltipButton extends Component {
 
     async onClickPlsTooltipButton(ev) {
         const tooltipButtonEl = ev.currentTarget;
-        if (this.popover.isOpen) {
+        if (this.popover.isOpen()) {
             this.popover.close();
         } else {
             // Apply pending changes. They may change probability
             await this.props.record.save();
-            if (status(this) === "destroyed" || !this.props.record.resId) {
+            if (this.scope.isDestroyed() || !this.props.record.resId) {
                 return;
             }
 

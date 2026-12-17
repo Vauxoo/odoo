@@ -10,8 +10,7 @@
                 <attribute name="invisible" remove="1" separator="or"/>
             </page>
             <field name="product_variant_count" position="after">
-                <field name="service_type" widget="radio" invisible="True"/>
-                <field name="visible_reinvoice_policy" invisible="1"/>
+                <field name="service_type" widget="radio" invisible="True"/> <!-- kept for onchange/compute of service_policy and service_tracking in sale_project/sale_timesheet -->
             </field>
             <field name="type" position="after">
                 <field
@@ -24,7 +23,7 @@
             </field>
             <group name="sale" position="inside">
                 <t groups="sales_team.group_sale_salesman">
-                    <group string="Warning on Sales Orders" groups="sale.group_warning_sale">
+                    <group string="Warning on Sales Orders">
                         <field name="sale_line_warn_msg"
                                placeholder="e.g. This product is defective."
                                nolabel="1" colspan="2"/>
@@ -219,10 +218,12 @@
         <field name="model">product.category</field>
         <field name="inherit_id" ref="account.view_category_property_form"/>
         <field name="arch" type="xml">
-            <field name="property_account_expense_categ_id" position="after">
-                <field name="property_account_invoices_to_issue_id" options="{'no_create': True}" decoration-muted="not property_account_invoices_to_issue_active"/>
-                <field name="property_account_invoiced_not_delivered_id" options="{'no_create': True}" decoration-muted="not property_account_invoiced_not_delivered_active"/>
-            </field>
+            <group name="stock_properties" position="after">
+                <group name="sale_accruals" string="Sale Accruals">
+                    <field name="property_account_invoices_to_issue_id" options="{'no_create': True}" decoration-muted="not property_account_invoices_to_issue_active"/>
+                    <field name="property_account_invoiced_not_delivered_id" options="{'no_create': True}" decoration-muted="not property_account_invoiced_not_delivered_active"/>
+                </group>
+            </group>
         </field>
     </record>
 

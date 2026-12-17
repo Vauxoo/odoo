@@ -1,14 +1,15 @@
 import { click, describe, expect, test } from "@odoo/hoot";
-import { deleteBackward, insertText } from "../_helpers/user_actions";
+import { deleteBackward, insertText, simulateArrowKeyPress } from "../_helpers/user_actions";
 import { setupEditor, testEditor } from "../_helpers/editor";
 import { descendants } from "@html_editor/utils/dom_traversal";
 import { tick } from "@odoo/hoot-mock";
-import { getContent, setSelection } from "../_helpers/selection";
+import { getContent, moveSelectionOutsideEditor, setSelection } from "../_helpers/selection";
 import { cleanLinkArtifacts } from "../_helpers/format";
-import { animationFrame } from "@odoo/hoot-dom";
+import { animationFrame, press } from "@odoo/hoot-dom";
 import { expectElementCount } from "../_helpers/ui_expectations";
 import { isBlock } from "@html_editor/utils/blocks";
 import { onRpc, patchWithCleanup } from "@web/../tests/web_test_helpers";
+import { QWebPlugin } from "@html_editor/others/qweb_plugin";
 
 test("should pad a link with ZWNBSPs and add visual indication", async () => {
     await testEditor({
@@ -28,13 +29,13 @@ test("should pad a link with ZWNBSPs and add visual indication (2)", async () =>
     await testEditor({
         contentBefore: '<p>a<a href="http://test.test/"><span class="a">b</span></a></p>',
         contentBeforeEdit:
-            '<p>a\ufeff<a href="http://test.test/">\ufeff<span class="a">b</span>\ufeff</a>\ufeff</p>',
+            '<p>a\ufeff<a href="http://test.test/"><span class="a">\ufeffb\ufeff</span></a>\ufeff</p>',
         stepFunction: async (editor) => {
             setSelection({ anchorNode: editor.editable.querySelector("a span"), anchorOffset: 0 });
             await tick();
         },
         contentAfterEdit:
-            '<p>a\ufeff<a href="http://test.test/" class="o_link_in_selection">\ufeff<span class="a">[]b</span>\ufeff</a>\ufeff</p>',
+            '<p>a\ufeff<a href="http://test.test/" class="o_link_in_selection"><span class="a">[]\ufeffb\ufeff</span></a>\ufeff</p>',
         contentAfter: '<p>a<a href="http://test.test/"><span class="a">[]b</span></a></p>',
     });
 });
@@ -52,6 +53,81 @@ test("should use ZWNBSPS rather than selection placeholders around a link", asyn
         },
         contentAfterEdit:
             '<div contenteditable="true" class="o-paragraph">\ufeff<a>\ufeffxyz\ufeff</a>\ufeff</div>',
+    });
+});
+
+test("should pad a link with ZWNBSPs inside the formats of its label", async () => {
+    await testEditor({
+        contentBefore: '<p>a<a href="#/"><s><u>b</u></s></a>c</p>',
+        contentBeforeEdit: '<p>a\ufeff<a href="#/"><s><u>\ufeffb\ufeff</u></s></a>\ufeffc</p>',
+    });
+});
+
+test("should pad a link with ZWNBSPs inside the formats at the edges of its label", async () => {
+    await testEditor({
+        contentBefore: '<p>a<a href="#/"><s>b</s>c<u>d</u></a>e</p>',
+        contentBeforeEdit: '<p>a\ufeff<a href="#/"><s>\ufeffb</s>c<u>d\ufeff</u></a>\ufeffe</p>',
+    });
+});
+
+test("should not pad a link with ZWNBSPs inside a QWeb directive", async () => {
+    await testEditor({
+        config: { includePlugins: [QWebPlugin] },
+        contentBefore: '<p><a href="#/"><t t-if="x">b</t></a></p>',
+        contentBeforeEdit:
+            '<p>\ufeff<a href="#/">\ufeff<t t-if="x" data-oe-t-inline="true" data-oe-t-group="0" data-oe-t-group-active="true">b</t>\ufeff</a>\ufeff</p>',
+    });
+});
+
+test("should not pad a link with ZWNBSPs inside an empty inline", async () => {
+    await testEditor({
+        contentBefore:
+            '<p>a<a href="http://test.test/">bc<strong data-oe-zws-empty-inline="">\u200b[]</strong></a>d</p>',
+        contentBeforeEdit:
+            '<p>a\ufeff<a href="http://test.test/" class="o_link_in_selection">\ufeffbc<strong data-oe-zws-empty-inline="">\u200b[]</strong>\ufeff</a>\ufeffd</p>',
+    });
+});
+
+test("should pad a link ending with a line break", async () => {
+    await testEditor({
+        contentBefore: '<p><a href="#/">b<br>c<br></a>d</p>',
+        contentBeforeEdit: '<p>\ufeff<a href="#/">\ufeffb<br>c<br>\ufeff</a>\ufeffd</p>',
+    });
+});
+
+test("should keep the format when typing at the start of a formatted link", async () => {
+    const { editor, el } = await setupEditor(
+        '<p>a<a href="http://test.test/"><s>b[]c</s></a>d</p>'
+    );
+    await simulateArrowKeyPress(editor, "ArrowLeft");
+    await insertText(editor, "x");
+    expect(getContent(el)).toBe(
+        '<p>a\ufeff<a href="http://test.test/" class="o_link_in_selection"><s>\ufeffx[]bc\ufeff</s></a>\ufeffd</p>'
+    );
+});
+
+test("should keep a formatted link padded with ZWNBSPs when retyping its label", async () => {
+    const { editor, el } = await setupEditor(
+        '<p>a<a href="http://test.test/"><s>[bc]</s></a>d</p>'
+    );
+    deleteBackward(editor);
+    await insertText(editor, "xy");
+    expect(getContent(el)).toBe(
+        '<p>a\ufeff<a href="http://test.test/" class="o_link_in_selection"><s>\ufeffxy[]\ufeff</s></a>\ufeffd</p>'
+    );
+});
+
+test("should remove the emptied format of a link on save", async () => {
+    await testEditor({
+        contentBefore: '<p>a<a href="http://test.test/"><s>[bc]</s>de</a>f</p><p>g</p>',
+        stepFunction: async (editor) => {
+            deleteBackward(editor);
+            setSelection({ anchorNode: editor.editable.lastChild.firstChild, anchorOffset: 0 });
+            await tick();
+        },
+        contentAfterEdit:
+            '<p>a\ufeff<a href="http://test.test/">\ufeff<s data-oe-zws-empty-inline="">\u200b</s>de\ufeff</a>\ufefff</p><p>[]g</p>',
+        contentAfter: '<p>a<a href="http://test.test/">de</a>f</p><p>[]g</p>',
     });
 });
 
@@ -111,7 +187,7 @@ describe("should zwnbsp-pad simple text link", () => {
                 // insert the zwnbsp again
                 editor.shared.dom.normalize();
             },
-            contentAfterEdit: '<p>a\ufeff[]<a href="#/">\ufeffbc\ufeff</a>\ufeffd</p>',
+            contentAfterEdit: '<p>a[]\ufeff<a href="#/">\ufeffbc\ufeff</a>\ufeffd</p>',
         });
     });
     test("should zwnbsp-pad simple text link (2)", async () => {
@@ -270,32 +346,38 @@ describe("button", () => {
         });
     });
 
-    test("should not add visual indication to a button", async () => {
-        await testEditor({
-            contentBefore: '<p><a href="http://test.test/" class="btn">[]content</a></p>',
-            contentBeforeEdit:
-                '<p>\ufeff<a href="http://test.test/" class="btn">\ufeff[]content\ufeff</a>\ufeff</p>',
-        });
-    });
-
     test("should type inside button after backspacing into it", async () => {
         const { editor, el } = await setupEditor(
-            '<p>before<a class="btn" href="#/">in</a>x[]after</p>'
+            '<p>before<a class="btn" href="http://test.test/">in</a>x[]after</p>'
         );
         expect(getContent(el)).toBe(
-            '<p>before\ufeff<a class="btn" href="#/">\ufeffin\ufeff</a>\ufeffx[]after</p>'
-        );
-        deleteBackward(editor);
-        expect(getContent(el)).toBe(
-            '<p>before\ufeff<a class="btn" href="#/">\ufeffin\ufeff</a>\ufeff[]after</p>'
+            '<p>before\ufeff<a class="btn" href="http://test.test/">\ufeffin\ufeff</a>\ufeffx[]after</p>'
         );
         deleteBackward(editor);
         expect(getContent(el)).toBe(
-            '<p>before\ufeff<a class="btn" href="#/">\ufeffin[]\ufeff</a>\ufeffafter</p>'
+            '<p>before\ufeff<a class="btn" href="http://test.test/">\ufeffin\ufeff</a>\ufeff[]after</p>'
+        );
+        deleteBackward(editor);
+        await animationFrame();
+        expect(getContent(el)).toBe(
+            '<p>before\ufeff<a class="btn o_link_in_selection" href="http://test.test/">\ufeffin[]\ufeff</a>\ufeffafter</p>'
         );
         await insertText(editor, "side");
         expect(getContent(el)).toBe(
-            '<p>before\ufeff<a class="btn" href="#/">\ufeffinside[]\ufeff</a>\ufeffafter</p>'
+            '<p>before\ufeff<a class="btn o_link_in_selection" href="http://test.test/">\ufeffinside[]\ufeff</a>\ufeffafter</p>'
+        );
+    });
+
+    test("should type inside a formatted button after backspacing into it", async () => {
+        const { editor, el } = await setupEditor(
+            '<p>before<a class="btn" href="http://test.test/"><s>in</s></a>x[]after</p>'
+        );
+        deleteBackward(editor);
+        deleteBackward(editor);
+        await animationFrame();
+        await insertText(editor, "side");
+        expect(getContent(el)).toBe(
+            '<p>before\ufeff<a class="btn o_link_in_selection" href="http://test.test/"><s>\ufeffinside[]\ufeff</s></a>\ufeffafter</p>'
         );
     });
 
@@ -407,7 +489,32 @@ describe("should position the cursor outside the link", () => {
         await click(a, { clientX, clientY });
         await animationFrame();
         expect(getContent(el)).toBe(
-            '<p>\ufeff<a class="btn btn-primary" href="/test">\ufeff[]test\ufeff</a>\ufeff</p>'
+            '<p>\ufeff<a class="btn btn-primary o_link_in_selection" href="/test">\ufeff[]test\ufeff</a>\ufeff</p>'
+        );
+    });
+
+    test("clicking at the start padding of a formatted button", async () => {
+        onRpc("/test", () => ({}));
+        onRpc("/html_editor/link_preview_internal", () => ({}));
+        const { el } = await setupEditor(
+            '<p><a class="btn btn-primary" href="/test"><s>test</s></a></p>'
+        );
+        const a = el.querySelector("a");
+        const rect = a.getBoundingClientRect();
+        const clientX = rect.left + 1;
+        const clientY = rect.top + rect.height / 2;
+        patchWithCleanup(document, {
+            // The click lands on the padding of the button, outside its label.
+            elementFromPoint: () => a,
+            caretPositionFromPoint: () => ({
+                offsetNode: a.querySelector("s").firstChild,
+                offset: 0,
+            }),
+        });
+        await click(a, { clientX, clientY });
+        await animationFrame();
+        expect(getContent(el)).toBe(
+            '<p>\ufeff<a class="btn btn-primary o_link_in_selection" href="/test"><s>\ufeff[]test\ufeff</s></a>\ufeff</p>'
         );
     });
 
@@ -450,7 +557,85 @@ describe("should position the cursor outside the link", () => {
         // The selection is set by the browser, but since the unit test events are not trusted,
         // the selection is not actually set. So we just check that the content is unchanged.
         expect(getContent(el)).toBe(
-            '<p>\ufeff<a href="/fake">\ufeff<strong>link</strong>\ufeff</a>\ufeff</p>'
+            '<p>\ufeff<a href="/fake"><strong>\ufefflink\ufeff</strong></a>\ufeff</p>'
         );
     });
+    test("clicking at the end of the button when editor is blur", async () => {
+        onRpc("/html_editor/link_preview_internal", () => ({}));
+        onRpc("/test", () => ({}));
+        const { el } = await setupEditor(
+            '<p><a class="btn btn-primary" href="/test">t[]est</a></p>'
+        );
+        const a = el.querySelector("a");
+        const rect = a.getBoundingClientRect();
+        const clientX = rect.right + 1;
+        const clientY = rect.top + rect.height / 2;
+        patchWithCleanup(document, {
+            caretPositionFromPoint: () => ({ offsetNode: a, offset: 3 }),
+        });
+        moveSelectionOutsideEditor();
+        await tick();
+        await click(a.parentElement, { clientX, clientY });
+        await animationFrame();
+        expect(getContent(el)).toBe(
+            '<p>\ufeff<a class="btn btn-primary" href="/test">\ufefftest\ufeff</a>\ufeff[]</p>'
+        );
+    });
+    test("clicking at the start padding of the button when editor is blur", async () => {
+        onRpc("/html_editor/link_preview_internal", () => ({}));
+        onRpc("/test", () => ({}));
+        const { el } = await setupEditor(
+            '<p><a class="btn btn-primary" href="/test">t[]est</a></p>'
+        );
+        const a = el.querySelector("a");
+        const rect = a.getBoundingClientRect();
+        const clientX = rect.left + 1;
+        const clientY = rect.top + rect.height / 2;
+        patchWithCleanup(document, {
+            caretPositionFromPoint: () => ({ offsetNode: a.firstChild, offset: 0 }),
+        });
+        moveSelectionOutsideEditor();
+        await tick();
+        await click(a, { clientX, clientY });
+        await animationFrame();
+        expect(getContent(el)).toBe(
+            '<p>\ufeff<a class="btn btn-primary o_link_in_selection" href="/test">\ufeff[]test\ufeff</a>\ufeff</p>'
+        );
+    });
+});
+
+test("Should properly properly delete characters at link edges (1)", async () => {
+    const { el } = await setupEditor('<p>a<a href="http://test.test/">b[]</a>c</p>');
+    await press(["Backspace"]);
+    expect(getContent(el)).toBe(
+        `<p>a\ufeff<a href="http://test.test/" class="o_link_in_selection">\ufeff[]\ufeff</a>\ufeffc</p>`
+    );
+    await press(["Backspace"]);
+    expect(getContent(el)).toBe("<p>[]c</p>");
+});
+
+test("Should properly properly delete characters at link edges (2)", async () => {
+    const { el } = await setupEditor('<p>a<a href="http://test.test/">[]b</a>c</p>');
+    await press(["Delete"]);
+    expect(getContent(el)).toBe(
+        `<p>a\ufeff<a href="http://test.test/" class="o_link_in_selection">\ufeff[]\ufeff</a>\ufeffc</p>`
+    );
+    await press(["Delete"]);
+    expect(getContent(el)).toBe("<p>a[]</p>");
+});
+
+test("Should properly properly delete characters at link edges (3)", async () => {
+    const { el } = await setupEditor('<p>a<a href="http://test.test/">[]b</a>c</p>');
+    await press(["Backspace"]);
+    expect(getContent(el)).toBe(
+        `<p>\ufeff<a href="http://test.test/" class="o_link_in_selection">\ufeff[]b\ufeff</a>\ufeffc</p>`
+    );
+});
+
+test("Should properly properly delete characters at link edges (4)", async () => {
+    const { el } = await setupEditor('<p>a<a href="http://test.test/">b[]</a>c</p>');
+    await press(["Delete"]);
+    expect(getContent(el)).toBe(
+        `<p>a\ufeff<a href="http://test.test/" class="o_link_in_selection">\ufeffb[]\ufeff</a>\ufeff</p>`
+    );
 });

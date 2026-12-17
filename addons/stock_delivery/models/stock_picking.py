@@ -13,21 +13,12 @@ from odoo.addons.web.controllers.utils import clean_action
 class StockPicking(models.Model):
     _inherit = 'stock.picking'
 
-    def _get_default_weight_uom(self):
-        return self.env['product.template']._get_weight_uom_name_from_ir_config_parameter()
-
-    def _compute_weight_uom_name(self):
-        for package in self:
-            package.weight_uom_name = self.env['product.template']._get_weight_uom_name_from_ir_config_parameter()
-
     carrier_price = fields.Float(string="Shipping Cost")
     delivery_type = fields.Selection(related='carrier_id.delivery_type', readonly=True)
     allowed_carrier_ids = fields.Many2many('delivery.carrier', compute='_compute_allowed_carrier_ids')
-    carrier_id = fields.Many2one("delivery.carrier", string="Carrier", domain="[('id', 'in', allowed_carrier_ids)]", check_company=True, index='btree_not_null', tracking=True)
-    weight = fields.Float(compute='_cal_weight', digits='Stock Weight', store=True, help="Total weight of the products in the picking.", compute_sudo=True)
+    carrier_id = fields.Many2one("delivery.carrier", string="Carrier", ui_domain="[('id', 'in', allowed_carrier_ids)]", check_company=True, index='btree_not_null', tracking=True)
     carrier_tracking_ref = fields.Char(string='Tracking Reference', copy=False)
     carrier_tracking_url = fields.Char(string='Tracking URL', compute='_compute_carrier_tracking_url')
-    weight_uom_name = fields.Char(string='Weight unit of measure label', compute='_compute_weight_uom_name', readonly=True, default=_get_default_weight_uom)
     is_return_picking = fields.Boolean(compute='_compute_return_picking')
     return_label_ids = fields.One2many('ir.attachment', compute='_compute_return_label')
     destination_country_code = fields.Char(related='partner_id.country_id.code', string="Destination Country")
@@ -35,8 +26,11 @@ class StockPicking(models.Model):
 
     @api.depends('partner_id', 'carrier_id.max_weight', 'carrier_id.max_volume', 'carrier_id.must_have_tag_ids', 'carrier_id.excluded_tag_ids', 'move_ids.product_id.product_tag_ids', 'move_ids.product_id.weight', 'move_ids.product_id.volume')
     def _compute_allowed_carrier_ids(self):
+        all_carriers = self.env['delivery.carrier'].search(
+            self.env['delivery.carrier']._check_company_domain(self.company_id)
+        )
         for picking in self:
-            carriers = self.env['delivery.carrier'].search(self.env['delivery.carrier']._check_company_domain(picking.company_id))
+            carriers = all_carriers.filtered(lambda c: not c.company_id or c.company_id == picking.company_id)
             picking.allowed_carrier_ids = carriers.available_carriers(picking.partner_id, picking) if picking.partner_id else carriers
 
     @api.depends('carrier_id', 'carrier_tracking_ref')
@@ -65,11 +59,6 @@ class StockPicking(models.Model):
             return json.loads(self.carrier_tracking_url)
         except (ValueError, TypeError):
             return False
-
-    @api.depends('move_ids.weight')
-    def _cal_weight(self):
-        for picking in self:
-            picking.weight = sum(move.weight for move in picking.move_ids if move.state != 'cancel')
 
     def _pre_action_done_hook(self):
         """Override of ``stock`` to warn about a payment to collect before validating.
@@ -117,7 +106,15 @@ class StockPicking(models.Model):
         line_1 = _("Exception occurred with respect to carrier on the transfer")
         line_2 = _("Manual actions might be needed.")
         line_3 = _("Exception:")
-        return Markup('<div> {line_1} <a href="#" data-oe-model="stock.picking" data-oe-id="{picking_id}"> {picking_name}</a>. {line_2}<div class="mt16"><p>{line_3} {exception}</p></div></div>').format(line_1=line_1, line_2=line_2, line_3=line_3, picking_id=self.id, picking_name=self.name, exception=exception)
+        return Markup(
+            '<div> {line_1} {picking_link}. {line_2}<div class="mt16"><p>{line_3} {exception}</p></div></div>',
+        ).format(
+            line_1=line_1,
+            line_2=line_2,
+            line_3=line_3,
+            picking_link=self._get_html_link(title=self.name),
+            exception=exception,
+        )
 
     def _send_confirmation_email(self):
         # The carrier's API processes validity checks and parcels generation one picking at a time.
@@ -152,11 +149,11 @@ class StockPicking(models.Model):
     def send_to_shipper(self):
         self.ensure_one()
         res = self.carrier_id.send_shipping(self)[0]
+        self.carrier_price = self.carrier_id._apply_margins(res['exact_price'], self.sale_id)
         if self.carrier_id.free_over and self.sale_id:
             amount_without_delivery = self.sale_id._compute_amount_total_without_delivery()
             if self.carrier_id._compute_currency(self.sale_id, amount_without_delivery, 'pricelist_to_company') >= self.carrier_id.amount:
-                res['exact_price'] = 0.0
-        self.carrier_price = self.carrier_id._apply_margins(res['exact_price'], self.sale_id)
+                self.carrier_price = 0.0
         if res['tracking_number']:
             related_pickings = self.env['stock.picking'] if self.carrier_tracking_ref and res['tracking_number'] in self.carrier_tracking_ref else self
             accessed_moves = previous_moves = self.move_ids.move_orig_ids
@@ -251,6 +248,10 @@ class StockPicking(models.Model):
             weight += move.product_qty * move.product_id.weight
         return weight
 
+    def _get_delivery_pricelist(self):
+        self.ensure_one()
+        return self.sale_id.pricelist_id if self.sale_id else None
+
     def _should_generate_commercial_invoice(self):
         self.ensure_one()
         return self.picking_type_id.warehouse_id.partner_id.country_id != self.partner_id.country_id
@@ -272,7 +273,7 @@ class StockPicking(models.Model):
         })
 
     def _is_auto_batchable(self, picking=None):
-        """ Verifies if a picking can be put in a batch with another picking without violating auto_batch constrains.
+        """ Verifies if a picking can be put in a batch with another picking without violating automatic batch constrains.
         """
         res = super()._is_auto_batchable(picking)
         if not picking:
@@ -293,7 +294,7 @@ class StockPicking(models.Model):
         if not self.carrier_id:
             return None
         carrier_key = self.carrier_id._get_delivery_type()
-        if carrier_key in ("fixed", "base_on_rule"):
+        if carrier_key == "in_house":
             carrier_key = self.carrier_id.name
         return carrier_key
 

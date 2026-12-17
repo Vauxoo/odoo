@@ -5,7 +5,7 @@ from dateutil.relativedelta import relativedelta
 
 from odoo import SUPERUSER_ID, api, Command, fields, models, _
 from odoo.fields import Domain
-from odoo.tools.float_utils import float_compare, float_is_zero, float_round
+from odoo.tools import SQL
 from odoo.exceptions import UserError
 
 
@@ -16,12 +16,12 @@ class PurchaseOrderLine(models.Model):
         modified_fields = ['qty_received_manual', 'qty_received_method']
         self.flush_recordset(fnames=['qty_received', *modified_fields])
         self.invalidate_recordset(fnames=modified_fields, flush=False)
-        query = f'''
-            UPDATE {self._table}
+        query = SQL('''
+            UPDATE %s
             SET qty_received_manual = qty_received, qty_received_method = 'manual'
-            WHERE id IN %(ids)s
-        '''
-        self.env.cr.execute(query, {'ids': self._ids or (None,)})
+            WHERE id IN %s
+        ''', SQL.identifier(self._table), self._ids or (None,))
+        self.env.execute_query(query)
         self.modified(modified_fields)
 
     qty_received_method = fields.Selection(selection_add=[('stock_moves', 'Stock Moves')],
@@ -120,7 +120,7 @@ class PurchaseOrderLine(models.Model):
         previous_product_uom_qty = {line.id: line.product_uom_qty for line in lines}
         previous_product_qty = {line.id: line.product_qty for line in lines}
         result = super().write(values)
-        if 'price_unit' in values:
+        if 'price_unit' in values or 'discount' in values:
             for line in lines:
                 # Avoid updating kit components' stock.move
                 moves = line.move_ids.filtered(lambda s: s.state not in ('cancel', 'done') and s.product_id == line.product_id)
@@ -128,7 +128,7 @@ class PurchaseOrderLine(models.Model):
         if 'product_qty' in values:
             lines = lines.filtered(lambda l: l.uom_id.compare(previous_product_qty[l.id], l.product_qty) != 0)
             lines.with_context(previous_product_qty=previous_product_uom_qty)._create_or_update_picking()
-        valuation_trigger = ['price_unit', 'product_qty', 'uom_id']
+        valuation_trigger = ['price_unit', 'discount', 'tax_ids', 'product_qty', 'uom_id']
         if any(field in valuation_trigger for field in values):
             self.move_ids.filtered(lambda m: m.is_valued)._set_value()
         return result
@@ -142,6 +142,8 @@ class PurchaseOrderLine(models.Model):
             'move_to_match_ids': self.move_ids.filtered(lambda m: m.product_id == self.product_id).ids,
             'purchase_line_to_match_id': self.id,
         }
+        if supplier := self.selected_seller_id:
+            action['context']['forecast_supplier_id'] = supplier.id
         warehouse = self.order_id.picking_type_id.warehouse_id
         if warehouse:
             action['context']['warehouse_id'] = warehouse.id
@@ -269,7 +271,6 @@ class PurchaseOrderLine(models.Model):
             at_date = fields.Date.today()
         order = self.order_id
         price_unit = self.price_unit_discounted
-        price_unit_prec = self.env['decimal.precision'].precision_get('Product Price')
         if self.tax_ids:
             qty = self.product_qty or 1
             price_unit = self.tax_ids.compute_all(
@@ -287,7 +288,7 @@ class PurchaseOrderLine(models.Model):
         if order.currency_id != order.company_id.currency_id:
             price_unit = order.currency_id._convert(
                 price_unit, order.company_id.currency_id, self.company_id, at_date, round=False)
-        return float_round(price_unit, precision_digits=price_unit_prec)
+        return price_unit
 
     def _get_qty_procurement(self):
         self.ensure_one()
@@ -327,10 +328,14 @@ class PurchaseOrderLine(models.Model):
         origin = f"{self.order_id.name} - {self.order_id.partner_ref}" if self.order_id.partner_ref else self.order_id.name
         if self.order_id.company_id != self.order_id.sudo().picking_type_id.company_id:
             origin += f" ({self.order_id.company_id.name})"
+        date_deadline = date_planned
+        picking_type = picking.picking_type_id if picking else self.order_id.picking_type_id
+        if picking_type.code == 'incoming' and self.date_promised:
+            date_deadline = self.date_promised
         return {
             'product_id': self.product_id.id,
             'date': date_planned,
-            'date_deadline': date_planned,
+            'date_deadline': date_deadline,
             'location_id': picking.location_id.id if picking else self.order_id.partner_id.property_stock_supplier.id,
             'location_dest_id': location_dest.id,
             'forecasted_location_id': location_final.id,
@@ -349,6 +354,7 @@ class PurchaseOrderLine(models.Model):
             'warehouse_id': self.order_id.picking_type_id.warehouse_id.id,
             'product_uom_qty': product_uom_qty,
             'uom_id': product_uom.id,
+            'never_product_template_attribute_value_ids': self.product_no_variant_attribute_value_ids,
             'sequence': self.sequence,
         }
 

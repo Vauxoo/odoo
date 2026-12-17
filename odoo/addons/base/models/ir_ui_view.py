@@ -147,6 +147,7 @@ class IrUiView(models.Model):
     _name = 'ir.ui.view'
     _description = 'View'
     _order = "priority,name,id"
+    _parent_name = 'inherit_id'
     _allow_sudo_commands = False
     _clear_cache_name = 'templates'
 
@@ -162,6 +163,7 @@ class IrUiView(models.Model):
                              ('kanban', 'Kanban'),
                              ('search', 'Search'),
                              ('card', "Card"),
+                             ('help', "Help"),
                              ('qweb', 'QWeb')], string='View Type')
     arch = fields.Text(compute='_compute_arch', inverse='_inverse_arch', string='View Architecture',
                        help="""This field should be used when accessing view arch. It will use translation.
@@ -312,9 +314,9 @@ actual arch.
         for view in self:
             view.model_data_id = False
         domain = [('model', '=', 'ir.ui.view'), ('res_id', 'in', self.ids)]
-        for data in self.env['ir.model.data'].sudo().search_read(domain, ['res_id'], order='id desc'):
-            view = self.browse(data['res_id'])
-            view.model_data_id = data['id']
+        for data in self.env['ir.model.data'].sudo().search_fetch(domain, ['res_id'], order='id desc'):
+            view = self.browse(data.res_id)
+            view.model_data_id = data.id
 
     def _search_model_data_id(self, operator, value):
         if operator in Domain.NEGATIVE_OPERATORS:
@@ -411,8 +413,8 @@ actual arch.
     def _compute_xml_id(self):
         xml_ids = collections.defaultdict(list)
         domain = [('model', '=', 'ir.ui.view'), ('res_id', 'in', self.ids)]
-        for data in self.env['ir.model.data'].sudo().search_read(domain, ['module', 'name', 'res_id']):
-            xml_ids[data['res_id']].append("%s.%s" % (data['module'], data['name']))
+        for data in self.env['ir.model.data'].sudo().search_fetch(domain, ['module', 'name', 'res_id']):
+            xml_ids[data.res_id].append("%s.%s" % (data.module, data.name))
         for view in self:
             view.xml_id = xml_ids.get(view.id, [''])[0]
 
@@ -473,9 +475,11 @@ actual arch.
 
                     # During an upgrade, we can only use the views that have been
                     # fully upgraded already.
-                    if not self.pool.ready and sibling_primary_views and self.pool._init_modules:
-                        sql = sibling_primary_views._get_filter_xmlid_query(modules=tuple(self.pool._init_modules))
-                        loaded_view_ids = {id_ for id_, in self.env.execute_query(sql)}
+                    if not self.pool.ready and sibling_primary_views:
+                        loaded_view_ids = set()
+                        if self.pool._init_modules:
+                            sql = sibling_primary_views._get_filter_xmlid_query(modules=tuple(self.pool._init_modules))
+                            loaded_view_ids = {id_ for id_, in self.env.execute_query(sql)}
                         loaded_view_ids.update({
                             id
                             for id, xid in (sibling_primary_views - views.browse(loaded_view_ids)).get_external_id().items()
@@ -678,7 +682,11 @@ actual arch.
 
     def unlink(self):
         # if in uninstall mode and has children views, emulate an ondelete cascade
-        if self.env.context.get('force_delete') and self.inherit_children_ids:
+        if (
+            (self.env.context.get('force_delete', False) or
+            self.env.context.get('cascade_unlink_views')) and
+            self.inherit_children_ids
+        ):
             self.inherit_children_ids.unlink()
         return super().unlink()
 
@@ -1129,6 +1137,17 @@ actual arch.
     # ------------------------------------------------------
 
     @api.model
+    def _raise_error(self, error):
+        kind, value = error
+        if kind == 'missing_template':
+            raise MissingError(self.env._("Template not found: '%s'", value))
+        if kind == 'missing_external':
+            raise MissingError(self.env._("External ID can not be loaded: %s", value))
+        if kind == 'syntax':
+            raise SyntaxError(value)
+        raise AssertionError(f'Unknown template error kind: {kind}')
+
+    @api.model
     def _get_cached_template_prefetched_keys(self):
         return ['id', 'key', 'active', 'type']
 
@@ -1166,13 +1185,13 @@ actual arch.
                 view = info['view']
                 error = info['error']
             else:
-                error = SyntaxError('Error compiling template')
+                error = ('syntax', 'Error compiling template')
         info = {
             f: view[f] if view else None
             for f in self._get_cached_template_prefetched_keys()
         }
         if not view and not error:
-            error = MissingError(self.env._("Template not found: '%s'", id_or_xmlid))
+            error = ('missing_template', id_or_xmlid)
         info['error'] = error
         return info
 
@@ -1180,7 +1199,7 @@ actual arch.
     def _get_template_view(self, id_or_xmlid: int | str, raise_if_not_found=True) -> models.BaseModel:
         info = self._get_cached_template_info(id_or_xmlid)
         if info['error'] and raise_if_not_found:
-            raise info['error']
+            self._raise_error(info['error'])
         return self.env['ir.ui.view'].browse(info['id'])
 
     @api.model
@@ -1376,9 +1395,21 @@ actual arch.
                 #     <field name="bar" groups="bar"/>
                 #   </t>
                 # </list>
+                parent = node.getparent()
+                previous = node.getprevious()
+                text = node.text or ''
+                if len(node):
+                    node[-1].tail = (node[-1].tail or '') + (node.tail or '')
+                else:
+                    text += node.tail or ''
+                if text:
+                    if previous is not None:
+                        previous.tail = (previous.tail or '') + text
+                    else:
+                        parent.text = (parent.text or '') + text
                 for child in reversed(node):
                     node.addnext(child)
-                node.getparent().remove(node)
+                parent.remove(node)
 
         # check the create and write access
         for node in tree.xpath('//*[@model_access_rights]'):
@@ -1467,6 +1498,9 @@ actual arch.
         model_groups &= self._get_access_groups(group_definitions, model_name)
 
         name_manager = NameManager(model, parent=parent_name_manager, model_groups=model_groups)
+
+        if node_info is None and root.get('help_id'):
+            self._inline_help_view(root, model_name)
 
         root_info = {
             'view_type': root.tag,
@@ -1701,7 +1735,7 @@ actual arch.
                 if isinstance(domain, str):
                     vnames = get_expression_field_names(domain)
                     name_manager.must_have_fields(node, vnames, node_info, ('domain', domain))
-            if field.type == 'properties':
+            if field.type == 'properties' and field.definition_record:
                 name_manager.must_have_fields(node, [field.definition_record], node_info, ('fieldname', field.name))
             context = node.get('context')
             if context:
@@ -1749,6 +1783,31 @@ actual arch.
         node_info['children'] = []
         self._postprocess_view(node, name_manager.model._name, editable=False, node_info=node_info)
 
+    def _postprocess_tag_help(self, node, name_manager, node_info):
+        # Same as cards: when called as the root of the nested sub-view below,
+        # let the inner stack process the children normally.
+        if node_info.get('view_type') == 'help':
+            return
+        # help nodes (inlined from a help view, see `_inline_help_view`) are
+        # processed as nested sub-views, so that nothing they contain leaks into
+        # the parent view.
+        node_info['children'] = []
+        self._postprocess_view(node, name_manager.model._name, editable=False, node_info=node_info)
+
+    def _inline_help_view(self, node, model_name):
+        """ Inline the help view referenced by the ``help_id`` attribute of the
+        given root node, as a ``<help>`` child of that node. The web client
+        renders it when the view has no record to display, instead of the
+        action's help.
+        """
+        help_arch, help_view = self._get_view(view_id=int(node.get('help_id')), view_type='help')
+        if help_view.model != model_name:
+            self._raise_view_error(_(
+                "The help view %(help_view)s is defined on model %(help_model)s, not %(model)s",
+                help_view=help_view.xml_id or help_view.id, help_model=help_view.model, model=model_name,
+            ), node)
+        node.append(help_arch)
+
     def _postprocess_tag_label(self, node, name_manager, node_info):
         if not node.get('for'):
             return
@@ -1779,6 +1838,12 @@ actual arch.
     def _postprocess_tag_list(self, node, name_manager, node_info):
         # reuse form view post-processing
         self._postprocess_tag_form(node, name_manager, node_info)
+
+    def _postprocess_tag_schedulecard(self, node, name_manager, node_info):
+        card_id = node.get('card_id')
+        if card_id and node.find("templates/t[@t-name='card']") is None:
+            card_arch, _card_view = self._get_view(view_id=int(card_id), view_type='card')
+            node.append(card_arch)
 
     #-------------------------------------------------------------------
     # view editability
@@ -1849,6 +1914,14 @@ actual arch.
 
         if model_name not in self.env:
             self._raise_view_error(_('Model not found: %(model)s', model=model_name), node)
+
+        if node_info is None and (help_id := node.get('help_id')):
+            help_view = self.browse(int(help_id)).sudo()
+            if not help_view.exists() or help_view.type != 'help' or help_view.model != model_name:
+                self._raise_view_error(_(
+                    "Attribute help_id must reference a help view on model %(model)s",
+                    model=model_name,
+                ), node)
 
         group_definitions = self.env['res.groups']._get_group_definitions()
 
@@ -1948,6 +2021,37 @@ actual arch.
             if f.tag == 'filter':
                 name_manager.has_field(node, f.get('name'), node_info)
 
+    def _validate_tag_schedulecard(self, node, name_manager, node_info):
+        if not node_info['validate']:
+            return
+
+        templates_count = 0
+        for child in node.iterchildren(tag=etree.Element):
+            if child.tag == 'templates':
+                templates_count += 1
+                if templates_count > 1:
+                    msg = _('Schedulecard can contain only one templates tag')
+                    self._raise_view_error(msg, child)
+            elif child.tag != 'field':
+                msg = _('Schedulecard child can only be field or templates, got %s', child.tag)
+                self._raise_view_error(msg, child)
+
+        card_id = node.get('card_id')
+        if card_id and not card_id.isdigit():
+            msg = _("Invalid card_id '%s' in schedulecard, it must be a view id", card_id)
+            self._raise_view_error(msg, node)
+        if not card_id and not templates_count:
+            msg = _('Schedulecard must have a card_id attribute or a templates tag')
+            self._raise_view_error(msg, node)
+
+        remaining = set(node.attrib) - {'__validate__', 'card_id'}
+        if remaining:
+            msg = _(
+                "Invalid attributes (%(invalid_attributes)s) in schedulecard. Attributes must be in (card_id)",
+                invalid_attributes=remaining,
+            )
+            self._raise_view_error(msg, node)
+
     def _validate_tag_search(self, node, name_manager, node_info):
         if node_info['validate'] and not node.iterdescendants(tag="field"):
             # the field of the search view may be within a group node, which is why we must check
@@ -1995,7 +2099,7 @@ actual arch.
                 )
                 self._raise_view_error(msg, node)
 
-            if field.type == 'properties' and node_info['view_type'] != 'search':
+            if field.type == 'properties' and field.definition_record and node_info['view_type'] != 'search':
                 name_manager.must_have_fields(node, {field._description_definition_record}, node_info, use=f"definition record of {field.name}")
 
             for child in node:
@@ -2061,6 +2165,21 @@ actual arch.
                     )
                     self._raise_view_error(msg, node)
 
+    def _validate_tag_help(self, node, name_manager, node_info):
+        if not node_info['validate'] or not (method := node.get('data_method')):
+            return
+        # the method is called by the web client, without record
+        try:
+            func = models.get_public_method(name_manager.model, method)
+        except (AccessError, AttributeError):
+            func = None
+        if not getattr(func, '_api_model', False):
+            msg = _(
+                "Attribute data_method of help views must be the name of a public @api.model method of %(model)s (%(method)s)",
+                model=name_manager.model._name, method=method,
+            )
+            self._raise_view_error(msg, node)
+
     def _validate_tag_button(self, node, name_manager, node_info):
         if not node_info['validate']:
             return
@@ -2090,9 +2209,18 @@ actual arch.
                         method=name, model=name_manager.model._name,
                     )
                     self._raise_view_error(msg, node)
+                if getattr(func, '_api_model', False):
+                    # buttons always pass record ids (possibly an empty list) as first argument
+                    msg = _(
+                        "%(method)s on %(model)s is decorated with @api.model and cannot be called from a button",
+                        method=name, model=name_manager.model._name,
+                    )
+                    self._raise_view_error(msg, node)
                 try:
-                    inspect.signature(func).bind()
-                except TypeError:
+                    # buttons may pass additional positional arguments with the 'args' attribute
+                    nb_args = len(ast.literal_eval(node.get('args') or '[]'))
+                    inspect.signature(func).bind(*range(nb_args))
+                except (TypeError, ValueError, SyntaxError):
                     msg = "%s on %s has parameters and cannot be called from a button"
                     self._log_view_warning(msg % (name, name_manager.model._name), node)
             elif type_ == 'action':
@@ -2214,7 +2342,7 @@ actual arch.
                 self._log_view_warning(msg, node)
 
     def _is_qweb_based_view(self, view_type):
-        return view_type == 'kanban' or view_type == 'card' or view_type == 'calendar'
+        return view_type in ('kanban', 'card', 'calendar', 'help')
 
     def _validate_attributes(self, node, name_manager, node_info):
         """ Generic validation of node attributes. """
@@ -2267,7 +2395,27 @@ actual arch.
 
             elif attr.startswith('decoration-'):
                 vnames = get_expression_field_names(expr)
-                if vnames:
+                if node_info.get('view_type') == 'pivot' and node.tag == 'field':
+                    # in pivot views, decorations are evaluated client side with
+                    # only the measure value in the evaluation context
+                    fname = node.get('name')
+                    if node.get('type') != 'measure':
+                        msg = _(
+                            "Decoration %(attribute)s=“%(value)s” on field “%(field)s” is only "
+                            "supported on measures (type=“measure”)",
+                            attribute=attr, value=expr, field=fname,
+                        )
+                        self._raise_view_error(msg, node)
+                    other_names = vnames - {fname}
+                    if other_names:
+                        msg = _(
+                            "Decoration %(attribute)s=“%(value)s” on field “%(field)s” can only "
+                            "reference the field itself, found: %(names)s",
+                            attribute=attr, value=expr, field=fname,
+                            names=", ".join(sorted(other_names)),
+                        )
+                        self._raise_view_error(msg, node)
+                elif vnames:
                     name_manager.must_have_fields(node, vnames, node_info, f"{attr}={expr!r}")
 
             elif attr == 'data-bs-toggle' and expr == 'tab':
@@ -2809,18 +2957,6 @@ class Base(models.AbstractModel):
         self.ensure_one()
         return self.get_record_default_action(access_uid=access_uid)
 
-    @api.model
-    def get_empty_list_help(self, help_message: str) -> str:
-        """ Hook method to customize the help message in empty list/kanban views.
-
-        By default, it returns the help received as parameter.
-
-        :param help_message: ir.actions.act_window help content
-        :return: help message displayed when there is no result to display
-          in a list/kanban view (by default, it returns the action help)
-        """
-        return help_message
-
     #
     # Override this method if you need a window title that depends on the context
     #
@@ -3270,7 +3406,7 @@ class Base(models.AbstractModel):
         :rtype: list
         """
         return [
-            'change_default', 'context', 'currency_field', 'definition_record', 'definition_record_field', 'digits', 'min_display_digits', 'domain',
+            'change_default', 'context', 'currency_field', 'definition_record', 'definition_record_field', 'digits', 'min_display_digits', 'domain', 'exportable',
             'aggregator', 'groups', 'help', 'model_field', 'name', 'readonly', 'related', 'relation', 'relation_field', 'required', 'searchable',
             'selection', 'size', 'sortable', 'store', 'string', 'translate', 'trim', 'type', 'groupable', 'falsy_value_label', 'group_expand',
         ]
@@ -3435,6 +3571,9 @@ class NameManager:
         access_groups = node_info['model_groups'] & node_info['view_groups']
         for name in names:
             if name == 'id':
+                continue
+            if name == 'data' and node_info.get('view_type') == 'help':
+                # values returned by the `data_method` of help views
                 continue
             if not name.startswith('parent.'):
                 self.used_fields[name][access_groups] = (use, node)

@@ -1,9 +1,11 @@
-import { Store } from "@mail/core/common/store_service";
+import { usePlugin } from "@odoo/owl";
+import { Store, StorePlugin } from "@mail/core/common/store_plugin";
 import { MENU_TABS } from "@mail/core/public_web/messaging_menu/messaging_menu_model";
 import { _t } from "@web/core/l10n/translation";
 import { registry } from "@web/core/registry";
 import { useService } from "@web/core/utils/hooks";
 import { patch } from "@web/core/utils/patch";
+import { ActionPlugin } from "@web/webclient/actions/action_plugin";
 
 let unread_store;
 
@@ -112,7 +114,7 @@ const StorePatch = {
                 : {}),
         };
         await new Promise((resolve) =>
-            this.env.services.action.doAction(
+            this.action.doAction(
                 {
                     type: "ir.actions.act_window",
                     name:
@@ -171,18 +173,18 @@ const StorePatch = {
         await this.store.fetchStoreData("remove_all_bookmarks");
     },
     async markNeedactionMessagesAsRead() {
-        const { orm, notification } = this.env.services;
-        const readMessageIds = await orm.silent.call("mail.message", "mark_all_as_read");
+        const readMessageIds = await this.orm.silent.call("mail.message", "mark_all_as_read");
         // Everything was read: any filter combination including "notification_unread" is
         // now empty and fully loaded.
         const notificationTab = this.store.messagingMenu.notificationTab;
-        for (const key of Object.keys(notificationTab.loadStatusByFilterId)) {
+        for (const [key, loader] of notificationTab.loaderByFilterKey) {
             if (key.split("__").includes("notification_unread")) {
-                notificationTab.loadStatusByFilterId[key] = "loaded";
+                loader.markFullyLoaded();
             }
         }
-        notificationTab.loadStatusByFilterId.notification_unread = "loaded";
-        const close = notification.add(
+        const unreadFilter = notificationTab.filters.find(({ id }) => id === "notification_unread");
+        notificationTab.getLoader(unreadFilter).markFullyLoaded();
+        const close = this.notification.add(
             readMessageIds.length === 1
                 ? _t("1 item marked as read")
                 : _t("%(amount)s items marked as read", { amount: readMessageIds.length }),
@@ -193,7 +195,9 @@ const StorePatch = {
                         name: _t("Undo"),
                         icon: "undo",
                         onClick: () => {
-                            orm.silent.call("mail.message", "mark_as_unread", [readMessageIds]);
+                            this.orm.silent.call("mail.message", "mark_as_unread", [
+                                readMessageIds,
+                            ]);
                             close();
                         },
                     },
@@ -202,13 +206,21 @@ const StorePatch = {
         );
     },
     handleClickOnLink(ev, thread) {
-        const model = ev.target.dataset.oeModel;
-        const id = Number(ev.target.dataset.oeId);
+        const target = ev.composedPath()[0];
+        const model = target.dataset.oeModel;
+        const id = Number(target.dataset.oeId);
         const isLinkHandledBySuper = super.handleClickOnLink(...arguments);
-        if (!isLinkHandledBySuper && ev.target.tagName === "A" && id && model) {
+        if (
+            !isLinkHandledBySuper &&
+            target.tagName === "A" &&
+            id &&
+            model &&
+            // a record link opens its url, with its action
+            !target.classList.contains("o_record_redirect")
+        ) {
             ev.preventDefault();
             Promise.resolve(
-                this.env.services.action.doAction({
+                this.action.doAction({
                     type: "ir.actions.act_window",
                     res_model: model,
                     views: [[false, "form"]],
@@ -224,7 +236,14 @@ const StorePatch = {
 };
 patch(Store.prototype, StorePatch);
 
-registry.category("actions").add("mail.store_insert", function storeInsertAction(env, action) {
+patch(StorePlugin.prototype, {
+    setup() {
+        super.setup(...arguments);
+        this.store.action = usePlugin(ActionPlugin);
+    },
+});
+
+registry.category("actions").add("mail.store_insert", function storeInsertAction(action) {
     const store = useService("mail.store");
     store.insert(action.params.store_values);
     return action.params.next_action;

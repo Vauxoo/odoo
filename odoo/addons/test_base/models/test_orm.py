@@ -121,10 +121,17 @@ class TestOrmMessage(models.Model):
 
     discussion = fields.Many2one('test_orm.discussion', ondelete='cascade')
     body = fields.Text(index='trigram')
+    subject = fields.Char()
+    code = fields.Char(size=8, default='Code')
+    score = fields.Float()
+    reference_id = fields.Many2one('res.users')
+    content = fields.Html()
+    state = fields.Selection([('new', 'New')], default='new')
     author = fields.Many2one('res.users', default=lambda self: self.env.user)
     name = fields.Char(string='Title', compute='_compute_name', store=True)
     display_name = fields.Char(string='Abstract')
     size = fields.Integer(compute='_compute_size', search='_search_size')
+    author_message_count = fields.Integer(compute='_compute_author_message_count')
     double_size = fields.Integer(compute='_compute_double_size')
     discussion_name = fields.Char(related='discussion.name', string="Discussion Name", readonly=False)
     author_partner = fields.Many2one(
@@ -192,6 +199,12 @@ class TestOrmMessage(models.Model):
     def _compute_size(self):
         for message in self:
             message.size = len(message.body or '')
+
+    @api.depends('author')
+    def _compute_author_message_count(self):
+        counts = dict(self._read_group([], ['author'], ['__count']))
+        for message in self:
+            message.author_message_count = counts.get(message.author, 0)
 
     def _search_size(self, operator, value):
         if operator not in ('=', '!=', '<', '<=', '>', '>=', 'in', 'not in'):
@@ -329,7 +342,13 @@ class TestOrmCreativeworkEdition(models.Model):
     _description = 'Test ORM Creative Work Edition'
 
     name = fields.Char()
-    res_id = fields.Many2oneReference(model_field='res_model')
+    res_id = fields.Many2oneReference(
+        model_field='res_model',
+        ondelete=lambda self, model: {
+            'test_orm.creativework.book': 'cascade',
+            'test_orm.creativework.movie': 'set null',
+        }.get(model._name, 'ignore'),
+    )
     res_model_id = fields.Many2one('ir.model', required=True, ondelete='cascade')
     res_model = fields.Char(related='res_model_id.model', store=True, readonly=False)
 
@@ -403,7 +422,13 @@ class TestOrmRelated(models.Model):
 
     message = fields.Many2one('test_orm.message')
     message_name = fields.Text(related="message.body", related_sudo=False, string='Message Body')
+    message_code = fields.Char(related='message.code')
+    message_score = fields.Float(related='message.score')
+    message_reference_id = fields.Many2one(related='message.reference_id')
+    message_content = fields.Html(related='message.content')
+    message_state = fields.Selection(related='message.state')
     message_currency = fields.Many2one(related="message.author", string='Message Author')
+    message_priority = fields.Integer(related='message.priority', store=True, readonly=False)
 
     foo_id = fields.Many2one('test_orm.related_foo')
     foo_ids = fields.Many2many('test_orm.related_foo', string='Foos')
@@ -435,6 +460,22 @@ class TestOrmRelated(models.Model):
     foo_binary_bin_sudo = fields.Binary(related='foo_id.binary_bin', related_sudo=True, string='Binary Bin Sudo')
 
     foo_float_id = fields.Float(related='foo_id.test_float')
+
+
+class TestOrmRelatedStored(models.Model):
+    _name = 'test_orm.related_stored'
+    _description = 'Stored Related Message'
+
+    message = fields.Many2one('test_orm.message')
+    message_name = fields.Char(related='message.subject', store=True, string='Stored Message Subject')
+    message_code = fields.Char(related='message.code', store=True)
+    message_score = fields.Float(related='message.score', store=True)
+    message_reference_id = fields.Many2one(related='message.reference_id', store=True)
+    message_content = fields.Html(related='message.content', store=True)
+    message_state = fields.Selection(related='message.state', store=True)
+    message_name_untranslated = fields.Char(
+        related='message.subject', store=True, translate=False, string='Untranslated Stored Message Subject',
+    )
 
 
 class TestOrmRelated_Foo(models.Model):
@@ -1148,24 +1189,13 @@ class TestOrmAttachment(models.Model):
     _access_domain_heavy = True
 
     res_model = fields.Char(required=True)
-    res_id = fields.Many2oneReference(model_field='res_model')
+    res_id = fields.Many2oneReference(model_field='res_model', ondelete='ignore')
     name = fields.Char(compute='_compute_name', compute_sudo=True, store=True)
 
     @api.depends('res_model', 'res_id')
     def _compute_name(self):
         for rec in self:
             rec.name = self.env[rec.res_model].browse(rec.res_id).display_name
-
-    # DLE P55: `test_cache_invalidation`
-    def modified(self, fnames, *args, **kwargs):
-        if not self:
-            return None
-        comodel = self.env[self.res_model]
-        if 'res_id' in fnames and 'attachment_ids' in comodel:
-            record = comodel.browse(self.res_id)
-            record.invalidate_recordset(['attachment_ids'])
-            record.modified(['attachment_ids'])
-        return super().modified(fnames, *args, **kwargs)
 
 
 class TestOrmAttachmentHost(models.Model):
@@ -1300,7 +1330,7 @@ class TestOrmModel_Many2one_Reference(models.Model):
     _description = 'dummy m2oref model'
 
     res_model = fields.Char('Resource Model')
-    res_id = fields.Many2oneReference('Resource ID', model_field='res_model')
+    res_id = fields.Many2oneReference('Resource ID', model_field='res_model', ondelete='ignore')
     const = fields.Boolean(default=True)
 
 
@@ -1750,7 +1780,7 @@ class TestOrmModel2Some_Access(models.Model):
     _name = 'test_orm.model2.some_access'
     _description = 'Testing Utilities attrs and groups sub'
 
-    g_id = fields.Many2one('test_orm.model.some_access', domain='[("a", "=", g_d)]')
+    g_id = fields.Many2one('test_orm.model.some_access', ui_domain='[("a", "=", g_d)]')
     g_d = fields.Integer(related='g_id.d')
 
 

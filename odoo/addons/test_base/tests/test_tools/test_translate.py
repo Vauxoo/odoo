@@ -21,6 +21,7 @@ from odoo.tools.translate import (
     TranslationModuleReader,
     TranslationReader,
     babel_extract_qweb,
+    get_text_alias,
     html_translate,
     quote,
     unquote,
@@ -33,7 +34,7 @@ _stats_logger = logging.getLogger('odoo.tests.stats')
 SPECIAL_CHARACTERS = " ¥®°²Æçéðπ⁉€∇⓵▲☑♂♥✓➔『にㄅ㊀中한︸🌈🌍👌😀"
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TranslationToolsTestCase(BaseCase):
     def assertItemsEqual(self, a, b, msg=None):
         self.assertEqual(sorted(a), sorted(b), msg)
@@ -464,8 +465,42 @@ class TranslationToolsTestCase(BaseCase):
         self.assertNotIn('123', terms)
         self.assertNotIn('!@#', terms)
 
+    def test_babel_extract_qweb_translate_suffix(self):
+        """``.translate`` attributes are extracted on component nodes only."""
+        source = b"""
+            <templates>
+                <t t-name="x_test_template">
+                    <Component label.translate="On component" title="Not translated"/>
+                    <t t-call="other" aProp.translate="On t-call" title="Not translated"/>
+                    <t t-call-slot="default" aProp.translate="On t-call-slot" title="Not translated"/>
+                    <div t-component="comp" aProp.translate="On t-component" placeholder="Not translated"/>
+                    <t t-set-slot="slot" aProp.translate="On t-set-slot" alt="Not translated"/>
+                    <div foo.translate="On plain node"/>
+                </t>
+            </templates>
+        """
+        extracted = list(babel_extract_qweb(io.BytesIO(source), None, None, None))
+        terms = [term for _, _, term, _ in extracted]
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+        self.assertIn('On component', terms)
+        self.assertIn('On t-call', terms)
+        self.assertIn('On t-call-slot', terms)
+        self.assertIn('On t-component', terms)
+        self.assertIn('On t-set-slot', terms)
+        self.assertNotIn('Not translated', terms)
+        self.assertNotIn('On plain node', terms)
+
+    def test_gettext_local_user_not_a_user(self):
+        """A local variable named 'user' that is no user must not break _()."""
+        def get_label():
+            user = 'Mitchell Admin'  # noqa: F841
+            return get_text_alias("Settings")  # what _() calls
+
+        with self.assertLogs('odoo.tools.translate', 'WARNING'):
+            self.assertEqual(get_label(), "Settings")
+
+
+@tagged('at_install', '-post_install')
 class TestLanguageInstall(TransactionCase):
     def test_language_install(self):
         fr = self.env['res.lang'].with_context(active_test=False).search([('code', '=', 'fr_FR')])
@@ -514,7 +549,7 @@ class TestTranslationExport(TransactionCase):
         self.assertEqual(sources, ['g'])
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestTranslation(TransactionCase):
     @classmethod
     def setUpClass(cls):
@@ -774,7 +809,7 @@ class TestTranslation(TransactionCase):
     #         country_3 = Country.create({'name': 'Odoo'})
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestTranslationWrite(TransactionCase):
     @classmethod
     def setUpClass(cls):
@@ -1126,7 +1161,7 @@ class TestTranslationWrite(TransactionCase):
         self.assertEqual(info['models'][model._name]["fields"]['name']['string'], LABEL)
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestXMLTranslation(TransactionCase):
     @classmethod
     def setUpClass(cls):
@@ -1691,52 +1726,23 @@ class TestXMLTranslation(TransactionCase):
             )
 
     def test_translate_xml_select(self):
-        # Ensure the translation <span> wrapper is inserted inside an attribute
-        # of the <option> elements in 'edit_translations' context.
+        # Ensure escaped ampersands in select's options are rendered
         view = self.env['ir.ui.view'].create({
             'type': 'qweb',
             'key': 'test',
-            'arch': '<select><option>A</option><option>B</option></select>',
+            'arch': '<select><option>A&amp;amp;B</option></select>',
         })
         self.assertEqual(
-            view.with_context(lang='fr_FR', edit_translations=True).arch_db,
-                '<select>'
-                    '<option data-oe-translation-span-wrapper="&lt;span '
-                        'data-oe-model=&quot;ir.ui.view&quot; '
-                        f'data-oe-id=&quot;{view.id}&quot; '
-                        'data-oe-field=&quot;arch_db&quot; '
-                        'data-oe-translation-state=&quot;to_translate&quot; '
-                        f'data-oe-translation-source-sha=&quot;559aead08264d5795d3909718cdd05abd49572e84fe55590eef31a88a08fdffd&quot;'
-                        '&gt;A&lt;/span&gt;">A</option>'
-                    '<option data-oe-translation-span-wrapper="&lt;span '
-                        'data-oe-model=&quot;ir.ui.view&quot; '
-                        f'data-oe-id=&quot;{view.id}&quot; '
-                        'data-oe-field=&quot;arch_db&quot; '
-                        'data-oe-translation-state=&quot;to_translate&quot; '
-                        f'data-oe-translation-source-sha=&quot;df7e70e5021544f4834bbee64a9e3789febc4be81470df629cad6ddb03320a5c&quot;'
-                        '&gt;B&lt;/span&gt;">B</option>'
-                '</select>',
-        )
-
-        view.update_field_translations('arch_db', {'fr_FR': {'A': 'A_fr', 'B': 'B_fr'}})
-        self.assertEqual(
-            view.with_context(lang='fr_FR', edit_translations=True).arch_db,
-                '<select>'
-                    '<option data-oe-translation-span-wrapper="&lt;span '
-                        'data-oe-model=&quot;ir.ui.view&quot; '
-                        f'data-oe-id=&quot;{view.id}&quot; '
-                        'data-oe-field=&quot;arch_db&quot; '
-                        'data-oe-translation-state=&quot;translated&quot; '
-                        f'data-oe-translation-source-sha=&quot;559aead08264d5795d3909718cdd05abd49572e84fe55590eef31a88a08fdffd&quot;'
-                        '&gt;A_fr&lt;/span&gt;">A_fr</option>'
-                    '<option data-oe-translation-span-wrapper="&lt;span '
-                        'data-oe-model=&quot;ir.ui.view&quot; '
-                        f'data-oe-id=&quot;{view.id}&quot; '
-                        'data-oe-field=&quot;arch_db&quot; '
-                        'data-oe-translation-state=&quot;translated&quot; '
-                        f'data-oe-translation-source-sha=&quot;df7e70e5021544f4834bbee64a9e3789febc4be81470df629cad6ddb03320a5c&quot;'
-                        '&gt;B_fr&lt;/span&gt;">B_fr</option>'
-                '</select>',
+            str(self.env['ir.qweb'].with_context(lang='fr_FR', edit_translations=True)._render('test')),
+            '<select>'
+                '<option>'
+                    '<span data-oe-model="ir.ui.view" '
+                    f'data-oe-id="{view.id}" '
+                    'data-oe-field="arch_db" '
+                    'data-oe-translation-state="to_translate" '
+                    f'data-oe-translation-source-sha="925daff9609bfcca0d26f144a1149bcaad0016be35482fbba96588ec7861198f">'
+                    'A&amp;B</span></option>'
+            '</select>',
         )
 
     def test_delay_translations_backend_edition(self):
@@ -1887,7 +1893,7 @@ class TestXMLTranslation(TransactionCase):
         self.assertEqual(view1_us.arch_db, xml % ('Soccer', 'Clbus', 'Ranking'))  # fr_FR should fall back to en_US
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestXMLDuplicateTranslations(TransactionCase):
     """
     duplicate translations are not supported
@@ -2014,7 +2020,7 @@ class TestXMLDuplicateTranslations(TransactionCase):
         self.assertEqual(view1_en_copy.with_context(lang='es_ES').arch_db, self.xml % ('un estudiante', 'una estudiante'))
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestHTMLTranslation(TransactionCase):
     def test_write_non_existing(self):
         html = '''
@@ -3016,16 +3022,16 @@ class TestStoredTranslations(TransactionCase):
 class TestLanguageInstallPerformance(TransactionCase):
     def test_language_install(self):
         """ Install a language on a complete database. """
-        fr_BE = self.env.ref('base.lang_fr_BE')
-        self.assertFalse(fr_BE.active)
+        fr_CA = self.env.ref('base.lang_fr_CA')
+        self.assertFalse(fr_CA.active)
 
         t0 = time.time()
-        fr_BE.action_unarchive()
+        fr_CA.action_unarchive()
         t1 = time.time()
-        _stats_logger.info("installed language fr_BE in %.3fs", t1 - t0)
+        _stats_logger.info("installed language fr_CA in %.3fs", t1 - t0)
 
 
-@tagged('at_install', '-post_install')  # LEGACY at_install
+@tagged('at_install', '-post_install')
 class TestTranslationTrigramIndexPatterns(BaseCase):
     def test_value_conversion(self):
         sc = SPECIAL_CHARACTERS

@@ -1,5 +1,6 @@
 # Part of Odoo. See LICENSE file for full copyright and licensing details.
 
+from odoo import release
 from odoo.addons.mail.tests.common import mail_new_test_user
 from odoo.tests.common import tagged
 from odoo.addons.base.tests.common import HttpCaseWithUserPortal
@@ -10,40 +11,41 @@ class TestMailPublicPage(HttpCaseWithUserPortal):
     """Checks that the invite page redirects to the channel and that all
     modules load correctly on the welcome and channel page when authenticated as various users"""
 
-    def setUp(self):
-        super().setUp()
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
         portal_user = mail_new_test_user(
-            self.env,
+            cls.env,
             name='Portal Bowser',
             login='portal_bowser',
             email='portal_bowser@example.com',
             groups='base.group_portal',
         )
         internal_user = mail_new_test_user(
-            self.env,
+            cls.env,
             name='Internal Luigi',
             login='internal_luigi',
             email='internal_luigi@example.com',
             groups='base.group_user',
         )
-        guest = self.env['mail.guest'].create({'name': 'Guest Mario'})
+        guest = cls.env['mail.guest'].create({'name': 'Guest Mario'})
 
-        self.channel = self.env['discuss.channel']._create_channel(group_id=None, name='Test channel')
-        self.channel._add_members(users=portal_user)
-        self.channel._add_members(users=internal_user)
-        self.channel._add_members(guests=guest)
-        internal_member = self.channel.channel_member_ids.filtered(lambda m: internal_user.partner_id == m.partner_id)
+        cls.channel = cls.env['discuss.channel']._create_channel(group_id=None, name='Test channel')
+        cls.channel._add_members(users=portal_user)
+        cls.channel._add_members(users=internal_user)
+        cls.channel._add_members(guests=guest)
+        internal_member = cls.channel.channel_member_ids.filtered(lambda m: internal_user.partner_id == m.partner_id)
         internal_member._rtc_join_call()
 
-        self.channel.message_post(
+        cls.channel.message_post(
             body="Hello @Internal Luigi",
             message_type="comment",
             partner_ids=[internal_user.partner_id.id],
             subtype_xmlid="mail.mt_comment",
         )
-        self.group = self.env['discuss.channel']._create_group(users_to=internal_user + portal_user, name="Test group")
-        self.group._add_members(guests=guest)
-        self.tour = "discuss_channel_public_tour.js"
+        cls.group = cls.env['discuss.channel']._create_group(users_to=internal_user + portal_user, name="Test group")
+        cls.group._add_members(guests=guest)
+        cls.tour = "discuss_channel_public_tour.js"
 
     def _open_channel_page_as_user(self, login):
         user = self.env["res.users"].search([("login", "=", login)])
@@ -82,16 +84,66 @@ class TestMailPublicPage(HttpCaseWithUserPortal):
     def test_discuss_channel_public_page_as_guest(self):
         self.start_tour(self.channel.invitation_url, "discuss_channel_as_guest_tour.js")
         guest = self.env['mail.guest'].search([('channel_ids', 'in', self.channel.id)], limit=1, order='id desc')
+        self.assertEqual(guest.name, "Guest Luigi")
         self.start_tour(self.channel.invitation_url, self.tour, cookies={guest._cookie_name: guest._format_auth_cookie()})
 
     def test_discuss_channel_public_page_call_public(self):
         self.channel.default_display_mode = 'video_full_screen'
         self.start_tour(self.channel.invitation_url, "discuss_channel_call_public_tour.js")
 
+    def test_discuss_channel_public_page_self_menu_as_portal(self):
+        # Portal users only have the color scheme in the menu, which only enterprise has.
+        self.patch(release, "version_info", release.version_info[:5] + ("e",))
+        self.start_tour(
+            self.channel.invitation_url,
+            "discuss_public_self_menu_portal_tour.js",
+            login="portal_bowser",
+        )
+
+    def test_discuss_channel_public_page_without_self_menu_as_portal(self):
+        # Community, where portal users have nothing to change in the menu.
+        self.patch(release, "version_info", release.version_info[:5] + ("",))
+        self.start_tour(
+            self.channel.invitation_url,
+            "discuss_public_self_menu_portal_without_menu_tour",
+            login="portal_bowser",
+        )
+
+    def test_discuss_channel_public_page_self_menu_as_guest_mobile(self):
+        self.browser_size = "375x667"
+        self.touch_enabled = True
+        guest = self.channel.channel_member_ids.guest_id
+        self.start_tour(
+            self.channel.invitation_url,
+            "discuss_public_self_menu_mobile_tour.js",
+            cookies={guest._cookie_name: guest._format_auth_cookie()},
+        )
+        self.assertEqual(guest.name, "Guest Luigi")
+
     def test_mail_group_public_page_as_guest(self):
         self.start_tour(self.group.invitation_url, "discuss_channel_as_guest_tour.js")
         guest = self.env['mail.guest'].search([('channel_ids', 'in', self.channel.id)], limit=1, order='id desc')
         self.start_tour(self.group.invitation_url, self.tour, cookies={guest._cookie_name: guest._format_auth_cookie()})
+
+    def test_mail_group_public_page_inviter(self):
+        inviter = mail_new_test_user(
+            self.env,
+            name='Inviter Peach',
+            login='inviter_peach',
+            email='inviter_peach@example.com',
+            groups='base.group_user',
+        )
+        internal_user = self.env['res.users'].search([('login', '=', 'internal_luigi')])
+        # The creator joins last, so they are not among the first members naming the group.
+        attendees = self.env.ref('base.user_admin') + internal_user + self.user_portal
+        group = self.env['discuss.channel'].with_user(inviter)._create_group(users_to=attendees)
+        self.start_tour(group.invitation_url, "discuss_channel_welcome_page_inviter_tour.js")
+
+    def test_mail_group_public_page_no_inviter(self):
+        public_user = self.env.ref('base.public_user')
+        internal_user = self.env['res.users'].search([('login', '=', 'internal_luigi')])
+        group = self.env['discuss.channel'].with_user(public_user).sudo()._create_group(users_to=internal_user)
+        self.start_tour(group.invitation_url, "discuss_channel_welcome_page_no_inviter_tour.js")
 
     def test_discuss_channel_public_page_as_internal(self):
         self._open_channel_page_as_user("internal_luigi")

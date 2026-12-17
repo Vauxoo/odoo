@@ -234,6 +234,14 @@ class TestMatchHeadersSingle(TransactionCase):
         match = self.env['base_import.import']._get_mapping_suggestion('some field', [{'name': 'bob', 'string': "Some Field"}], [], {})
         self.assertEqual(match, {'field_path': ['bob'], 'distance': 0})
 
+    def test_match_by_name_before_string(self):
+        fields_tree = [
+            {'name': 'website_id', 'string': "Website", 'model_name': 'base_import.import'},
+            {'name': 'website', 'string': "Website Link", 'model_name': 'base_import.import'},
+        ]
+        match = self.env['base_import.import']._get_mapping_suggestion('website', fields_tree, [], {})
+        self.assertEqual(match, {'field_path': ['website'], 'distance': 0})
+
     def test_nomatch(self):
         match = self.env['base_import.import']._get_mapping_suggestion('should not be', [{'name': 'bob', 'string': "wheee", 'model_name': 'base_import.import'}], [], {})
         self.assertEqual(match, {})
@@ -351,12 +359,12 @@ class TestColumnMapping(TransactionCase):
             {'quoting': '"', 'separator': ',', 'has_headers': True},
             True
         )
-        fields = self.env['base_import.mapping'].search_read(
+        fields = self.env['base_import.mapping'].search_fetch(
             [('res_model', '=', 'import.preview')],
             ['column_name', 'field_name']
         )
-        self.assertItemsEqual([f['column_name'] for f in fields], ['Name', 'Some Value', 'value'])
-        self.assertItemsEqual([f['field_name'] for f in fields], ['somevalue', 'name', 'othervalue'])
+        self.assertItemsEqual([f.column_name for f in fields], ['Name', 'Some Value', 'value'])
+        self.assertItemsEqual([f.field_name for f in fields], ['somevalue', 'name', 'othervalue'])
 
     def test_fuzzy_match_distance(self):
         values_to_test = [
@@ -721,6 +729,14 @@ class test_convert_import_data(TransactionCase):
         # Check if the data 5,69 as been correctly parsed.
         self.assertEqual(float(result[0][-1]), 5.69)
         self.assertEqual(str(result[0][-2]), '2017-10-12')
+
+    def test_parse_nested_relational_fields(self):
+        import_wizard = self.env['base_import.import'].create({'res_model': 'import.complex', 'file_type': 'text/csv'})
+        options = {'date_format': '%d/%m/%Y', 'float_decimal_separator': ',', 'float_thousand_separator': '.'}
+        data = [['foo', '5,69', '12,34567', '12/10/2017']]
+        import_fields = ['c', 'parent_id/f', 'parent_id/parent_id/f', 'parent_id/parent_id/d']
+        result = import_wizard._parse_import_data(data, import_fields, options)
+        self.assertEqual([str(value) for value in result[0][1:]], ['5.69', '12.34567', '2017-10-12'])
 
     def test_parse_scientific_notation(self):
         """ Ensure that scientific notation is correctly converted to decimal """
@@ -1261,6 +1277,36 @@ foo3,Invalid Country\n"""),
                     'en_US': ['Test', 'TestEn'],
                     'fr_FR': ['TestFr'],
                 },
+            ],
+        ])
+
+    def test_extract_translation_not_adjacent(self):
+        """ A translated field column without language, followed by other
+        columns before its first language column, must not break extraction.
+        """
+        content = (
+            b'.id,name,normal,name@fr_FR\n'
+            b'1,Test,normal,TestFr\n'
+        )
+        import_wizard = self.env['base_import.import'].create({
+            'res_model': 'import.base.translation',
+            'file': BinaryBytes(content),
+            'file_type': 'text/csv',
+        })
+        data, fields = import_wizard._convert_import_data(
+            ['.id', 'name', 'normal', 'name@fr_FR'],
+            {'quoting': '"', 'separator': ',', 'has_headers': True},
+        )
+
+        self.assertEqual(fields, ['.id', 'name', 'normal'])
+        self.assertEqual(data, [
+            [
+                '1',
+                {
+                    'en_US': ['Test'],
+                    'fr_FR': ['TestFr'],
+                },
+                'normal',
             ],
         ])
 

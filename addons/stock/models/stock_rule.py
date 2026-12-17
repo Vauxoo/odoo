@@ -67,7 +67,7 @@ class StockRule(models.Model):
     sequence = fields.Integer('Sequence', default=20)
     company_id = fields.Many2one('res.company', 'Company',
         default=lambda self: self.env.company,
-        domain="[('id', '=?', route_company_id)]", index=True)
+        ui_domain="[('id', '=?', route_company_id)]", index=True)
     location_dest_id = fields.Many2one('stock.location', 'Destination Location', required=True, check_company=True, index=True)
     location_src_id = fields.Many2one('stock.location', 'Source Location', check_company=True, index=True)
     location_dest_from_rule = fields.Boolean(
@@ -88,7 +88,7 @@ class StockRule(models.Model):
     picking_type_id = fields.Many2one(
         'stock.picking.type', 'Operation Type',
         required=True, check_company=True,
-        domain="[('code', 'in', picking_type_code_domain)] if picking_type_code_domain else []")
+        ui_domain="[('code', 'in', picking_type_code_domain)] if picking_type_code_domain else []")
     picking_type_code_domain = fields.Json(compute='_compute_picking_type_code_domain')
     delay = fields.Integer('Lead Time', default=0, help="The expected date of the created transfer will be computed based on this lead time.")
     partner_address_id = fields.Many2one(
@@ -392,7 +392,7 @@ class StockRule(models.Model):
         :param product: the product of the procurement
         :type product: :class:`~odoo.addons.product.models.product.ProductProduct`
         :return: the cumulative delay and cumulative delay's description
-        :rtype: tuple[defaultdict(float), list[str, str]]
+        :rtype: tuple[defaultdict(float), list[tuple[str, str | int]]]
         """
         # FIXME : ensure one product or make the method work with multiple products
         _ = self.env._
@@ -411,11 +411,13 @@ class StockRule(models.Model):
         bypass_global_horizon_days = self.env.context.get('bypass_global_horizon_days')
         if bypass_global_horizon_days:
             return delays, delay_description
-        global_horizon_days = self.env['stock.warehouse.orderpoint'].get_horizon_days()
+        orderpoint = values.get('orderpoint_id') or self.env['stock.warehouse.orderpoint']
+        # keep the rules' context: mrp sets global_horizon_days=0 on pre-production rules
+        global_horizon_days = orderpoint.company_id.with_context(self.env.context).get_horizon_days()
         if global_horizon_days:
             delays['horizon_time'] += global_horizon_days
             if not bypass_delay_description:
-                delay_description.append((_('Time Horizon'), _('+ %d days', global_horizon_days)))
+                delay_description.insert(0, (_('Time Horizon'), _('+ %d days', global_horizon_days)))
         return delays, delay_description
 
     @api.model
@@ -556,7 +558,8 @@ class StockRule(models.Model):
             locations |= locations[-1].location_id
         domain = self._get_rule_domain(locations, values)
         routes_with_no_warehouse = self.env['stock.route']._get_routes_with_no_warehouse()
-        routes = (values.get('route_ids') or self.env['stock.route']) | routes_with_no_warehouse
+        explicit_routes = values.get('route_ids') or self.env['stock.route']
+        routes = explicit_routes | routes_with_no_warehouse
         # Get a mapping (location_id, route_id) -> warehouse_id -> rule_id
         rule_dict = self._search_rule_for_warehouses(
             routes,
@@ -569,7 +572,7 @@ class StockRule(models.Model):
 
         def extract_rule(rule_dict, route_ids, warehouse_id, location_dest_id):
             rule = self.env['stock.rule']
-            for route_id in sorted(route_ids, key=lambda r: (r not in product_id.route_ids, r.sequence)):
+            for route_id in sorted(route_ids, key=lambda r: (r not in explicit_routes, r not in product_id.route_ids, r.sequence)):
                 sub_dict = rule_dict.get((location_dest_id.id, route_id.id))
                 if not sub_dict:
                     continue

@@ -30,25 +30,24 @@ registerThreadAction("camera-call", {
             fullscreen: !store.inPublicPage,
         }),
     sequence: 5,
-    sequenceQuick: ({ owner }) => (owner.env.inDiscussApp ? 25 : 35),
+    sequenceQuick: ({ ancestors }) => (ancestors.inDiscussApp ? 25 : 35),
     tags: [ACTION_TAGS.SUCCESS, ACTION_TAGS.JOIN_LEAVE_CALL],
 });
 registerThreadAction("call-settings", {
-    actionPanelComponent: CallSettings,
-    actionPanelComponentProps: () => ({ isCompact: true }),
-    condition: ({ channel, owner, store }) =>
+    condition: ({ ancestors, channel, store }) =>
         channel?.allowCalls &&
-        (owner.props.chatWindow?.isOpen || store.inPublicPage) &&
-        !owner.isDiscussSidebarChannelActions,
+        (ancestors.inChatWindow || store.inPublicPage) &&
+        !ancestors.inMessagingMenu,
     icon: "settings",
     iconClass: "oi-filled oi-fw",
     name: _t("Voice & Video Settings"),
+    panel: { component: CallSettings, props: () => ({ isCompact: true }) },
     sequence: 5,
     sequenceGroup: 30,
 });
 registerThreadAction("disconnect", {
-    condition: ({ channel, owner, store }) =>
-        store.rtc.selfSession?.in(channel?.rtc_session_ids) && owner.isDiscussSidebarChannelActions,
+    condition: ({ ancestors, channel, store }) =>
+        store.rtc.selfSession?.in(channel?.rtc_session_ids) && ancestors.inMessagingMenu,
     hasBtnBg: true,
     onSelected: ({ channel, store }) => store.rtc.toggleCall(channel),
     icon: "phone",

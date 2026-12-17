@@ -15,7 +15,6 @@ from odoo.tools import mute_logger
 
 
 @tagged('lead_internals')
-@tagged('at_install', '-post_install')  # LEGACY at_install
 class TestCRMLead(TestCrmCommon):
 
     @classmethod
@@ -244,7 +243,7 @@ class TestCRMLead(TestCrmCommon):
 
     @users('user_sales_manager')
     def test_crm_lead_currency_sync(self):
-        lead_company = self.env['res.company'].sudo().create({
+        lead_company = self.add_company('base.test_company_template', {
             'name': 'EUR company',
             'currency_id': self.env.ref('base.EUR').id,
         })
@@ -847,12 +846,16 @@ class TestCRMLead(TestCrmCommon):
         for team in teams:
             team.alias_id.sudo().write({'alias_name': team.name})
 
+        # salespersons can't read ir.model, but must be able to get the help data
+        self.env['crm.lead'].with_user(self.user_sales_leads).get_help_data([])
+
         for team in teams:
             with self.subTest(team=team):
+                alias_email = self.env['crm.lead'].sudo().get_help_data([])['alias_email']
                 if team != team_other_comp:
-                    self.assertIn(f"<a href='mailto:{team.alias_email}'>{team.alias_email}</a>", self.env['crm.lead'].sudo().get_empty_list_help(""))
+                    self.assertEqual(alias_email, team.alias_email)
                 else:
-                    self.assertNotIn(f"<a href='mailto:{team.alias_email}'>{team.alias_email}</a>", self.env['crm.lead'].sudo().get_empty_list_help(""))
+                    self.assertNotEqual(alias_email, team.alias_email)
                 team.active = False
 
     @mute_logger('odoo.addons.mail.models.mail_thread')

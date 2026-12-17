@@ -7,11 +7,17 @@ from odoo import Command, api, fields, models
 from odoo.exceptions import ValidationError
 from odoo.fields import Domain
 from odoo.http import request
+from odoo.tools.urls import urljoin as url_join
 
 
 class ProductProduct(models.Model):
     _name = "product.product"
-    _inherit = ["product.product", "website.structured_data.mixin", "website.trackable.mixin"]
+    _inherit = [
+        "product.product",
+        "website.located.mixin",
+        "website.structured_data.mixin",
+        "website.trackable.mixin",
+    ]
     _website_track_field = "product_id"
     _mail_post_access = "read"
 
@@ -27,12 +33,6 @@ class ProductProduct(models.Model):
         relation="product_product_image_rel",
         compute="_compute_variant_image_ids",
         store=True,
-    )
-
-    website_url = fields.Char(
-        string="Website URL",
-        help="The full URL to access the document through the website.",
-        compute="_compute_product_website_url",
     )
 
     # === COMPUTE METHODS ===#
@@ -54,9 +54,8 @@ class ProductProduct(models.Model):
                 )
             )
 
-    @api.depends_context("lang")
     @api.depends("product_tmpl_id.website_url", "product_template_attribute_value_ids")
-    def _compute_product_website_url(self):
+    def _compute_website_url(self):
         slug = self.env["ir.http"]._slug
         for product in self:
             url = urlparse(product.product_tmpl_id.website_url)
@@ -105,16 +104,18 @@ class ProductProduct(models.Model):
 
         return res
 
-    @api.ondelete(at_uninstall=False)
-    def _unlink_variant_images(self):
-        images = self.env["product.image"]
+    def _delete_extra(self):
+        yield from super()._delete_extra()
+
+        if "website_sale" in self.env.registry.uninstalling_modules:
+            return
+        # delete variant images
         for product in self:
-            images |= product.variant_image_ids.filtered(
+            yield product.variant_image_ids.filtered(
                 lambda image: (
                     image.attribute_value_ids == product.product_template_attribute_value_ids
                 )
             )
-        images.unlink()
 
     # === BUSINESS METHODS ===#
 
@@ -158,9 +159,9 @@ class ProductProduct(models.Model):
             combination=self.product_template_attribute_value_ids, product_id=self.id, **kwargs
         )
 
-    def _website_show_quick_add(self):
+    def _website_show_quick_add(self, price=None):
         self.ensure_one()
-        return self.product_tmpl_id._website_show_quick_add(self)
+        return self.product_tmpl_id._website_show_quick_add(self, price=price)
 
     def _is_add_to_cart_allowed(self) -> bool:
         """Determine whether the current user is permitted to buy the product."""
@@ -173,10 +174,7 @@ class ProductProduct(models.Model):
             website.has_ecommerce_access()
             and self._is_purchasable()
             and self._is_published()
-            and (
-                not website.prevent_sale
-                or not website._prevent_product_sale(self, not self._get_contextual_price())
-            )
+            and not website._prevent_product_sale(self)
         )
 
     def _is_published(self) -> bool:
@@ -208,22 +206,28 @@ class ProductProduct(models.Model):
         # Use sudo to access cross-company taxes.
         price = self._apply_taxes_to_price(product_price, website.currency_id, website=website)
 
-        offer = {"@type": "Offer", "price": price, "priceCurrency": website.currency_id.name}
-        if self.is_product_variant and self.is_storable:
-            offer["availability"] = (
-                "https://schema.org/OutOfStock"
-                if self._is_sold_out()
-                else "https://schema.org/InStock"
-            )
+        is_zero_price = website.currency_id.is_zero(price)
+        hide_price = website._prevent_product_sale(self, is_zero_price) and is_zero_price
+        offer = None
+        if not hide_price:
+            offer = {"@type": "Offer", "price": price, "priceCurrency": website.currency_id.name}
+            if self.is_product_variant and self.is_storable:
+                offer["availability"] = (
+                    "https://schema.org/OutOfStock"
+                    if self._is_sold_out()
+                    else "https://schema.org/InStock"
+                )
 
+        product_url = url_join(base_url, self.env["ir.http"]._url_for(self.website_url))
         vals = {
             "@type": "Product",
-            "@id": f"{base_url}{self.website_url}/#product-{self.id}",
+            "@id": f"{product_url}/#product-{self.id}",
             "name": self.with_context(display_default_code=False).display_name,
-            "url": f"{base_url}{self.website_url}",
-            "offers": offer,
+            "url": product_url,
             "image": f"{base_url}{self._get_image_1920_url()}",
         }
+        if offer:
+            vals["offers"] = offer
         if description := (self.website_meta_description or self.description_sale):
             vals["description"] = description
         if self.default_code:
@@ -262,7 +266,7 @@ class ProductProduct(models.Model):
         return [
             self.env["website"].image_url(extra_image, "image_1920")
             for extra_image in self._get_all_extra_images_to_display()
-            if extra_image.image_128  # only images, no video urls
+            if not extra_image.video_url  # only images, no video urls
         ]
 
     def _get_all_extra_images_to_display(self):
@@ -311,7 +315,11 @@ class ProductProduct(models.Model):
             "image_1920": image,
             "product_tmpl_id": self.product_tmpl_id.id,
             "attribute_value_ids": [Command.set(self.product_template_attribute_value_ids.ids)],
-            "sequence": self.variant_image_ids.sorted("sequence")[:1].sequence - 1,
+            # Insert the new image before the first variant image if it exists, otherwise after the
+            # first template image (to avoid overriding it).
+            "sequence": min(self.variant_image_ids.mapped("sequence")) - 1
+            if self.variant_image_ids
+            else min(self.product_template_image_ids.mapped("sequence"), default=0) + 1,
         })
 
     def _set_main_image_from_extra_images(self):
@@ -511,26 +519,37 @@ class ProductProduct(models.Model):
         grouped_notifications = self.env["product.stock.notification"]._read_group(
             [], groupby=["product_id", "website_id"], aggregates=["id:recordset"]
         )
-        notifications_to_send = [
+        notifications_to_send = self.env["product.stock.notification"].concat([
             notification
             for product, website, notification in grouped_notifications
             if not product
             .with_company(website.company_id)
             .with_context(website_id=website.id)
             ._is_sold_out()
-        ]
+        ])
         self.env["ir.cron"]._commit_progress(remaining=len(notifications_to_send))
         for notification in notifications_to_send:
             website = notification.website_id
             partner = notification.partner_id
             product = notification.product_id
+            product_taxes = product.sudo().taxes_id._filter_taxes_by_company(self.env.company)
+            product_price = product._apply_taxes_to_price(
+                product.lst_price,
+                product.currency_id,
+                product_taxes=product_taxes,
+                taxes=product_taxes,
+                website=website,
+            )
             sender_email = (
                 website.company_id.partner_id.email_formatted
                 or website.salesperson_id.email_formatted
                 or website.company_id.email_formatted
             )
             email_template.with_user(website.salesperson_id).sudo().with_context(
-                customer_name=partner.name, lang=partner.lang, website_id=website.id
+                customer_name=partner.name,
+                lang=partner.lang,
+                website_id=website.id,
+                product_price=product_price,
             ).send_mail(
                 product.id,
                 force_send=True,
@@ -563,7 +582,10 @@ class ProductProduct(models.Model):
         if (
             message_operation == "create"
             and not self.env.user._is_internal()
-            and not self.env["website"].is_view_active("website_sale.product_comment")
+            and (
+                self.env.user._is_public()
+                or not self.env["website"].is_view_active("website_sale.product_comment")
+            )
         ):
             return [(Domain.TRUE, "write")]
         return super()._mail_get_operation_for_mail_message_operation(message_operation)

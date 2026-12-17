@@ -7,6 +7,7 @@ from markupsafe import Markup
 
 from odoo import fields
 from odoo.addons.mail.tests.common import MailCommon
+from odoo.exceptions import AccessError
 from odoo.addons.mail.models.mail_track_mixin import MailTrackMixin
 from odoo.addons.test_mail.data.test_mail_data import MAIL_TEMPLATE
 from odoo.tests import Form, tagged, users
@@ -1088,9 +1089,12 @@ class TestTrackingInternals(TestTrackingCommon):
 
     @users('employee')
     def test_mail_track_datetime_tz(self):
-        """Datetime trackings are displayed in the user timezone, with its offset."""
+        """Datetime trackings are displayed in the user timezone, with its offset.
+        Date trackings are not: a user behind UTC sees the tracked datetime on
+        the day before, but the tracked date unchanged.
+        """
         self.env = self.env(context={**self.env.context, 'lang': 'en_US'})
-        self.env.user.tz = 'Europe/Brussels'
+        self.env.user.tz = 'Pacific/Honolulu'
         self.env['res.lang'].sudo()._activate_lang('fr_BE')
         self.env['res.lang'].sudo()._activate_lang('vi_VN')
 
@@ -1107,9 +1111,9 @@ class TestTrackingInternals(TestTrackingCommon):
 
         # regex are used to account in differences in formatting between versions of babel
         for lang, test_record, expected_start, expected_end, expected_date in (
-            ('en_US', self.test_tracking_records[0], r'Sep 30, 2025, 11:28\sAM \(GMT\+02:00\)', r'Sep 30, 2025, 12:28\sPM \(GMT\+02:00\)', r'Sep 30, 2025'),
-            ('fr_BE', self.test_tracking_records[1], r'30 sept\. 2025, 11:28 \(UTC\+02:00\)', r'30 sept\. 2025, 12:28 \(UTC\+02:00\)', r'30 sept\. 2025'),
-            ('vi_VN', self.test_tracking_records[2], r'11:28,? 30 thg 9, 2025 \(GMT\+02:00\)', r'12:28,? 30 thg 9, 2025 \(GMT\+02:00\)', r'30 thg 9, 2025'),
+            ('en_US', self.test_tracking_records[0], r'Sep 29, 2025, 11:28\sPM \(GMT-10:00\)', r'Sep 30, 2025, 12:28\sAM \(GMT-10:00\)', r'Sep 30, 2025'),
+            ('fr_BE', self.test_tracking_records[1], r'29 sept\. 2025, 23:28 \(UTC-10:00\)', r'30 sept\. 2025, 00:28 \(UTC-10:00\)', r'30 sept\. 2025'),
+            ('vi_VN', self.test_tracking_records[2], r'23:28,? 29 thg 9, 2025 \(GMT-10:00\)', r'00:28,? 30 thg 9, 2025 \(GMT-10:00\)', r'30 thg 9, 2025'),
         ):
             with self.subTest(lang=lang):
                 test_record = test_record.with_env(self.env).with_context(lang=lang)
@@ -1346,6 +1350,51 @@ class TestTrackingInternals(TestTrackingCommon):
                 ],
             })
 
+    @users('employee')
+    def test_track_prepare_lang_fallback(self):
+        """ _track_prepare must read tracked field values under the same
+        fallback language _track_finalize will use. Otherwise a translated
+        tracked field's initial value (read under whatever lang happened to
+        be in the write's context, defaulting to en_US if absent) and its end
+        value (read after _fallback_lang() forces the acting user's own lang)
+        can be compared across two different languages, generating a
+        tracking entry for a field whose stored content never changed in any
+        language. """
+        self.env['res.lang'].sudo()._activate_lang('fr_FR')
+        self.user_employee.lang = 'fr_FR'
+
+        mail_test_ticket_id = self.env['ir.model']._get_id('mail.test.ticket')
+        lang_field = self.env['ir.model.fields'].sudo().create({
+            'model_id': mail_test_ticket_id,
+            'name': 'x_lang_track',
+            'ttype': 'char',
+            'tracking': True,
+            'translate': 'standard',
+        })
+        self.addCleanup(lambda: lang_field.exists() and lang_field.unlink())
+        record = self.record.with_env(self.env)
+
+        # set translations
+        record.with_context(lang='en_US').x_lang_track = 'Hello'
+        record.with_context(lang='fr_FR').x_lang_track = 'Bonjour'
+        self.flush_tracking()
+
+        with self.mock_mail_gateway(), self.mock_mail_app():
+            # Simple write with same value (shouldn't result in a tracking)
+            record.with_context(lang=False).write({'x_lang_track': 'Hello'})
+            self.flush_tracking()
+
+        tracking_details = ', '.join(
+            f"{tv.field_id.name}: {tv.old_value_char!r}"
+            f"-> {tv.new_value_char!r}"
+            for msg in self._new_msgs for tv in msg.tracking_value_ids
+        )
+        self.assertFalse(
+            self._new_msgs,
+             f"different languages, wrongly read as a change. Got: {tracking_details}",
+        )
+        lang_field.unlink()
+
     def test_track_groups(self):
         """ Test field groups and filtering when using standard helpers """
         self.env = self.env(context={**self.env.context, 'lang': 'en_US'})
@@ -1406,6 +1455,55 @@ class TestTrackingInternals(TestTrackingCommon):
                 '', '<p>Html</p>',
                 'html_field', {'string': 'HTML', 'type': 'html'},
             )
+
+    def test_tracking_value_mixed_commands(self):
+        existing_message = self.env['mail.message'].create({
+            'body': '<p>Existing tracking</p>',
+            'message_type': 'comment',
+            'tracking_value_ids': [(0, 0, {
+                'new_value_char': 'Original',
+                'old_value_char': False,
+            })],
+        })
+        existing_tracking = existing_message.tracking_value_ids
+
+        message = self.env['mail.message'].create({
+            'body': '<p>Mixed tracking commands</p>',
+            'message_type': 'comment',
+            'tracking_value_ids': [
+                (0, 0, {
+                    'new_value_char': 'Created',
+                    'old_value_char': False,
+                }),
+                (1, existing_tracking.id, {'new_value_char': 'Updated'}),
+            ],
+        })
+
+        self.assertEqual(len(message.tracking_value_ids), 1)
+        self.assertEqual(existing_tracking.new_value_char, 'Updated')
+
+    @users('employee')
+    def test_tracking_value_command_access(self):
+        message = self.env['mail.message'].create({
+            'body': '<p>New tracking</p>',
+            'message_type': 'comment',
+            'tracking_value_ids': [(0, 0, {
+                'new_value_char': 'Created',
+                'old_value_char': False,
+            })],
+        })
+        self.assertEqual(len(message.sudo().tracking_value_ids), 1)
+        existing_tracking = message.sudo().tracking_value_ids
+
+        with self.assertRaises(AccessError):
+            self.env['mail.message'].create({
+                'body': '<p>Update tracking</p>',
+                'message_type': 'comment',
+                'tracking_value_ids': [
+                    (1, existing_tracking.id, {'new_value_char': 'Updated'}),
+                ],
+            })
+        self.assertEqual(existing_tracking.new_value_char, 'Created')
 
     @users('employee')
     def test_track_multi_models(self):
@@ -1624,3 +1722,40 @@ class TestTrackingInternals(TestTrackingCommon):
                 }),
             ],
         })
+
+    @users('employee')
+    def test_mail_track_float_falsy_separator(self):
+        """ Make sure Falsy float are formatted properly with the correct separators """
+        self.env = self.env(context={**self.env.context, 'lang': 'en_US'})
+        lang = self.env['res.lang'].sudo().search([('code', '=', 'en_US')])
+        # Random decimal separator for testing
+        lang.write({'decimal_point': '|'})
+        test_record = self.env['mail.test.track.all'].with_context(lang='en_US').create({
+            'float_field': 1.0,
+        })
+        self.flush_tracking()
+        test_record.float_field = 0.0
+        self.flush_tracking()
+        self.assertMessageFields(
+            test_record.message_ids[0], {'tracking_values': [
+                ('float_field', 'float', 1.0, False),
+            ]}
+        )
+
+    @users('employee')
+    def test_mail_track_monetary_no_currency(self):
+        """ Make sure monetary fields are tracked properly even without a currency set """
+        self.env = self.env(context={**self.env.context, 'lang': 'en_US'})
+        test_record = self.env['mail.test.track.all'].create({
+            'monetary_field': 1.0,
+            'company_id': False,
+        })
+        self.flush_tracking()
+        test_record.monetary_field = 2.0
+        self.flush_tracking()
+        with mute_logger('odoo.addons.mail.tests.common'):
+            self.assertMessageFields(
+                test_record.message_ids[0], {'tracking_values': [
+                    ('monetary_field', 'monetary', 1.0, 2.0, {'currency': self.env['res.currency']}),
+                ]}
+            )

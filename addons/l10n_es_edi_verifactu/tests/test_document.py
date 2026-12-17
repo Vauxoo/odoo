@@ -153,6 +153,22 @@ class TestL10nEsEdiVerifactuDocument(TestL10nEsEdiVerifactuCommon):
 
         self.assertTrue(substitution_move.l10n_es_edi_verifactu_document_ids.json_attachment_id)
 
+    def test_substitution_simplified_keeps_r5(self):
+        """The substitution of a simplified invoice stays R5 (not F2) when its lines are modified."""
+        invoice = self._create_dummy_invoice(partner=self.env.ref('l10n_es.partner_simplified'))
+
+        self.env['account.move.reversal'].with_company(self.company).create(
+            {
+                'move_ids': [Command.set((invoice.id,))],
+                'date': '2019-02-10',
+                'journal_id': invoice.journal_id.id,
+            }
+        ).reverse_moves(is_modify=True)
+
+        substitution_move = invoice.l10n_es_edi_verifactu_substitution_move_ids
+        substitution_move.invoice_line_ids.price_unit = 50
+        self.assertEqual(substitution_move.l10n_es_invoice_type, 'R5')
+
     def test_certificate_issue(self):
         invoice = self._create_dummy_invoice()
         with self._mock_last_document(None):
@@ -642,11 +658,11 @@ class TestL10nEsEdiVerifactuDocument(TestL10nEsEdiVerifactuCommon):
         move = self.env['account.move'].create({})
         self.user.group_ids = self.env.ref('base.group_user')
         with self.assertRaises(AccessError):
-            move.with_user(self.user).read(['l10n_es_edi_verifactu_document_ids'])
+            move.with_user(self.user).fetch(['l10n_es_edi_verifactu_document_ids'])
         for group in ('account.group_account_invoice', 'account.group_account_readonly'):
             self.user.group_ids = self.env.ref(group)
             # Should not raise an error for accounting users
-            move.with_user(self.user).read(['l10n_es_edi_verifactu_document_ids'])
+            move.with_user(self.user).fetch(['l10n_es_edi_verifactu_document_ids'])
 
     def test_verifactu_sequence_with_prefix(self):
         """Ensure a non-numeric sequence value surfaces a user-friendly error."""
